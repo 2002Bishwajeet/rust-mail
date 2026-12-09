@@ -1,0 +1,38 @@
+From: Bob Example <bob@rust-mail.test>
+To: Alice Example <alice@rust-mail.test>
+Subject: Meeting invite and notes
+Date: Sun, 08 Nov 2026 12:00:00 +0000
+Message-ID: <21@corpus.rust-mail.test>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="=_rm_21_0"
+
+--=_rm_21_0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+See attached.
+
+--=_rm_21_0
+Content-Type: text/plain
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="notes.txt"
+MIME-Version: 1.0
+
+QWdlbmRhOgoxLiBTeW5jIGVuZ2luZQoyLiBTdG9yZQo=
+
+--=_rm_21_0
+Content-Type: application/pdf
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="agenda.pdf"
+MIME-Version: 1.0
+
+JVBERi0xLjQKMSAwIG9iaiA8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4gZW5kb2Jq
+CjIgMCBvYmogPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4gZW5kb2Jq
+CjMgMCBvYmogPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA2MTIg
+NzkyXSAvQ29udGVudHMgNCAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgPDwgL1R5cGUg
+L0ZvbnQgL1N1YnR5cGUgL1R5cGUxIC9CYXNlRm9udCAvSGVsdmV0aWNhID4+ID4+ID4+ID4+IGVu
+ZG9iago0IDAgb2JqIDw8IC9MZW5ndGggMzcgPj4gc3RyZWFtCkJUIC9GMSAxOCBUZiA3MiA3MjAg
+VGQgKEFnZW5kYSkgVGogRVQKZW5kc3RyZWFtIGVuZG9iagp0cmFpbGVyIDw8IC9Sb290IDEgMCBS
+ID4+CiUlRU9GCg==
+
+--=_rm_21_0--

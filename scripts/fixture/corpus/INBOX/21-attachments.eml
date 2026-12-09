@@ -1,0 +1,23 @@
+From: Dave =?utf-8?q?M=C3=BCller?= <dave@example.net>
+To: Alice Example <alice@rust-mail.test>
+Subject: Expenses spreadsheet
+Date: Sun, 08 Nov 2026 05:00:00 +0000
+Message-ID: <20@corpus.rust-mail.test>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="=_rm_20_0"
+
+--=_rm_20_0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+Numbers for November.
+
+--=_rm_20_0
+Content-Type: text/csv
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="expenses.csv"
+MIME-Version: 1.0
+
+aXRlbSxhbW91bnQKdHJhaW4sNDIuNTAKaG90ZWwsMTgwLjAwCg==
+
+--=_rm_20_0--

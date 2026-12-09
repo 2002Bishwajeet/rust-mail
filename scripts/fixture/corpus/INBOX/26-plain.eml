@@ -1,0 +1,10 @@
+From: Dave =?utf-8?q?M=C3=BCller?= <dave@example.net>
+To: Alice Example <alice@rust-mail.test>
+Subject: Party time =?utf-8?q?=F0=9F=8E=89?=
+Date: Mon, 09 Nov 2026 16:00:00 +0000
+Message-ID: <25@corpus.rust-mail.test>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+MIME-Version: 1.0
+
+Non-ASCII subject: Party time 🎉
