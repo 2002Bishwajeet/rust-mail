@@ -1,5 +1,18 @@
 //! Mail engine: domain types and sync orchestration, independent of any UI.
 
+mod error;
+mod imap;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+mod types;
+
+pub use error::{Error, Result};
+pub use imap::{IdleEvent, ImapSession};
+pub use types::{
+    Account, AccountId, Address, Envelope, FlagUpdate, Flags, Mailbox, MailboxRole, MessageId,
+    MessageSummary, ModSeq, StoreMode, SyncState, ThreadId, TlsMode, Uid, UidRange, UidValidity,
+};
+
 pub const fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
