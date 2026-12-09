@@ -68,7 +68,9 @@ pub fn parse(raw: &[u8]) -> ParsedMessage {
         .map(|part| String::from_utf8_lossy(&part.decoded()).into_owned());
     let text = join(bodies(message.text_body(), |kind| matches!(kind, PartKind::Text)).chain(unsplit_text));
     let html = join(bodies(message.html_body(), |kind| matches!(kind, PartKind::Html)));
-    let pgp = pgp_mime(message.root_part()).or_else(|| text.as_deref().and_then(inline_pgp));
+    let pgp = pgp_mime(message.root_part())
+        .map(|(kind, _)| kind)
+        .or_else(|| text.as_deref().and_then(inline_pgp));
     ParsedMessage {
         envelope: Envelope {
             from: addresses(message.from()),
@@ -162,17 +164,46 @@ fn attachment(part: MessagePart<'_>) -> Attachment {
     }
 }
 
-fn pgp_mime(part: MessagePart<'_>) -> Option<Pgp> {
+/// What OpenPGP needs from a PGP/MIME message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PgpPayload {
+    /// The OpenPGP message of a `multipart/encrypted` part (RFC 3156 §4).
+    Encrypted(Vec<u8>),
+    /// The first part of a `multipart/signed` part, headers included, exactly as sent, and the
+    /// detached signature over it (RFC 3156 §5).
+    Signed { content: Vec<u8>, signature: Vec<u8> },
+}
+
+/// The OpenPGP payload of the first PGP/MIME part of a raw message; `None` when there is none
+/// or it lacks its two parts. Inline PGP lives in [`ParsedMessage::text`].
+pub fn pgp_payload(raw: &[u8]) -> Option<PgpPayload> {
+    let message = MessageParser::new().parse(raw)?;
+    let (kind, part) = pgp_mime(message.root_part())?;
+    let mut children = part.children();
+    let (first, second) = (children.next()?, children.next()?);
+    let payload = second.decoded().into_owned();
+    Some(match kind {
+        Pgp::MimeEncrypted => PgpPayload::Encrypted(payload),
+        _ => PgpPayload::Signed {
+            content: raw
+                .get(first.offset_header() as usize..first.offset_end() as usize)?
+                .to_vec(),
+            signature: payload,
+        },
+    })
+}
+
+fn pgp_mime(part: MessagePart<'_>) -> Option<(Pgp, MessagePart<'_>)> {
     let protocol_is = |expected: &str| {
         part.content_type()
             .and_then(|ct| ct.attribute("protocol"))
             .is_some_and(|protocol| protocol.trim().eq_ignore_ascii_case(expected))
     };
     if part.is_content_type("multipart", "encrypted") && protocol_is("application/pgp-encrypted") {
-        return Some(Pgp::MimeEncrypted);
+        return Some((Pgp::MimeEncrypted, part));
     }
     if part.is_content_type("multipart", "signed") && protocol_is("application/pgp-signature") {
-        return Some(Pgp::MimeSigned);
+        return Some((Pgp::MimeSigned, part));
     }
     part.children().find_map(pgp_mime)
 }
@@ -413,6 +444,35 @@ mod tests {
             "--outer--",
         ]));
         assert_eq!(msg.pgp, Some(Pgp::MimeSigned));
+    }
+
+    #[test]
+    fn signed_payload_is_first_part_without_delimiter_line_break() {
+        let payload = pgp_payload(&crlf(&[
+            "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=b",
+            "",
+            "--b",
+            "Content-Type: text/plain",
+            "",
+            "signed text",
+            "--b",
+            "Content-Type: application/pgp-signature",
+            "",
+            "SIG",
+            "--b--",
+        ]));
+        assert_eq!(
+            payload,
+            Some(PgpPayload::Signed {
+                content: b"Content-Type: text/plain\r\n\r\nsigned text".to_vec(),
+                signature: b"SIG".to_vec()
+            })
+        );
+    }
+
+    #[test]
+    fn plain_message_has_no_pgp_payload() {
+        assert_eq!(pgp_payload(&crlf(&["Subject: hi", "", "hello"])), None);
     }
 
     #[test]

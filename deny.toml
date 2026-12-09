@@ -4,7 +4,15 @@ all-features = true
 [advisories]
 yanked = "deny"
 ignore = [
-  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable; io-imap, imap-codec and the async-imap fallback all depend on it (docs/spikes/io-imap.md)" },
+    # rPGP 0.22 (the latest) pins these crates to lines without fixes (#10).
+    # Marvin attack: times RSA decryption over the network; we decrypt on the device, and use RSA
+    # only for imported keys (we generate Ed25519/Cv25519).
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 via rPGP; no fix; local decryption only" },
+    # Timing leaks in crypto-bigint 0.5, used for NIST and 448 curves of imported keys only.
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via rPGP; no fix on that line" },
+    # Only the AVX-512 backend, which needs nightly cfgs or AVX-512 target flags we don't set.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4 via rPGP; AVX-512 backend unused" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable; io-imap, imap-codec and the async-imap fallback all depend on it (docs/spikes/io-imap.md)" },
 ]
 
 # Permissive and file-level copyleft only: the product may be sold (CLAUDE.md, Dependencies).
