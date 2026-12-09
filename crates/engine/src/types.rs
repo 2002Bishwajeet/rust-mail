@@ -125,6 +125,8 @@ pub enum MailboxRole {
 pub struct SyncState {
     pub uid_validity: UidValidity,
     pub uid_next: Uid,
+    /// Messages in the mailbox (EXISTS); fewer than cached means some were expunged.
+    pub message_count: u32,
     /// `None` when the server lacks CONDSTORE or reports NOMODSEQ.
     pub highest_modseq: Option<ModSeq>,
 }
@@ -158,7 +160,7 @@ pub struct Envelope {
 }
 
 /// IMAP system flags plus keywords. Keywords compare case-insensitively (RFC 9051 §2.3.2).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct Flags {
     pub seen: bool,
     pub answered: bool,
@@ -206,10 +208,12 @@ impl Flags {
                 _ => {}
             }
         }
-        !self.same_as(&before)
+        *self != before
     }
+}
 
-    fn same_as(&self, other: &Flags) -> bool {
+impl PartialEq for Flags {
+    fn eq(&self, other: &Flags) -> bool {
         (self.seen, self.answered, self.flagged, self.deleted, self.draft)
             == (
                 other.seen,
@@ -225,6 +229,8 @@ impl Flags {
                 .all(|k| other.keywords.iter().any(|o| o.eq_ignore_ascii_case(k)))
     }
 }
+
+impl Eq for Flags {}
 
 /// A message as shown in a list: enough to render a row without the body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +289,16 @@ mod tests {
         let range = UidRange::new(uid(2), uid(4)).unwrap();
         let inside: Vec<u32> = (1..=5).filter(|&n| range.contains(uid(n))).collect();
         assert_eq!(inside, [2, 3, 4]);
+    }
+
+    #[test]
+    fn flags_compare_keywords_case_insensitively_in_any_order() {
+        assert_eq!(keywords(&["$Later", "$Work"]), keywords(&["$work", "$Later"]));
+    }
+
+    #[test]
+    fn flags_with_different_keywords_differ() {
+        assert_ne!(keywords(&["$Work"]), keywords(&["$Later"]));
     }
 
     #[test]

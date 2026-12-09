@@ -30,8 +30,18 @@ pub trait ImapSession: Send {
         modseq: ModSeq,
     ) -> impl Future<Output = Result<Vec<FlagUpdate>>> + Send;
 
-    /// The raw RFC 5322 message.
-    fn fetch_body(&mut self, uid: Uid) -> impl Future<Output = Result<Vec<u8>>> + Send;
+    /// UIDs of every message in the mailbox, ascending. Sync diffs this against its cache to
+    /// find expunged messages, with or without CONDSTORE/QRESYNC.
+    fn list_uids(&mut self) -> impl Future<Output = Result<Vec<Uid>>> + Send;
+
+    /// Up to `max_len` bytes of the raw RFC 5322 message from `offset` (BODY.PEEK[]<offset.max_len>,
+    /// RFC 9051 §6.4.5). Fewer bytes than asked, or none, means the end; callers loop to stream.
+    fn fetch_body_chunk(
+        &mut self,
+        uid: Uid,
+        offset: u64,
+        max_len: u32,
+    ) -> impl Future<Output = Result<Vec<u8>>> + Send;
 
     /// UIDs that no longer exist are ignored, as IMAP does.
     fn store_flags(
