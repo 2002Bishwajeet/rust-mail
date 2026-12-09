@@ -1,10 +1,38 @@
 {
   "skills": {
+    "gpui-kit": {
+      "commit": "e254ea0d23b7724348f16e2600f290f249103183",
+      "computedHash": "dd0794ae29721882510a89c0f90faa61aeb25c370b9df90e4310e7d709d8f041",
+      "skillPath": "skills/gpui-kit/SKILL.md",
+      "source": "longbridge/gpui-kit",
+      "sourceType": "github"
+    },
+    "gpui-kit-design-guides": {
+      "commit": "e254ea0d23b7724348f16e2600f290f249103183",
+      "computedHash": "2c1e75bcbaee18aea9908aed7799c5c6eb00b37127b7cec2d9f99bbffe3df3ea",
+      "skillPath": "skills/gpui-kit-design-guides/SKILL.md",
+      "source": "longbridge/gpui-kit",
+      "sourceType": "github"
+    },
+    "rust-async-patterns": {
+      "commit": "31c8c6b062bfdd68486c5af0792d050ea0157213",
+      "computedHash": "286b73077a434af5844dd480e5b98026bea5b31fcfafce3c04405a7392331601",
+      "skillPath": "plugins/systems-programming/skills/rust-async-patterns/SKILL.md",
+      "source": "wshobson/agents",
+      "sourceType": "github"
+    },
     "rust-best-practices": {
       "commit": "02e1fc572a830921a7109d34b566289d05117389",
       "computedHash": "7e12e68aa50152eb7ba9ea1f88ca5380c846ea0175f8ab6788bb79b7faf12ca0",
       "skillPath": "skills/rust-best-practices/SKILL.md",
       "source": "apollographql/skills",
+      "sourceType": "github"
+    },
+    "rust-testing": {
+      "commit": "4adeee6732a12d1540f49a4d50a38ce8c97f9a53",
+      "computedHash": "4a16853504a8d9ee1af3abb29e4db9b506ddc46f5ef6bafff45193a1a1a1e520",
+      "skillPath": "skills/rust-testing/SKILL.md",
+      "source": "affaan-m/ECC",
       "sourceType": "github"
     }
   },

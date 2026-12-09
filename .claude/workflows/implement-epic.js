@@ -15,7 +15,7 @@ const REPO = '2002Bishwajeet/rust-mail'
 const MAX_FIX_ROUNDS = 2
 const MAX_CI_ROUNDS = 2
 const MAX_FAILS_IN_A_ROW = 3
-const LANES = 2 // 16 GB machine and cargo builds are heavy; serial.sh serialises builds anyway
+const LANES = 3 // 16 GB machine: agents mostly think, and serial.sh runs one memory-capped (8 GB) build at a time
 const { issues = [], repoRoot, deadline, epic } = args || {}
 
 const EFFORT = { S: 'medium', M: 'high', L: 'xhigh' }
@@ -107,9 +107,12 @@ const UI = `UI work is verified headlessly: GPUI/GPUI Kit test contexts for inte
 // The design skills are written for the web: apply their principles (hierarchy, spacing, motion, density,
 // accessibility), not their CSS/React specifics. Missing files are skipped.
 function skillsFor(issue) {
-  const s = [`${repoRoot}/.claude/skills/rust-best-practices/SKILL.md`, '~/.claude/skills/ponytail/SKILL.md']
-  if (UI_AREAS.test((issue.area || '').toLowerCase())) {
-    s.push('~/.claude/skills/emil-design-eng/SKILL.md', '~/.claude/skills/design-taste-frontend/SKILL.md (its app-screens guidance)', '~/.claude/skills/accessibility/SKILL.md')
+  const area = (issue.area || '').toLowerCase()
+  const repo = (n) => `${repoRoot}/.claude/skills/${n}/SKILL.md`
+  const s = [repo('rust-best-practices'), repo('rust-testing'), '~/.claude/skills/ponytail/SKILL.md']
+  if (/imap|smtp|sync|mcp|fixture|engine/.test(area)) s.push(repo('rust-async-patterns'))
+  if (UI_AREAS.test(area)) {
+    s.push(repo('gpui-kit'), `${repo('gpui-kit-design-guides')} and docs/DESIGN.md (DESIGN.md wins where they differ)`, '~/.claude/skills/emil-design-eng/SKILL.md', '~/.claude/skills/accessibility/SKILL.md')
   }
   return `Before writing code, read these skills and follow them where they don't contradict CLAUDE.md or the spec: ${s.map((p) => `\`${p}\``).join(', ')}.`
 }
