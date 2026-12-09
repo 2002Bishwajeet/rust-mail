@@ -154,6 +154,8 @@ pub struct Envelope {
     pub cc: Vec<Address>,
     pub subject: Option<String>,
     pub date: Option<SystemTime>,
+    /// Message ids here and in `in_reply_to`/`references` are bare, without the `<>` of
+    /// RFC 5322 §3.6.4 (`id@host`, not `<id@host>`).
     pub message_id: Option<String>,
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,

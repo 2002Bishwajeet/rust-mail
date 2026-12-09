@@ -1,0 +1,18 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/13-encoded-word-headers.eml
+---
+from: Éloïse <eloise@example.org>
+to: Jörg <joerg@example.org>, Zoë <zoe@example.org>
+cc: a@example.org, b@example.org
+reply-to: 
+subject: Encoded words ✓ across two charsets é and folding
+date: 1733850000
+message-id: ew@example.org
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- text ---
+Body is plain ASCII.

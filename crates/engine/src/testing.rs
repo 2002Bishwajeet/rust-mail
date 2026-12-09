@@ -345,12 +345,16 @@ fn parse_envelope(raw: &[u8]) -> Envelope {
         cc: parse_addresses(header("Cc")),
         subject: header("Subject"),
         date: None,
-        message_id: header("Message-ID"),
-        in_reply_to: header("In-Reply-To"),
+        message_id: header("Message-ID").map(|v| bare_id(&v)),
+        in_reply_to: header("In-Reply-To").map(|v| bare_id(&v)),
         references: header("References")
-            .map(|v| v.split_whitespace().map(str::to_owned).collect())
+            .map(|v| v.split_whitespace().map(bare_id).collect())
             .unwrap_or_default(),
     }
+}
+
+fn bare_id(id: &str) -> String {
+    id.trim().trim_start_matches('<').trim_end_matches('>').to_owned()
 }
 
 fn parse_addresses(value: Option<String>) -> Vec<Address> {
@@ -498,9 +502,9 @@ Hello.\r\n";
             cc: Vec::new(),
             subject: Some("Engines and notes".into()),
             date: None,
-            message_id: Some("<1@example.org>".into()),
-            in_reply_to: Some("<0@example.org>".into()),
-            references: vec!["<a@example.org>".into(), "<0@example.org>".into()],
+            message_id: Some("1@example.org".into()),
+            in_reply_to: Some("0@example.org".into()),
+            references: vec!["a@example.org".into(), "0@example.org".into()],
         };
         assert_eq!(
             summaries.iter().map(|s| &s.envelope).collect::<Vec<_>>(),

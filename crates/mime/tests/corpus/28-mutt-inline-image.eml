@@ -1,0 +1,29 @@
+From: Mutt User <mutt@example.com>
+To: you@example.org
+Subject: Photo from the trip
+Date: Thu, 12 Dec 2024 18:30:00 +0000
+Message-ID: <inline-image@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mutt-b"
+
+--mutt-b
+Content-Type: text/plain; charset=utf-8
+Content-Disposition: inline
+
+Here is the view from the top:
+
+--mutt-b
+Content-Type: image/jpeg
+Content-Disposition: inline; filename="IMG_1234.jpg"
+Content-Transfer-Encoding: base64
+Content-ID: <img1234@example.com>
+
+/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////
+////////////////////////////////////////////2Q==
+
+--mutt-b
+Content-Type: text/plain; charset=utf-8
+Content-Disposition: inline
+
+Worth the climb.
+--mutt-b--

@@ -1,0 +1,25 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/14-broken-missing-final-boundary.eml
+---
+from: sloppy@example.com
+to: you@example.org
+cc: 
+reply-to: 
+subject: Truncated multipart
+date: 1733904000
+message-id: trunc@example.com
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- text ---
+The text part survives.
+
+--- sanitized html ---
+<p>The HTML part was cut off in trans
+</p>
+--- remote resources ---
+--- html as text ---
+The HTML part was cut off in trans

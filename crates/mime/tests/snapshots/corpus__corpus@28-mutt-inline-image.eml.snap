@@ -1,0 +1,21 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/28-mutt-inline-image.eml
+---
+from: Mutt User <mutt@example.com>
+to: you@example.org
+cc: 
+reply-to: 
+subject: Photo from the trip
+date: 1734028200
+message-id: inline-image@example.com
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+  - IMG_1234.jpg | image/jpeg | 91 bytes | cid img1234@example.com
+--- text ---
+Here is the view from the top:
+
+Worth the climb.

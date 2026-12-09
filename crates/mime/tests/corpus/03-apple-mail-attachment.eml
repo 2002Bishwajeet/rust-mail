@@ -1,0 +1,45 @@
+From: Tim Example <tim@icloud.example>
+Content-Type: multipart/mixed;
+	boundary="Apple-Mail=_5E2B6F7A-1C2D-4E5F-8A9B-0C1D2E3F4A5B"
+Mime-Version: 1.0 (Mac OS X Mail 16.0 \(3774.600.62\))
+Subject: Boarding pass
+Date: Fri, 29 Nov 2024 18:45:12 +0100
+Message-Id: <8C1D2E3F-4A5B-6C7D-8E9F-0A1B2C3D4E5F@icloud.example>
+To: Ana <ana@example.org>
+X-Mailer: Apple Mail (2.3774.600.62)
+
+
+--Apple-Mail=_5E2B6F7A-1C2D-4E5F-8A9B-0C1D2E3F4A5B
+Content-Type: multipart/alternative;
+	boundary="Apple-Mail=_A1B2C3D4-E5F6-4789-ABCD-EF0123456789"
+
+
+--Apple-Mail=_A1B2C3D4-E5F6-4789-ABCD-EF0123456789
+Content-Transfer-Encoding: 7bit
+Content-Type: text/plain;
+	charset=us-ascii
+
+Hi Ana,
+
+Here is the boarding pass for Saturday.
+
+Tim
+
+--Apple-Mail=_A1B2C3D4-E5F6-4789-ABCD-EF0123456789
+Content-Transfer-Encoding: 7bit
+Content-Type: text/html;
+	charset=us-ascii
+
+<html aria-label="message body"><head><meta http-equiv="content-type" content="text/html; charset=us-ascii"></head><body style="overflow-wrap: break-word; -webkit-nbsp-mode: space; line-break: after-white-space;">Hi Ana,<div><br></div><div>Here is the boarding pass for Saturday.</div><div><br></div><div>Tim</div></body></html>
+--Apple-Mail=_A1B2C3D4-E5F6-4789-ABCD-EF0123456789--
+
+--Apple-Mail=_5E2B6F7A-1C2D-4E5F-8A9B-0C1D2E3F4A5B
+Content-Disposition: attachment;
+	filename=BoardingPass.pdf
+Content-Type: application/pdf;
+	x-unix-mode=0644;
+	name="BoardingPass.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKMSAwIG9iajw8Pj5lbmRvYmoKdHJhaWxlcjw8Pj4KJSVFT0YK
+--Apple-Mail=_5E2B6F7A-1C2D-4E5F-8A9B-0C1D2E3F4A5B--

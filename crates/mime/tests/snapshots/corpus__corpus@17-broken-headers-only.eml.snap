@@ -1,0 +1,17 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/17-broken-headers-only.eml
+---
+from: 
+to: 
+cc: 
+reply-to: 
+subject: No body at all
+date: -
+message-id: -
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- text ---

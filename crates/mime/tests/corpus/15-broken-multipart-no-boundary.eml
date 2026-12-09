@@ -1,0 +1,13 @@
+From: sloppy@example.com
+To: you@example.org
+Subject: Multipart without boundary
+Date: Wed, 11 Dec 2024 08:05:00 +0000
+Message-ID: <nob@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed
+
+--whatever
+Content-Type: text/plain
+
+Lost in the void.
+--whatever--

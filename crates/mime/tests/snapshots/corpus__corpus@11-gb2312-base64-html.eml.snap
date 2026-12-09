@@ -1,0 +1,24 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/11-gb2312-base64-html.eml
+---
+from: 李明 <liming@example.cn>
+to: wang@example.cn
+cc: 
+reply-to: 
+subject: 月度报告
+date: 1733731200
+message-id: gb@example.cn
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- sanitized html ---
+<p>您好，</p><p>附件是本月的报告。</p>
+
+--- remote resources ---
+--- html as text ---
+您好，
+
+附件是本月的报告。

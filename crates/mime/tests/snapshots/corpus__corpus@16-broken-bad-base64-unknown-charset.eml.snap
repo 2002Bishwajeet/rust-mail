@@ -1,0 +1,19 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/16-broken-bad-base64-unknown-charset.eml
+---
+from: sloppy@example.com
+to: you@example.org
+cc: 
+reply-to: 
+subject: Broken encodings
+date: 1733904600
+message-id: badenc@example.com
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+  - data.bin | application/octet-stream | 6 bytes | cid -
+--- text ---
+Text in a charset nobody has heard of.

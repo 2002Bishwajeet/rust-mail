@@ -1,0 +1,19 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/10-koi8-r.eml
+---
+from: ivan@example.ru
+to: olga@example.ru
+cc: 
+reply-to: 
+subject: Встреча
+date: 1733731200
+message-id: koi8@example.ru
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- text ---
+Привет!
+Встреча перенесена на пятницу.

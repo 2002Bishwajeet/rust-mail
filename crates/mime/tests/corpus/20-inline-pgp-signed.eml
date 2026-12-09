@@ -1,0 +1,16 @@
+From: oldschool@example.net
+To: list@example.net
+Subject: [ANN] tool 0.9
+Date: Thu, 12 Dec 2024 11:00:00 +0000
+Message-ID: <inlinesig@example.net>
+Content-Type: text/plain; charset=us-ascii
+
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+tool 0.9 has been released.
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEexampleexampleexample
+=qrst
+-----END PGP SIGNATURE-----

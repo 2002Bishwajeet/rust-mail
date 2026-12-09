@@ -1,0 +1,26 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/27-format-flowed.eml
+---
+from: thunder@example.org
+to: bird@example.org
+cc: 
+reply-to: 
+subject: Re: flowed text
+date: 1734267600
+message-id: flowed@example.org
+in-reply-to: orig@example.org
+references: root@example.org orig@example.org
+pgp: None
+attachments:
+--- text ---
+On 15/12/2024 12:00, bird@example.org wrote:
+> This is a long quoted line that a format=flowed client wrapped with a
+> trailing space so that it can be reflowed.
+>> And a second level quote.
+
+Agreed, see you there.
+
+--
+Signature

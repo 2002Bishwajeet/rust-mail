@@ -1,0 +1,39 @@
+From: Organizer <org@example.com>
+To: attendee@example.org
+Subject: Invitation: Sprint review
+Date: Fri, 13 Dec 2024 10:00:00 +0000
+Message-ID: <invite@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="cal-mixed"
+
+--cal-mixed
+Content-Type: multipart/alternative; boundary="cal-alt"
+
+--cal-alt
+Content-Type: text/plain; charset=utf-8
+
+Sprint review, Monday 16 December 2024, 15:00-16:00 UTC.
+
+--cal-alt
+Content-Type: text/calendar; charset=utf-8; method=REQUEST
+
+BEGIN:VCALENDAR
+METHOD:REQUEST
+BEGIN:VEVENT
+UID:sprint-review-42@example.com
+DTSTART:20241216T150000Z
+DTEND:20241216T160000Z
+SUMMARY:Sprint review
+END:VEVENT
+END:VCALENDAR
+
+--cal-alt--
+
+--cal-mixed
+Content-Type: application/ics; name="invite.ics"
+Content-Disposition: attachment; filename="invite.ics"
+Content-Transfer-Encoding: base64
+
+QkVHSU46VkNBTEVOREFSCkVORDpWQ0FMRU5EQVIK
+
+--cal-mixed--
