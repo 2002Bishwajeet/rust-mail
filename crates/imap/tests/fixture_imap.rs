@@ -332,6 +332,22 @@ async fn idle_times_out_when_nothing_changes() {
 }
 
 #[tokio::test]
+async fn idle_after_select_qresync_does_not_report_its_own_answer() {
+    if !fresh_fixture() {
+        return;
+    }
+    let (_, before) = inbox(fixture::BOB).await;
+    let mut session = login(fixture::BOB).await;
+    let (state, _) = session
+        .select_qresync("INBOX", before.uid_validity, before.highest_modseq.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(state.message_count, before.message_count);
+    let event = session.idle(Duration::from_millis(500)).await.unwrap();
+    assert_eq!(event, IdleEvent::TimedOut);
+}
+
+#[tokio::test]
 async fn idle_wakes_within_two_seconds_of_an_append_by_another_session() {
     if !fresh_fixture() {
         return;

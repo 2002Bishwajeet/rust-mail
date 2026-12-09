@@ -113,6 +113,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         uid_validity: UidValidity,
         modseq: ModSeq,
     ) -> Result<(SyncState, Vec<UidRange>)> {
+        self.conn.updates.begin_select();
         let known = NonZeroU32::new(uid_validity.get()).unwrap_or(NonZeroU32::MIN);
         let data = self
             .conn
@@ -120,7 +121,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             .await
             .map_err(|e| select_error(e, mailbox))?
             .data;
-        self.conn.updates.take_changed();
         let vanished = convert::uid_ranges(&data.vanished_earlier);
         Ok((convert::sync_state(&data)?, vanished))
     }
@@ -194,6 +194,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
     }
 
     async fn select(&mut self, mailbox: &str) -> Result<SyncState> {
+        self.conn.updates.begin_select();
         let parameters = match self.condstore() {
             true => vec![SelectParameter::CondStore],
             false => Vec::new(),
@@ -204,7 +205,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
             .await
             .map_err(|e| select_error(e, mailbox))?
             .data;
-        self.conn.updates.take_changed();
         convert::sync_state(&data)
     }
 
@@ -596,6 +596,33 @@ mod tests {
         session.select("INBOX").await.unwrap();
         let since = ModSeq::new(53).unwrap();
         assert_eq!(session.fetch_flags_changed_since(since).await.unwrap().len(), 1);
+
+        let started = Instant::now();
+        let event = session.idle(Duration::from_secs(29 * 60)).await.unwrap();
+        assert_eq!((event, started.elapsed()), (IdleEvent::Changed, Duration::ZERO));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_reports_an_exists_arriving_right_after_the_select_completion() {
+        let reply = format!("{SELECTED}* 31 EXISTS\r\n");
+        let mut session = scripted(&[&*Box::leak(reply.into_boxed_str())]).await;
+        let state = session.select("INBOX").await.unwrap();
+        assert_eq!(state.message_count, 31);
+
+        let started = Instant::now();
+        let event = session.idle(Duration::from_secs(29 * 60)).await.unwrap();
+        assert_eq!((event, started.elapsed()), (IdleEvent::Changed, Duration::ZERO));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_reports_an_exists_arriving_right_after_the_qresync_completion() {
+        let reply = format!("{SELECTED}* 31 EXISTS\r\n");
+        let mut session = scripted(&[&*Box::leak(reply.into_boxed_str())]).await;
+        let (state, _) = session
+            .select_qresync("INBOX", UidValidity::new(7).unwrap(), ModSeq::new(53).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(state.message_count, 31);
 
         let started = Instant::now();
         let event = session.idle(Duration::from_secs(29 * 60)).await.unwrap();
