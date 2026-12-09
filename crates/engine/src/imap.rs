@@ -2,7 +2,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use crate::{
-    FlagUpdate, Flags, Mailbox, MessageSummary, ModSeq, Result, StoreMode, SyncState, Uid, UidRange,
+    Error, FlagUpdate, Flags, Mailbox, MailboxRole, MessageSummary, ModSeq, Result, StoreMode, SyncState,
+    Uid, UidRange,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,4 +67,14 @@ pub trait ImapSession: Send {
 
     /// Waits until the selected mailbox changes or `timeout` passes.
     fn idle(&mut self, timeout: Duration) -> impl Future<Output = Result<IdleEvent>> + Send;
+}
+
+/// Name of the mailbox with `role`; `NotFound` when the server has none.
+pub(crate) async fn mailbox_with_role(imap: &mut impl ImapSession, role: MailboxRole) -> Result<String> {
+    imap.list_mailboxes()
+        .await?
+        .into_iter()
+        .find(|m| m.role == Some(role))
+        .map(|m| m.name)
+        .ok_or_else(|| Error::NotFound(format!("{role:?} mailbox")))
 }
