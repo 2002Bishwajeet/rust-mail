@@ -71,7 +71,7 @@ impl Draft {
             quoted: format!("\n\n{attribution}\n{}", quote(&original.plain_text())),
             in_reply_to: envelope.message_id.clone(),
             references: references(original),
-            ..Draft::new(identity)
+            ..Draft::new(&identity)
         }
     }
 
