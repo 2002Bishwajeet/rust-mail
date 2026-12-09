@@ -72,12 +72,13 @@ impl Identities {
         true
     }
 
-    /// The identity `original` was addressed to: the first of its To then Cc recipients that
-    /// is one of ours, else the default.
+    /// The identity `original` was sent from or addressed to: the first of its From, To then Cc
+    /// addresses that is one of ours, else the default.
     pub fn for_reply(&self, original: &Envelope) -> &Identity {
         original
-            .to
+            .from
             .iter()
+            .chain(&original.to)
             .chain(&original.cc)
             .find_map(|recipient| self.position(&recipient.email))
             .map_or_else(|| self.default_identity(), |index| &self.all[index])
@@ -128,6 +129,16 @@ mod tests {
     fn reply_uses_the_identity_the_original_was_sent_to() {
         let identities = identities();
         let original = envelope(&["ann@example.net", "Work@Example.org"], &[]);
+        assert_eq!(identities.for_reply(&original).email, "work@example.org");
+    }
+
+    #[test]
+    fn reply_to_own_message_uses_the_identity_it_was_sent_from() {
+        let identities = identities();
+        let original = Envelope {
+            from: vec![addr("work@example.org")],
+            ..envelope(&["client@example.net"], &[])
+        };
         assert_eq!(identities.for_reply(&original).email, "work@example.org");
     }
 
