@@ -3,8 +3,9 @@ use std::slice;
 use engine::Address;
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address as BuilderAddress;
+use mail_builder::headers::content_type::ContentType;
 use mail_builder::headers::message_id::MessageId;
-use mail_builder::mime::make_boundary;
+use mail_builder::mime::{MimePart, make_boundary};
 
 use crate::ParsedMessage;
 use crate::parse::rfc822_date;
@@ -103,6 +104,42 @@ impl Draft {
 
 /// Serialises a draft to RFC 5322 bytes, ready for SMTP or an IMAP APPEND.
 pub fn build_message(draft: &Draft) -> Vec<u8> {
+    serialize(with_content(headers(draft), draft))
+}
+
+/// The draft's content (text and attachments) as one MIME entity without message headers, with
+/// CRLF line ends: what OpenPGP signs or encrypts (RFC 3156 §3).
+pub fn build_body(draft: &Draft) -> Vec<u8> {
+    let mut out = Vec::new();
+    with_content(MessageBuilder::new(), draft).serialize_body(&mut out);
+    out
+}
+
+/// A `multipart/signed` message (RFC 3156 §5): `entity` from [`build_body`], byte for byte, and
+/// the armored detached signature over it, made with SHA-256.
+pub fn build_signed(draft: &Draft, entity: &[u8], signature: &str) -> Vec<u8> {
+    let content_type = ContentType::new("multipart/signed")
+        .attribute("micalg", "pgp-sha256")
+        .attribute("protocol", "application/pgp-signature");
+    let parts = vec![
+        MimePart::raw(entity),
+        MimePart::new("application/pgp-signature", signature.as_bytes()).attachment("signature.asc"),
+    ];
+    serialize(headers(draft).body(MimePart::new(content_type, parts)))
+}
+
+/// A `multipart/encrypted` message (RFC 3156 §4) carrying the armored OpenPGP message.
+pub fn build_encrypted(draft: &Draft, armored: &str) -> Vec<u8> {
+    let content_type =
+        ContentType::new("multipart/encrypted").attribute("protocol", "application/pgp-encrypted");
+    let parts = vec![
+        MimePart::new("application/pgp-encrypted", b"Version: 1\r\n".as_slice()),
+        MimePart::new("application/octet-stream", armored.as_bytes()).attachment("encrypted.asc"),
+    ];
+    serialize(headers(draft).body(MimePart::new(content_type, parts)))
+}
+
+fn headers(draft: &Draft) -> MessageBuilder<'_> {
     let domain = draft
         .from
         .email
@@ -111,8 +148,7 @@ pub fn build_message(draft: &Draft) -> Vec<u8> {
     let mut builder = MessageBuilder::new()
         .message_id(format!("{}@{domain}", make_boundary(".")))
         .from(builder_address(&draft.from))
-        .subject(draft.subject.as_str())
-        .text_body(draft.text.as_str());
+        .subject(draft.subject.as_str());
     if !draft.to.is_empty() {
         builder = builder.to(builder_addresses(&draft.to));
     }
@@ -125,6 +161,11 @@ pub fn build_message(draft: &Draft) -> Vec<u8> {
     if !draft.references.is_empty() {
         builder = builder.references(MessageId::new_list(draft.references.iter().map(String::as_str)));
     }
+    builder
+}
+
+fn with_content<'d>(builder: MessageBuilder<'d>, draft: &'d Draft) -> MessageBuilder<'d> {
+    let mut builder = builder.text_body(draft.text.as_str());
     for attachment in &draft.attachments {
         builder = builder.attachment(
             attachment.content_type.as_str(),
@@ -132,6 +173,10 @@ pub fn build_message(draft: &Draft) -> Vec<u8> {
             attachment.data.as_slice(),
         );
     }
+    builder
+}
+
+fn serialize(builder: MessageBuilder<'_>) -> Vec<u8> {
     let mut out = Vec::new();
     builder.serialize(&mut out);
     out
@@ -402,5 +447,73 @@ mod tests {
     fn built_message_has_date() {
         let parsed = parse(&build_message(&Draft::forward(&original(), me())));
         assert!(parsed.envelope.date.is_some());
+    }
+
+    fn draft_with_attachment() -> Draft {
+        Draft {
+            text: "line one\nline two\n".into(),
+            attachments: vec![NewAttachment {
+                name: "notes.txt".into(),
+                content_type: "text/plain".into(),
+                data: b"remember".to_vec(),
+            }],
+            ..Draft::forward(&original(), me())
+        }
+    }
+
+    #[test]
+    fn body_has_no_bare_line_feeds() {
+        let body = build_body(&draft_with_attachment());
+        let bare = body
+            .iter()
+            .enumerate()
+            .any(|(i, &b)| b == b'\n' && (i == 0 || body[i - 1] != b'\r'));
+        assert!(!bare, "{}", String::from_utf8_lossy(&body));
+    }
+
+    #[test]
+    fn body_parses_as_the_draft_content() {
+        let parsed = parse(&build_body(&draft_with_attachment()));
+        assert_eq!(
+            (parsed.text.as_deref(), parsed.attachments.len()),
+            (Some("line one\r\nline two\r\n"), 1)
+        );
+    }
+
+    #[test]
+    fn signed_message_carries_entity_byte_for_byte() {
+        let draft = draft_with_attachment();
+        let entity = build_body(&draft);
+        let raw = build_signed(&draft, &entity, "-----BEGIN PGP SIGNATURE-----\r\n");
+        assert_eq!(
+            (parse(&raw).pgp, crate::pgp_payload(&raw)),
+            (
+                Some(crate::Pgp::MimeSigned),
+                Some(crate::PgpPayload::Signed {
+                    content: entity,
+                    signature: b"-----BEGIN PGP SIGNATURE-----\r\n".to_vec()
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn signed_message_keeps_headers() {
+        let draft = draft_with_attachment();
+        let parsed = parse(&build_signed(&draft, &build_body(&draft), "sig"));
+        assert_eq!(parsed.envelope.subject.as_deref(), Some("Fwd: Plans"));
+    }
+
+    #[test]
+    fn encrypted_message_carries_armored_payload() {
+        let armored = "-----BEGIN PGP MESSAGE-----\r\n\r\nabc\r\n-----END PGP MESSAGE-----\r\n";
+        let raw = build_encrypted(&draft_with_attachment(), armored);
+        assert_eq!(
+            (parse(&raw).pgp, crate::pgp_payload(&raw)),
+            (
+                Some(crate::Pgp::MimeEncrypted),
+                Some(crate::PgpPayload::Encrypted(armored.as_bytes().to_vec()))
+            )
+        );
     }
 }

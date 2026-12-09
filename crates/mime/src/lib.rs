@@ -5,6 +5,6 @@ mod build;
 mod parse;
 mod sanitize;
 
-pub use build::{Draft, NewAttachment, build_message};
-pub use parse::{Attachment, ParsedMessage, Pgp, parse};
+pub use build::{Draft, NewAttachment, build_body, build_encrypted, build_message, build_signed};
+pub use parse::{Attachment, ParsedMessage, Pgp, PgpPayload, parse, pgp_payload};
 pub use sanitize::{SanitizedHtml, html_to_text, sanitize_html};
