@@ -1,6 +1,4 @@
-use std::slice;
-
-use engine::{Address, Identity};
+use engine::{Address, Identities, Identity};
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address as BuilderAddress;
 use mail_builder::headers::message_id::MessageId;
@@ -17,7 +15,12 @@ pub struct Draft {
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
     pub subject: String,
+    /// The user's own words.
     pub text: String,
+    /// Plain signature of the sending identity, without the `-- ` separator.
+    pub signature: String,
+    /// The quoted original or forwarded message, placed below the signature.
+    pub quoted: String,
     /// Message-ID being replied to, without angle brackets.
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
@@ -33,9 +36,12 @@ pub struct NewAttachment {
 }
 
 impl Draft {
-    /// A reply from `me` to `original`: threading headers, `Re:` subject and the quoted body.
-    /// `all` also addresses the original's other recipients.
-    pub fn reply(original: &ParsedMessage, me: Address, all: bool) -> Draft {
+    /// A reply to `original` sent as the identity it was addressed to (or the default):
+    /// threading headers, `Re:` subject and the quoted body. `all` also addresses the
+    /// original's other recipients. None of `identities` is ever a recipient.
+    pub fn reply(original: &ParsedMessage, identities: &Identities, all: bool) -> Draft {
+        let identity = identities.for_reply(&original.envelope);
+        let ours: Vec<Address> = identities.all().iter().map(Identity::address).collect();
         let envelope = &original.envelope;
         let mut to = if original.reply_to.is_empty() {
             envelope.from.clone()
@@ -47,32 +53,30 @@ impl Draft {
             to.extend(envelope.to.iter().cloned());
             cc = envelope.cc.clone();
         }
-        to = distinct(to, slice::from_ref(&me));
+        to = distinct(to, &ours);
         if to.is_empty() {
-            to = distinct(envelope.to.clone(), slice::from_ref(&me));
+            to = distinct(envelope.to.clone(), &ours);
         }
-        let cc = distinct(cc, &[slice::from_ref(&me), &to].concat());
+        let cc = distinct(cc, &[ours.as_slice(), &to].concat());
         let sender = envelope.from.first().map_or_else(String::new, display);
         let attribution = match envelope.date {
             Some(date) => format!("On {}, {sender} wrote:", rfc822_date(date)),
             None => format!("{sender} wrote:"),
         };
         Draft {
-            from: me,
             to,
             cc,
             subject: prefixed("Re", &["re"], envelope.subject.as_deref()),
-            text: format!("\n\n{attribution}\n{}", quote(&original.plain_text())),
+            quoted: format!("\n\n{attribution}\n{}", quote(&original.plain_text())),
             in_reply_to: envelope.message_id.clone(),
             references: references(original),
-            reply_to: None,
-            attachments: Vec::new(),
+            ..Draft::new(identity)
         }
     }
 
-    /// A forward of `original` from `me`, with its headers and text inline. Recipients are
+    /// A forward of `original` from `identity`, with its headers and text inline. Recipients are
     /// left to the user; the original's attachments are not carried over.
-    pub fn forward(original: &ParsedMessage, me: Address) -> Draft {
+    pub fn forward(original: &ParsedMessage, identity: &Identity) -> Draft {
         let envelope = &original.envelope;
         let list = |addresses: &[Address]| addresses.iter().map(display).collect::<Vec<_>>().join(", ");
         let mut header = format!(
@@ -91,24 +95,49 @@ impl Draft {
             header.push_str(&format!("Cc: {}\n", list(&envelope.cc)));
         }
         Draft {
-            from: me,
             subject: prefixed("Fwd", &["fwd", "fw"], envelope.subject.as_deref()),
-            text: format!("\n\n{header}\n{}", original.plain_text()),
+            quoted: format!("\n\n{header}\n{}", original.plain_text()),
+            references: envelope.message_id.iter().cloned().collect(),
+            ..Draft::new(identity)
+        }
+    }
+
+    /// An empty draft from `identity`.
+    pub fn new(identity: &Identity) -> Draft {
+        Draft {
+            from: identity.address(),
             to: Vec::new(),
             cc: Vec::new(),
+            subject: String::new(),
+            text: String::new(),
+            signature: identity.signature.trim_end().to_owned(),
+            quoted: String::new(),
             in_reply_to: None,
-            references: envelope.message_id.iter().cloned().collect(),
-            reply_to: None,
+            references: Vec::new(),
+            reply_to: identity.reply_to.clone(),
             attachments: Vec::new(),
         }
     }
 
-    /// Sends the draft as `identity`: its address, Reply-To and signature.
+    /// Switches the sender to `identity`: its address, Reply-To and signature. The signature
+    /// is replaced, never added to, so switching repeatedly leaves one.
     pub fn as_identity(mut self, identity: &Identity) -> Draft {
         self.from = identity.address();
         self.reply_to = identity.reply_to.clone();
-        self.text = identity.sign(&self.text);
+        self.signature = identity.signature.trim_end().to_owned();
         self
+    }
+
+    /// The message body: the user's text, then the signature after a `-- ` separator
+    /// (RFC 3676 §4.3), then the quoted original.
+    pub fn body(&self) -> String {
+        let mut body = self.text.clone();
+        if !self.signature.is_empty() {
+            body.push_str("\n-- \n");
+            body.push_str(&self.signature);
+        }
+        body.push_str(&self.quoted);
+        body
     }
 }
 
@@ -123,7 +152,7 @@ pub fn build_message(draft: &Draft) -> Vec<u8> {
         .message_id(format!("{}@{domain}", make_boundary(".")))
         .from(builder_address(&draft.from))
         .subject(draft.subject.as_str())
-        .text_body(draft.text.as_str());
+        .text_body(draft.body());
     if !draft.to.is_empty() {
         builder = builder.to(builder_addresses(&draft.to));
     }
@@ -235,6 +264,26 @@ mod tests {
         addr(Some("Me"), "me@example.com")
     }
 
+    fn identity(email: &str, signature: &str) -> Identity {
+        Identity {
+            name: None,
+            email: email.into(),
+            reply_to: None,
+            signature: signature.into(),
+        }
+    }
+
+    fn me_identity() -> Identity {
+        Identity {
+            name: Some("Me".into()),
+            ..identity("me@example.com", "")
+        }
+    }
+
+    fn mine() -> Identities {
+        Identities::new(me_identity())
+    }
+
     fn original() -> ParsedMessage {
         ParsedMessage {
             envelope: Envelope {
@@ -254,7 +303,7 @@ mod tests {
 
     #[test]
     fn reply_threads_onto_original() {
-        let draft = Draft::reply(&original(), me(), false);
+        let draft = Draft::reply(&original(), &mine(), false);
         assert_eq!(
             (draft.in_reply_to.as_deref(), draft.references),
             (
@@ -268,7 +317,7 @@ mod tests {
     fn reply_threads_from_in_reply_to_when_parent_has_no_references() {
         let mut parent = original();
         parent.envelope.references.clear();
-        let draft = Draft::reply(&parent, me(), false);
+        let draft = Draft::reply(&parent, &mine(), false);
         assert_eq!(
             draft.references,
             vec!["m1@example.com".to_owned(), "m2@example.com".to_owned()]
@@ -277,16 +326,16 @@ mod tests {
 
     #[test]
     fn reply_quotes_body_under_attribution() {
-        let draft = Draft::reply(&original(), me(), false);
+        let draft = Draft::reply(&original(), &mine(), false);
         assert_eq!(
-            draft.text,
+            draft.quoted,
             "\n\nOn Sat, 20 Nov 2021 22:22:01 +0000, Ann <ann@example.com> wrote:\n> Lunch?\n>\n>> earlier"
         );
     }
 
     #[test]
     fn reply_addresses_sender_only() {
-        let draft = Draft::reply(&original(), me(), false);
+        let draft = Draft::reply(&original(), &mine(), false);
         assert_eq!(
             (draft.to, draft.cc),
             (vec![addr(Some("Ann"), "ann@example.com")], vec![])
@@ -298,14 +347,14 @@ mod tests {
         let mut msg = original();
         msg.reply_to = vec![addr(None, "list@example.com")];
         assert_eq!(
-            Draft::reply(&msg, me(), false).to,
+            Draft::reply(&msg, &mine(), false).to,
             vec![addr(None, "list@example.com")]
         );
     }
 
     #[test]
     fn reply_all_adds_recipients_without_me_or_duplicates() {
-        let draft = Draft::reply(&original(), me(), true);
+        let draft = Draft::reply(&original(), &mine(), true);
         assert_eq!(
             (draft.to, draft.cc),
             (
@@ -323,7 +372,7 @@ mod tests {
         let mut msg = original();
         msg.envelope.from = vec![me()];
         assert_eq!(
-            Draft::reply(&msg, me(), false).to,
+            Draft::reply(&msg, &mine(), false).to,
             vec![addr(None, "bob@example.com")]
         );
     }
@@ -332,17 +381,17 @@ mod tests {
     fn reply_keeps_existing_re_prefix() {
         let mut msg = original();
         msg.envelope.subject = Some("RE: Plans".into());
-        assert_eq!(Draft::reply(&msg, me(), false).subject, "RE: Plans");
+        assert_eq!(Draft::reply(&msg, &mine(), false).subject, "RE: Plans");
     }
 
     #[test]
     fn reply_adds_re_prefix() {
-        assert_eq!(Draft::reply(&original(), me(), false).subject, "Re: Plans");
+        assert_eq!(Draft::reply(&original(), &mine(), false).subject, "Re: Plans");
     }
 
     #[test]
     fn forward_includes_original_headers_and_text() {
-        let draft = Draft::forward(&original(), me());
+        let draft = Draft::forward(&original(), &me_identity());
         let expected = concat!(
             "\n\n---------- Forwarded message ----------\n",
             "From: Ann <ann@example.com>\n",
@@ -353,27 +402,86 @@ mod tests {
             "\nLunch?\n\n> earlier\n",
         );
         assert_eq!(
-            (draft.subject.as_str(), draft.text.as_str()),
+            (draft.subject.as_str(), draft.body().as_str()),
             ("Fwd: Plans", expected)
         );
     }
 
     #[test]
-    fn reply_as_identity_signs_above_the_quote_and_sets_reply_to() {
-        let work = Identity {
+    fn reply_is_sent_as_the_identity_it_was_addressed_to() {
+        let mut identities = mine();
+        identities.add(Identity {
             name: Some("Ada".into()),
-            email: "work@example.com".into(),
             reply_to: Some(addr(None, "desk@example.com")),
-            signature: "Ada\nExample Ltd".into(),
-        };
-        let draft = Draft::reply(&original(), me(), false).as_identity(&work);
+            ..identity("bob@example.com", "Ada\nExample Ltd\n")
+        });
+        let draft = Draft::reply(&original(), &identities, false);
+        assert_eq!(me_identity().address(), draft.from);
+        let mut msg = original();
+        msg.envelope.to = vec![addr(None, "bob@example.com")];
+        let draft = Draft::reply(&msg, &identities, false);
         let parsed = parse(&build_message(&draft));
-        let text = &draft.text;
-        let (signature, quote) = (text.find("\n-- \nAda\nExample Ltd"), text.find("> "));
-        assert!(signature.unwrap() < quote.unwrap(), "{text}");
         assert_eq!(
             (draft.from.email.as_str(), parsed.reply_to[0].email.as_str()),
-            ("work@example.com", "desk@example.com")
+            ("bob@example.com", "desk@example.com")
+        );
+    }
+
+    #[test]
+    fn signature_sits_between_the_users_text_and_the_quote() {
+        let mut identities = mine();
+        identities.add(identity("bob@example.com", "Ada"));
+        let mut msg = original();
+        msg.envelope.to = vec![addr(None, "bob@example.com")];
+        let mut draft = Draft::reply(&msg, &identities, false);
+        draft.text = "Hi Ann".into();
+        assert_eq!(
+            draft.body(),
+            "Hi Ann\n-- \nAda\n\nOn Sat, 20 Nov 2021 22:22:01 +0000, Ann <ann@example.com> wrote:\n> Lunch?\n>\n>> earlier"
+        );
+    }
+
+    #[test]
+    fn switching_identity_replaces_the_signature() {
+        let mut draft = Draft::forward(&original(), &identity("me@example.com", "Ada"));
+        draft.text = "FYI".into();
+        let draft = draft.as_identity(&identity("work@example.com", "Bob"));
+        let body = draft.body();
+        assert_eq!(
+            (
+                body.matches("\n-- \n").count(),
+                body.contains("Ada"),
+                body.starts_with("FYI\n-- \nBob\n")
+            ),
+            (1, false, true)
+        );
+    }
+
+    #[test]
+    fn empty_signature_adds_no_separator() {
+        let mut draft = Draft::new(&me_identity());
+        draft.text = "Hi".into();
+        assert_eq!(draft.body(), "Hi");
+    }
+
+    #[test]
+    fn reply_all_drops_every_one_of_our_identities() {
+        let mut identities = mine();
+        identities.add(identity("work@example.com", ""));
+        let mut msg = original();
+        msg.envelope.to = vec![addr(None, "work@example.com"), addr(None, "bob@example.com")];
+        msg.envelope.cc = vec![me(), addr(None, "cy@example.com")];
+        let draft = Draft::reply(&msg, &identities, true);
+        assert_eq!(
+            (draft.from.email.as_str(), draft.to, draft.cc),
+            (
+                "work@example.com",
+                vec![
+                    addr(Some("Ann"), "ann@example.com"),
+                    addr(None, "bob@example.com")
+                ],
+                vec![addr(None, "cy@example.com")]
+            )
         );
     }
 
@@ -385,6 +493,8 @@ mod tests {
             cc: vec![addr(None, "cy@example.com")],
             subject: "Grüße".into(),
             text: "Hallo Zoë\n".into(),
+            signature: String::new(),
+            quoted: String::new(),
             in_reply_to: Some("m2@example.com".into()),
             references: vec!["m1@example.com".into(), "m2@example.com".into()],
             reply_to: None,
@@ -424,7 +534,7 @@ mod tests {
 
     #[test]
     fn built_message_id_uses_sender_domain() {
-        let draft = Draft::forward(&original(), me());
+        let draft = Draft::forward(&original(), &me_identity());
         let id = parse(&build_message(&draft))
             .envelope
             .message_id
@@ -434,7 +544,7 @@ mod tests {
 
     #[test]
     fn built_message_has_date() {
-        let parsed = parse(&build_message(&Draft::forward(&original(), me())));
+        let parsed = parse(&build_message(&Draft::forward(&original(), &me_identity())));
         assert!(parsed.envelope.date.is_some());
     }
 }

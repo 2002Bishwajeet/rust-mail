@@ -17,21 +17,6 @@ impl Identity {
             email: self.email.clone(),
         }
     }
-
-    /// `text` with the signature inserted after the first line, which is left for the
-    /// user's own words, and above anything quoted. The separator is `-- ` with its
-    /// trailing space (RFC 3676 §4.3). An empty signature leaves `text` as it is.
-    pub fn sign(&self, text: &str) -> String {
-        let signature = self.signature.trim_end();
-        if signature.is_empty() {
-            return text.to_owned();
-        }
-        let rest = text.strip_prefix('\n').unwrap_or(text);
-        format!(
-            "\n-- \n{signature}{}{rest}",
-            if rest.is_empty() { "" } else { "\n" }
-        )
-    }
 }
 
 /// The identities of one account. There is always at least one, and one is the default.
@@ -201,24 +186,5 @@ mod tests {
         let mut identities = Identities::new(identity("me@example.com", ""));
         assert!(!identities.remove("me@example.com"));
         assert_eq!(identities.all().len(), 1);
-    }
-
-    #[test]
-    fn signature_follows_the_separator() {
-        let me = identity("me@example.com", "Ada\nExample Ltd\n");
-        assert_eq!(me.sign(""), "\n-- \nAda\nExample Ltd");
-    }
-
-    #[test]
-    fn signature_goes_above_the_quoted_text() {
-        let me = identity("me@example.com", "Ada");
-        let text = "\n\nAnn wrote:\n> hi";
-        assert_eq!(me.sign(text), "\n-- \nAda\n\nAnn wrote:\n> hi");
-    }
-
-    #[test]
-    fn empty_signature_leaves_the_text_alone() {
-        let me = identity("me@example.com", " \n");
-        assert_eq!(me.sign("\n\nAnn wrote:"), "\n\nAnn wrote:");
     }
 }
