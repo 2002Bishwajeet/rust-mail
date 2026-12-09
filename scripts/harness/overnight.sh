@@ -9,6 +9,11 @@ issues=$1 until=$2
 log=~/agent-work/rust-mail-run-$(date +%Y%m%d-%H%M).log
 mkdir -p ~/agent-work
 tmux kill-session -t rm-overnight 2>/dev/null || true
-tmux new-session -d -s rm-overnight -c "$PWD" \
-  "env CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 claude -p '/implement $issues --loop --until $until' --dangerously-skip-permissions > $log 2>&1; echo EXIT=\$? >> $log"
+# tmux's default shell may be fish, so the command runs under bash explicitly.
+cmd="export PATH=\$HOME/.local/bin:\$HOME/.cargo/bin:\$PATH CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0
+claude -p '/implement $issues --loop --until $until' --dangerously-skip-permissions > $log 2>&1
+echo EXIT=\$? >> $log"
+tmux new-session -d -s rm-overnight -c "$PWD" bash -c "$cmd"
+sleep 3
+tmux has-session -t rm-overnight 2>/dev/null || { echo "rm-overnight died at start; see $log" >&2; exit 1; }
 echo "started rm-overnight, log $log"
