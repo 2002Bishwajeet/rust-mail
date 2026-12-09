@@ -1,0 +1,31 @@
+From: Bob <bob@example.org>
+To: Alice <alice@example.org>
+Subject: Signed plans
+Date: Mon, 07 Dec 2026 10:00:00 +0000
+Message-ID: <signed@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/signed; micalg=pgp-sha256;
+ protocol="application/pgp-signature"; boundary="sig"
+
+This is an OpenPGP/MIME signed message (RFC 4880 and 3156)
+--sig
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+Hello Alice,
+
+the plans are attached in my head.
+
+Bob
+--sig
+Content-Type: application/pgp-signature; name="signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQQ4w7M3JWt0DxtCUIIRzM1jbtjb5wUCaxnP3wAKCRARzM1jbtjb
+57N1AQCc1kQfsjVYxz4yCppRaE2bWKyN5R4llkSvNYKvKNYGPwD8CnfDwz8CJFYH
+pazze4cHc3aiJka/iAI7ZP4FCk3EhQs=
+=i+cU
+-----END PGP SIGNATURE-----
+
+--sig--

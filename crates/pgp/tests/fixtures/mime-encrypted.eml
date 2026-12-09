@@ -1,0 +1,30 @@
+From: Bob <bob@example.org>
+To: Alice <alice@example.org>
+Subject: Secret plans
+Date: Mon, 07 Dec 2026 10:00:00 +0000
+Message-ID: <mime-encrypted@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/encrypted;
+ protocol="application/pgp-encrypted"; boundary="enc"
+
+This is an OpenPGP/MIME encrypted message (RFC 4880 and 3156)
+--enc
+Content-Type: application/pgp-encrypted
+
+Version: 1
+
+--enc
+Content-Type: application/octet-stream; name="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+hF4DgHwzxsh70iASAQdAYgnpFCyTmY7uRPmhskK/ChHIctaP9pHMh+IcWWWEGy0w
+GDiSMJphwK/Czf8OTJjb4RfV2Xkqzfp1IvOdXXvvdWCPhmX20OXWVx8ZHqrZeAjZ
+0rIBPADzxIjVdpl1Ge7BMvd8uC7/7XDIzMGm51AFNqHK7t1p8tn9WPD31Q0HODTz
+SfnCCxaoSWLuKqdk/FvliOsGfDbl7sqe2lX/hjBnedoN1BwDYtLmnxnaB9YGB3gv
+tlO2PRrXPR8mgISgtqsap1t+/6Uc1x0KOJRuklTy4ARsa7nRNy2ahcUTbuHZ7SP/
+JI8bUtiNh6Pll88DWWtfmeRr+b87nBPxzx4Rx0xTBRey5hzd
+=KHen
+-----END PGP MESSAGE-----
+
+--enc--

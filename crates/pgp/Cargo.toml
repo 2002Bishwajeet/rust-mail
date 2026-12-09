@@ -1,0 +1,18 @@
+[package]
+name = "mail-pgp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine = { path = "../engine" }
+mail-mime = { path = "../mime" }
+pgp = "0.22"
+# rPGP 0.22 takes its RNG from rand 0.8.
+rand = "0.8"
+thiserror = "2"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[lints]
+workspace = true
