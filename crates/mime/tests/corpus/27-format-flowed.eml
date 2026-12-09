@@ -1,0 +1,20 @@
+From: thunder@example.org
+To: bird@example.org
+Subject: Re: flowed text
+Date: Sun, 15 Dec 2024 13:00:00 +0000
+Message-ID: <flowed@example.org>
+In-Reply-To: <orig@example.org>
+References: <root@example.org> <orig@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8; format=flowed; delsp=yes
+Content-Transfer-Encoding: 8bit
+
+On 15/12/2024 12:00, bird@example.org wrote:
+> This is a long quoted line that a format=flowed client wrapped with a
+> trailing space so that it can be reflowed.
+>> And a second level quote.
+
+Agreed, see you there.
+
+--
+Signature

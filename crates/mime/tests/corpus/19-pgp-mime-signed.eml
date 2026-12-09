@@ -1,0 +1,29 @@
+From: Alice <alice@example.org>
+To: Bob <bob@example.org>
+Subject: Signed release notes
+Date: Thu, 12 Dec 2024 10:05:00 +0000
+Message-ID: <pgpsig@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/signed; micalg=pgp-sha256;
+ protocol="application/pgp-signature";
+ boundary="------------sigB4D"
+
+This is an OpenPGP/MIME signed message (RFC 4880 and 3156)
+--------------sigB4D
+Content-Type: text/plain; charset=UTF-8; format=flowed
+Content-Transfer-Encoding: 7bit
+
+Version 1.2.0 is out. Checksums are in the usual place.
+
+--------------sigB4D
+Content-Type: application/pgp-signature; name="OpenPGP_signature.asc"
+Content-Description: OpenPGP digital signature
+Content-Disposition: attachment; filename="OpenPGP_signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+
+wnsEARYIACMWIQexampleexampleexampleexampleexampleexampleexample
+=wxyz
+-----END PGP SIGNATURE-----
+
+--------------sigB4D--

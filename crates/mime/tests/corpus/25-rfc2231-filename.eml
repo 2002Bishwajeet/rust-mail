@@ -1,0 +1,30 @@
+From: hr@example.com
+To: new.hire@example.org
+Subject: Contract
+Date: Sat, 14 Dec 2024 09:00:00 +0000
+Message-ID: <rfc2231@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=zz
+
+--zz
+Content-Type: text/plain; charset=utf-8
+
+Please sign and return.
+
+--zz
+Content-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document;
+ name*=utf-8''Vertrag%20f%C3%BCr%20J%C3%BCrgen.docx
+Content-Disposition: attachment;
+ filename*0*=utf-8''Vertrag%20f%C3%BC;
+ filename*1*=r%20J%C3%BCrgen.docx
+Content-Transfer-Encoding: base64
+
+UEsDBBQAAAAIAA==
+
+--zz
+Content-Type: text/plain; charset=utf-8; name="notes.txt"
+Content-Disposition: attachment; filename="notes.txt"
+
+These notes are an attachment, not the body.
+
+--zz--

@@ -1,0 +1,60 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/02-outlook-related-cid.eml
+---
+from: Jane Smith <jane.smith@contoso.example>
+to: Team <team@contoso.example>
+cc: O'Brien, Pat <pat.obrien@contoso.example>
+reply-to: 
+subject: Q3 figures
+date: 1733148201
+message-id: AM0PR01MB1234ABCD5678EF90@AM0PR01MB1234.eurprd01.prod.outlook.com
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+  - image001.png | image/png | 70 bytes | cid image001.png@01DA1234.56789AB0
+--- text ---
+Hi team,
+
+Please find the Q3 figures below – we’re “on track”.
+
+Kind regards,
+Jane Smith
+
+--- sanitized html ---
+
+
+
+
+
+
+
+<div>
+<p>Hi team,</p>
+<p>&nbsp;</p>
+<p>Please find the Q3 figures below – we’re “on track”.</p>
+<p>&nbsp;</p>
+<p>Kind regards,</p>
+<p><b><span style="color:#1F3864">Jane Smith</span></b></p>
+<p><img width="120" height="40" style="width:1.25in;height:.4166in" src="attachment:0" alt="Contoso logo"></p>
+</div>
+
+
+
+--- remote resources ---
+--- html as text ---
+Hi team,
+
+
+
+Please find the Q3 figures below – we’re “on track”.
+
+
+
+Kind regards,
+
+Jane Smith
+
+[Contoso logo]

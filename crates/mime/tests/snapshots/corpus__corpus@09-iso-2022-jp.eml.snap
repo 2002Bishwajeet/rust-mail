@@ -1,0 +1,20 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/09-iso-2022-jp.eml
+---
+from: 山田太郎 <yamada@example.jp>
+to: tanaka@example.jp
+cc: 
+reply-to: 
+subject: 会議の件
+date: 1733706000
+message-id: jis@example.jp
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- text ---
+こんにちは。
+会議は明日の午後三時からです。
+よろしくお願いします。

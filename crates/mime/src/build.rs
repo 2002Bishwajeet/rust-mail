@@ -1,0 +1,406 @@
+use std::slice;
+
+use engine::Address;
+use mail_builder::MessageBuilder;
+use mail_builder::headers::address::Address as BuilderAddress;
+use mail_builder::headers::message_id::MessageId;
+use mail_builder::mime::make_boundary;
+
+use crate::ParsedMessage;
+use crate::parse::rfc822_date;
+
+/// An outgoing plain-text message. Bcc recipients are not part of the message; the SMTP
+/// envelope carries them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    pub from: Address,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub subject: String,
+    pub text: String,
+    /// Message-ID being replied to, without angle brackets.
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub attachments: Vec<NewAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAttachment {
+    pub name: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
+impl Draft {
+    /// A reply from `me` to `original`: threading headers, `Re:` subject and the quoted body.
+    /// `all` also addresses the original's other recipients.
+    pub fn reply(original: &ParsedMessage, me: Address, all: bool) -> Draft {
+        let envelope = &original.envelope;
+        let mut to = if original.reply_to.is_empty() {
+            envelope.from.clone()
+        } else {
+            original.reply_to.clone()
+        };
+        let mut cc = Vec::new();
+        if all {
+            to.extend(envelope.to.iter().cloned());
+            cc = envelope.cc.clone();
+        }
+        to = distinct(to, slice::from_ref(&me));
+        if to.is_empty() {
+            to = distinct(envelope.to.clone(), slice::from_ref(&me));
+        }
+        let cc = distinct(cc, &[slice::from_ref(&me), &to].concat());
+        let sender = envelope.from.first().map_or_else(String::new, display);
+        let attribution = match envelope.date {
+            Some(date) => format!("On {}, {sender} wrote:", rfc822_date(date)),
+            None => format!("{sender} wrote:"),
+        };
+        Draft {
+            from: me,
+            to,
+            cc,
+            subject: prefixed("Re", &["re"], envelope.subject.as_deref()),
+            text: format!("\n\n{attribution}\n{}", quote(&original.plain_text())),
+            in_reply_to: envelope.message_id.clone(),
+            references: references(original),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// A forward of `original` from `me`, with its headers and text inline. Recipients are
+    /// left to the user; the original's attachments are not carried over.
+    pub fn forward(original: &ParsedMessage, me: Address) -> Draft {
+        let envelope = &original.envelope;
+        let list = |addresses: &[Address]| addresses.iter().map(display).collect::<Vec<_>>().join(", ");
+        let mut header = format!(
+            "---------- Forwarded message ----------\nFrom: {}\n",
+            list(&envelope.from)
+        );
+        if let Some(date) = envelope.date {
+            header.push_str(&format!("Date: {}\n", rfc822_date(date)));
+        }
+        header.push_str(&format!(
+            "Subject: {}\nTo: {}\n",
+            envelope.subject.as_deref().unwrap_or_default(),
+            list(&envelope.to)
+        ));
+        if !envelope.cc.is_empty() {
+            header.push_str(&format!("Cc: {}\n", list(&envelope.cc)));
+        }
+        Draft {
+            from: me,
+            subject: prefixed("Fwd", &["fwd", "fw"], envelope.subject.as_deref()),
+            text: format!("\n\n{header}\n{}", original.plain_text()),
+            to: Vec::new(),
+            cc: Vec::new(),
+            in_reply_to: None,
+            references: envelope.message_id.iter().cloned().collect(),
+            attachments: Vec::new(),
+        }
+    }
+}
+
+/// Serialises a draft to RFC 5322 bytes, ready for SMTP or an IMAP APPEND.
+pub fn build_message(draft: &Draft) -> Vec<u8> {
+    let domain = draft
+        .from
+        .email
+        .rsplit_once('@')
+        .map_or("localhost", |(_, domain)| domain);
+    let mut builder = MessageBuilder::new()
+        .message_id(format!("{}@{domain}", make_boundary(".")))
+        .from(builder_address(&draft.from))
+        .subject(draft.subject.as_str())
+        .text_body(draft.text.as_str());
+    if !draft.to.is_empty() {
+        builder = builder.to(builder_addresses(&draft.to));
+    }
+    if !draft.cc.is_empty() {
+        builder = builder.cc(builder_addresses(&draft.cc));
+    }
+    if let Some(id) = &draft.in_reply_to {
+        builder = builder.in_reply_to(id.as_str());
+    }
+    if !draft.references.is_empty() {
+        builder = builder.references(MessageId::new_list(draft.references.iter().map(String::as_str)));
+    }
+    for attachment in &draft.attachments {
+        builder = builder.attachment(
+            attachment.content_type.as_str(),
+            attachment.name.as_str(),
+            attachment.data.as_slice(),
+        );
+    }
+    let mut out = Vec::new();
+    builder.serialize(&mut out);
+    out
+}
+
+fn builder_address(address: &Address) -> BuilderAddress<'_> {
+    BuilderAddress::new_address(address.name.as_deref(), address.email.as_str())
+}
+
+fn builder_addresses(addresses: &[Address]) -> BuilderAddress<'_> {
+    BuilderAddress::new_list(addresses.iter().map(builder_address).collect())
+}
+
+fn display(address: &Address) -> String {
+    match &address.name {
+        Some(name) => format!("{name} <{}>", address.email),
+        None => address.email.clone(),
+    }
+}
+
+/// `addresses` without duplicates and without any in `exclude`, compared by email.
+fn distinct(addresses: Vec<Address>, exclude: &[Address]) -> Vec<Address> {
+    let mut seen: Vec<String> = exclude.iter().map(|a| a.email.to_lowercase()).collect();
+    addresses
+        .into_iter()
+        .filter(|address| {
+            let email = address.email.to_lowercase();
+            let new = !seen.contains(&email);
+            seen.push(email);
+            new
+        })
+        .collect()
+}
+
+fn prefixed(prefix: &str, existing: &[&str], subject: Option<&str>) -> String {
+    let subject = subject.unwrap_or_default().trim();
+    let lower = subject.to_lowercase();
+    if existing.iter().any(|p| lower.starts_with(&format!("{p}:"))) {
+        subject.to_owned()
+    } else {
+        format!("{prefix}: {subject}")
+    }
+}
+
+fn quote(text: &str) -> String {
+    text.trim_end()
+        .lines()
+        .map(|line| match line {
+            "" => ">".to_owned(),
+            quoted if quoted.starts_with('>') => format!(">{quoted}"),
+            line => format!("> {line}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// RFC 5322 §3.6.4: the parent's References, or its In-Reply-To when it has none, then its
+/// Message-ID.
+fn references(original: &ParsedMessage) -> Vec<String> {
+    let envelope = &original.envelope;
+    let mut references = if envelope.references.is_empty() {
+        envelope.in_reply_to.iter().cloned().collect()
+    } else {
+        envelope.references.clone()
+    };
+    references.extend(envelope.message_id.iter().cloned());
+    references
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use engine::Envelope;
+
+    use super::*;
+    use crate::parse;
+
+    fn addr(name: Option<&str>, email: &str) -> Address {
+        Address {
+            name: name.map(str::to_owned),
+            email: email.to_owned(),
+        }
+    }
+
+    fn me() -> Address {
+        addr(Some("Me"), "me@example.com")
+    }
+
+    fn original() -> ParsedMessage {
+        ParsedMessage {
+            envelope: Envelope {
+                from: vec![addr(Some("Ann"), "ann@example.com")],
+                to: vec![me(), addr(None, "bob@example.com")],
+                cc: vec![addr(None, "cy@example.com"), addr(None, "ANN@example.com")],
+                subject: Some("Plans".into()),
+                date: Some(UNIX_EPOCH + Duration::from_secs(1_637_446_921)),
+                message_id: Some("m2@example.com".into()),
+                in_reply_to: Some("m1@example.com".into()),
+                references: vec!["m1@example.com".into()],
+            },
+            text: Some("Lunch?\n\n> earlier\n".into()),
+            ..ParsedMessage::default()
+        }
+    }
+
+    #[test]
+    fn reply_threads_onto_original() {
+        let draft = Draft::reply(&original(), me(), false);
+        assert_eq!(
+            (draft.in_reply_to.as_deref(), draft.references),
+            (
+                Some("m2@example.com"),
+                vec!["m1@example.com".to_owned(), "m2@example.com".to_owned()]
+            )
+        );
+    }
+
+    #[test]
+    fn reply_threads_from_in_reply_to_when_parent_has_no_references() {
+        let mut parent = original();
+        parent.envelope.references.clear();
+        let draft = Draft::reply(&parent, me(), false);
+        assert_eq!(
+            draft.references,
+            vec!["m1@example.com".to_owned(), "m2@example.com".to_owned()]
+        );
+    }
+
+    #[test]
+    fn reply_quotes_body_under_attribution() {
+        let draft = Draft::reply(&original(), me(), false);
+        assert_eq!(
+            draft.text,
+            "\n\nOn Sat, 20 Nov 2021 22:22:01 +0000, Ann <ann@example.com> wrote:\n> Lunch?\n>\n>> earlier"
+        );
+    }
+
+    #[test]
+    fn reply_addresses_sender_only() {
+        let draft = Draft::reply(&original(), me(), false);
+        assert_eq!(
+            (draft.to, draft.cc),
+            (vec![addr(Some("Ann"), "ann@example.com")], vec![])
+        );
+    }
+
+    #[test]
+    fn reply_prefers_reply_to() {
+        let mut msg = original();
+        msg.reply_to = vec![addr(None, "list@example.com")];
+        assert_eq!(
+            Draft::reply(&msg, me(), false).to,
+            vec![addr(None, "list@example.com")]
+        );
+    }
+
+    #[test]
+    fn reply_all_adds_recipients_without_me_or_duplicates() {
+        let draft = Draft::reply(&original(), me(), true);
+        assert_eq!(
+            (draft.to, draft.cc),
+            (
+                vec![
+                    addr(Some("Ann"), "ann@example.com"),
+                    addr(None, "bob@example.com")
+                ],
+                vec![addr(None, "cy@example.com")]
+            )
+        );
+    }
+
+    #[test]
+    fn reply_to_own_message_goes_to_its_recipients() {
+        let mut msg = original();
+        msg.envelope.from = vec![me()];
+        assert_eq!(
+            Draft::reply(&msg, me(), false).to,
+            vec![addr(None, "bob@example.com")]
+        );
+    }
+
+    #[test]
+    fn reply_keeps_existing_re_prefix() {
+        let mut msg = original();
+        msg.envelope.subject = Some("RE: Plans".into());
+        assert_eq!(Draft::reply(&msg, me(), false).subject, "RE: Plans");
+    }
+
+    #[test]
+    fn reply_adds_re_prefix() {
+        assert_eq!(Draft::reply(&original(), me(), false).subject, "Re: Plans");
+    }
+
+    #[test]
+    fn forward_includes_original_headers_and_text() {
+        let draft = Draft::forward(&original(), me());
+        let expected = concat!(
+            "\n\n---------- Forwarded message ----------\n",
+            "From: Ann <ann@example.com>\n",
+            "Date: Sat, 20 Nov 2021 22:22:01 +0000\n",
+            "Subject: Plans\n",
+            "To: Me <me@example.com>, bob@example.com\n",
+            "Cc: cy@example.com, ANN@example.com\n",
+            "\nLunch?\n\n> earlier\n",
+        );
+        assert_eq!(
+            (draft.subject.as_str(), draft.text.as_str()),
+            ("Fwd: Plans", expected)
+        );
+    }
+
+    #[test]
+    fn built_message_parses_back() {
+        let draft = Draft {
+            from: me(),
+            to: vec![addr(Some("Zoë"), "zoe@example.com")],
+            cc: vec![addr(None, "cy@example.com")],
+            subject: "Grüße".into(),
+            text: "Hallo Zoë\n".into(),
+            in_reply_to: Some("m2@example.com".into()),
+            references: vec!["m1@example.com".into(), "m2@example.com".into()],
+            attachments: vec![NewAttachment {
+                name: "notes.txt".into(),
+                content_type: "text/plain".into(),
+                data: b"remember".to_vec(),
+            }],
+        };
+        let parsed = parse(&build_message(&draft));
+        let envelope = &parsed.envelope;
+        assert_eq!(
+            (
+                &envelope.from,
+                &envelope.to,
+                &envelope.cc,
+                envelope.subject.as_deref(),
+                envelope.in_reply_to.as_deref(),
+                &envelope.references,
+                parsed.text.as_deref(),
+                parsed.attachments.len(),
+                parsed.attachments[0].name.as_deref(),
+            ),
+            (
+                &vec![me()],
+                &draft.to,
+                &draft.cc,
+                Some("Grüße"),
+                Some("m2@example.com"),
+                &draft.references,
+                Some("Hallo Zoë\r\n"),
+                1,
+                Some("notes.txt"),
+            )
+        );
+    }
+
+    #[test]
+    fn built_message_id_uses_sender_domain() {
+        let draft = Draft::forward(&original(), me());
+        let id = parse(&build_message(&draft))
+            .envelope
+            .message_id
+            .unwrap_or_default();
+        assert!(id.ends_with("@example.com"), "{id}");
+    }
+
+    #[test]
+    fn built_message_has_date() {
+        let parsed = parse(&build_message(&Draft::forward(&original(), me())));
+        assert!(parsed.envelope.date.is_some());
+    }
+}

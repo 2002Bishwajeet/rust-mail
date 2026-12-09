@@ -1,0 +1,18 @@
+From: sloppy@example.com
+To: you@example.org
+Subject: Broken encodings
+Date: Wed, 11 Dec 2024 08:10:00 +0000
+Message-ID: <badenc@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain; charset=x-made-up-charset
+
+Text in a charset nobody has heard of.
+--b
+Content-Type: application/octet-stream; name=data.bin
+Content-Transfer-Encoding: base64
+
+AAEC*AwQF!!!@@@
+--b--

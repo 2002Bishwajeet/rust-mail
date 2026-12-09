@@ -1,0 +1,20 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/25-rfc2231-filename.eml
+---
+from: hr@example.com
+to: new.hire@example.org
+cc: 
+reply-to: 
+subject: Contract
+date: 1734166800
+message-id: rfc2231@example.com
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+  - Vertrag für Jürgen.docx | application/vnd.openxmlformats-officedocument.wordprocessingml.document | 10 bytes | cid -
+  - notes.txt | text/plain | 46 bytes | cid -
+--- text ---
+Please sign and return.

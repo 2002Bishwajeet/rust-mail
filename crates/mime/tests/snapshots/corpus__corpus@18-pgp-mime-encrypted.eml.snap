@@ -1,0 +1,18 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/18-pgp-mime-encrypted.eml
+---
+from: Alice <alice@example.org>
+to: Bob <bob@example.org>
+cc: 
+reply-to: 
+subject: ...
+date: 1733997600
+message-id: pgpenc@example.org
+in-reply-to: -
+references: 
+pgp: Some(MimeEncrypted)
+attachments:
+  - - | application/pgp-encrypted | 12 bytes | cid -
+  - encrypted.asc | application/octet-stream | 129 bytes | cid -

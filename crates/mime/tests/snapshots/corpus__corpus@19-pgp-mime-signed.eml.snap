@@ -1,0 +1,19 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/19-pgp-mime-signed.eml
+---
+from: Alice <alice@example.org>
+to: Bob <bob@example.org>
+cc: 
+reply-to: 
+subject: Signed release notes
+date: 1733997900
+message-id: pgpsig@example.org
+in-reply-to: -
+references: 
+pgp: Some(MimeSigned)
+attachments:
+  - OpenPGP_signature.asc | application/pgp-signature | 134 bytes | cid -
+--- text ---
+Version 1.2.0 is out. Checksums are in the usual place.

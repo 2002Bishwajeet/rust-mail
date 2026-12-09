@@ -1,0 +1,40 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/24-hostile-html.eml
+---
+from: Security Team <security@examp1e-bank.example>
+to: victim@example.org
+cc: 
+reply-to: 
+subject: Verify your account
+date: 1734145200
+message-id: phish@examp1e-bank.example
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- sanitized html ---
+
+
+
+
+<p style="color:red">Your account is locked.</p>
+Unlock
+
+<a rel="noopener noreferrer">Click here</a> or <a href="https://evil.example/login" rel="noopener noreferrer">log in</a>.
+<img>
+
+
+<div style="background-image:url(remote:0)">styled</div>
+<div>escaped</div>
+
+
+--- remote resources ---
+  remote:0 = https://evil.example/bg.png
+--- html as text ---
+Your account is locked.
+
+Unlock Click here or [log in].
+styled
+escaped

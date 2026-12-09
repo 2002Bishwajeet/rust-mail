@@ -1,0 +1,19 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/22-forwarded-rfc822.eml
+---
+from: Bob <bob@example.org>
+to: Carol <carol@example.org>
+cc: 
+reply-to: 
+subject: Fwd: Invoice 2024-117
+date: 1734080400
+message-id: fwd@example.org
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+  - Invoice 2024-117.eml | message/rfc822 | 169 bytes | cid -
+--- text ---
+See the forwarded invoice below.

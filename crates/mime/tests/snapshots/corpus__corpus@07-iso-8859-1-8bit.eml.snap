@@ -1,0 +1,23 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/07-iso-8859-1-8bit.eml
+---
+from: François <francois@example.fr>
+to: equipe@example.fr
+cc: 
+reply-to: 
+subject: Café prêt
+date: 1733465700
+message-id: latin1@example.fr
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- text ---
+Bonjour à tous,
+
+Le café est prêt dans la cuisine. Ça sent très bon !
+
+-- 
+François
