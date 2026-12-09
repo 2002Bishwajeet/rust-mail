@@ -215,7 +215,7 @@ function landPrompt(issue, impl, prUrl) {
 3. ${ui ? `Screenshots: \`gh run download <run id of this PR's head> -n evidence -D /tmp/rm-land-${issue.number}\` and open every .png with Read. Each must show what the issue asks for, rendered properly. Missing, blank or wrong → outcome "rejected" with what is wrong.` : 'No screenshots for this issue.'}
 4. Read \`gh pr diff ${prUrl}\`. Reject only for: files outside the issue's scope that the change doesn't need, an ADR or licence violation, committed secrets or credentials, or attribution lines. Taste is not a reason.
 5. \`scripts/harness/merge-guard.sh ${prUrl.split('/').pop()} --merge\`. If GitHub says the branch is behind or conflicts, \`gh pr update-branch ${prUrl}\` and go back to step 2 (at most 3 times); a real conflict → outcome "ci-failed" with reason "merge conflict with main: <files>".
-6. Once merged: \`git -C ${repoRoot} worktree remove --force ${impl.worktreePath} 2>/dev/null; git -C ${repoRoot} branch -D ${impl.branch} 2>/dev/null; git -C ${repoRoot} worktree prune\`. Outcome "merged".`
+6. Once merged: \`git -C ${repoRoot} worktree remove --force ${impl.worktreePath} 2>/dev/null; git -C ${repoRoot} branch -D ${impl.branch} 2>/dev/null; git -C ${repoRoot} worktree prune; ${repoRoot}/scripts/harness/cleanup.sh > /dev/null 2>&1\`. Outcome "merged".`
 }
 
 function ciFixPrompt(issue, impl, prUrl, land) {
