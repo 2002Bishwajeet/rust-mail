@@ -601,7 +601,9 @@ mod tests {
                 content_type: "text/plain".into(),
                 data: b"remember".to_vec(),
             }],
-            ..Draft::forward(&original(), me())
+            quoted: String::new(),
+            signature: String::new(),
+            ..Draft::forward(&original(), &me_identity())
         }
     }
 
