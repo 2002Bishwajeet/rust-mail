@@ -2,7 +2,7 @@
 
 rust-mail should feel calm, fast and quiet: a reading tool, not a dashboard. Think of the restraint of Apple Mail and Mimestream with the keyboard speed of Superhuman, on GPUI Kit's shadcn-like base.
 
-This file sets product-level choices. Everything else follows GPUI Kit's Design Guides (`.claude/skills/gpui-kit-design-guides/`), which every UI change must read. Where they differ, this file wins.
+This file sets product-level choices. Everything else follows GPUI Kit's Design Guides (`.claude/skills/gpui-kit-design-guides/`), which every UI change must read. Where they differ, this file wins. The taste skill (`~/.claude/skills/design-taste-frontend`, app-screens guidance) is the bar for avoiding a generic, template look: apply its principles, not its web specifics.
 
 ## Principles
 
