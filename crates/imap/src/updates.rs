@@ -165,7 +165,8 @@ mod tests {
         updates.observe(b"* 30 EXISTS\r\n", false);
         updates.take_changed();
         updates.begin_select();
-        let response = format!("* 30 EXISTS\r\n* OK [UIDVALIDITY 1]\r\nA3 OK [READ-WRITE] SELECT completed\r\n{rest}");
+        let response =
+            format!("* 30 EXISTS\r\n* OK [UIDVALIDITY 1]\r\nA3 OK [READ-WRITE] SELECT completed\r\n{rest}");
         updates.observe(response.as_bytes(), false);
         updates.take_changed()
     }
