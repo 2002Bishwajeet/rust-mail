@@ -4,6 +4,7 @@
 //! [`Session`] answers them from a tokio TLS socket.
 
 mod convert;
+mod updates;
 
 use std::fmt::Display;
 use std::io;
@@ -27,6 +28,7 @@ use io_imap::rfc3501::search::ImapMessageSearchOptions;
 use io_imap::rfc3501::select::ImapMailboxSelectOptions;
 use io_imap::rfc3501::store::{ImapMessageStoreOptions, ImapMessageStoreSilent};
 use io_imap::rfc6851::r#move::ImapMessageMoveOptions;
+use io_imap::send::ImapFetchPartial;
 use io_imap::types::command::{FetchModifier, SelectParameter};
 use io_imap::types::core::{AString, Atom, TagGenerator, Vec1};
 use io_imap::types::extensions::enable::CapabilityEnable;
@@ -36,7 +38,7 @@ use io_imap::types::mailbox::Mailbox as ImapMailbox;
 use io_imap::types::response::{Capability, StatusKind};
 use io_imap::types::search::SearchKey;
 use io_imap::types::sequence::{SeqOrUid, Sequence, SequenceSet};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
@@ -45,21 +47,26 @@ use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
 
 use crate::convert::Fetched;
+use crate::updates::Updates;
 
 const READ_BUFFER: usize = 16 * 1024;
 /// Largest single response line plus literal; bounds what a body chunk may ask for.
 const MAX_RESPONSE: u32 = 100 * 1024 * 1024;
+/// How long the server has to complete IDLE after DONE before the connection counts as dead.
+const DONE_ANSWER: Duration = Duration::from_secs(10);
 
-/// One IMAP connection over implicit TLS.
-pub struct Session {
-    conn: Connection,
+/// One IMAP connection, over implicit TLS unless built on another stream.
+pub struct Session<S = TlsStream<TcpStream>> {
+    conn: Connection<S>,
     capabilities: Vec<Capability<'static>>,
 }
 
-struct Connection {
-    stream: TlsStream<TcpStream>,
+struct Connection<S> {
+    stream: S,
     fragmentizer: Fragmentizer,
     tags: TagGenerator,
+    updates: Updates,
+    fetching: bool,
 }
 
 impl Session {
@@ -74,10 +81,18 @@ impl Session {
             .connect(server_name, tcp)
             .await
             .map_err(network)?;
+        Self::start(stream).await
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
+    async fn start(stream: S) -> Result<Self> {
         let mut conn = Connection {
             stream,
             fragmentizer: Fragmentizer::new(MAX_RESPONSE),
             tags: TagGenerator::new(),
+            updates: Updates::new(),
+            fetching: false,
         };
         let greeting = conn.greeting().await.map_err(error)?;
         Ok(Self {
@@ -86,9 +101,10 @@ impl Session {
         })
     }
 
-    /// SELECT with QRESYNC (RFC 7162 §3.2.5): the mailbox state plus the UIDs expunged since
-    /// `modseq`, which the server reports as VANISHED (EARLIER). Needs a prior [`login`]
-    /// on a server offering QRESYNC; a changed UIDVALIDITY reports no UIDs.
+    /// SELECT with QRESYNC (RFC 7162 §3.2.5): the mailbox state plus the UID ranges expunged
+    /// since `modseq`, which the server reports as VANISHED (EARLIER). The ranges may span UIDs
+    /// the caller never had, up to `1:4294967295`; intersect them with the cached UIDs. Needs
+    /// a prior [`login`] on a server offering QRESYNC; a changed UIDVALIDITY reports none.
     ///
     /// [`login`]: ImapSession::login
     pub async fn select_qresync(
@@ -96,7 +112,7 @@ impl Session {
         mailbox: &str,
         uid_validity: UidValidity,
         modseq: ModSeq,
-    ) -> Result<(SyncState, Vec<Uid>)> {
+    ) -> Result<(SyncState, Vec<UidRange>)> {
         let known = NonZeroU32::new(uid_validity.get()).unwrap_or(NonZeroU32::MIN);
         let data = self
             .conn
@@ -104,12 +120,8 @@ impl Session {
             .await
             .map_err(|e| select_error(e, mailbox))?
             .data;
-        let vanished = data
-            .vanished_earlier
-            .iter()
-            .flat_map(|range| range.start().get()..=range.end().get())
-            .filter_map(Uid::new)
-            .collect();
+        self.conn.updates.take_changed();
+        let vanished = convert::uid_ranges(&data.vanished_earlier);
         Ok((convert::sync_state(&data)?, vanished))
     }
 
@@ -127,12 +139,18 @@ impl Session {
     ) -> Result<Vec<Vec1<MessageDataItem<'static>>>> {
         let opts = ImapMessageFetchOptions { uid: true, modifiers };
         let items = MacroOrMessageDataItemNames::MessageDataItemNames(items);
-        let out = self.conn.fetch(set, items, opts).await.map_err(error)?;
+        self.conn.fetching = true;
+        let out = self.conn.fetch(set, items, opts).await;
+        self.conn.fetching = false;
+        let out = out.map_err(error)?;
+        if !out.skipped.is_empty() || !out.partial.is_empty() {
+            return Err(Error::Protocol(undecoded(out.skipped.len(), &out.partial)));
+        }
         Ok(out.data.into_values().collect())
     }
 }
 
-impl ImapSession for Session {
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
     async fn login(&mut self, username: &str, password: &str) -> Result<()> {
         let opts = ImapLoginOptions {
             ensure_capabilities: true,
@@ -186,6 +204,7 @@ impl ImapSession for Session {
             .await
             .map_err(|e| select_error(e, mailbox))?
             .data;
+        self.conn.updates.take_changed();
         convert::sync_state(&data)
     }
 
@@ -321,18 +340,24 @@ impl ImapSession for Session {
         Ok(appended.and_then(|(_, uid)| Uid::new(uid)))
     }
 
+    /// `Changed` at once when an earlier command's response already reported a change.
     async fn idle(&mut self, timeout: Duration) -> Result<IdleEvent> {
-        match self.conn.idle(timeout).await? {
+        if self.conn.updates.take_changed() {
+            return Ok(IdleEvent::Changed);
+        }
+        let idle_data = self.conn.idle(timeout).await?;
+        match idle_data | self.conn.updates.take_changed() {
             true => Ok(IdleEvent::Changed),
             false => Ok(IdleEvent::TimedOut),
         }
     }
 }
 
-impl Connection {
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// Answers `coroutine`'s tag, read and write requests until it completes. With `idle`,
     /// a read still pending at the deadline, or mailbox data arriving, raises the flag so the
-    /// IDLE coroutine sends DONE; the returned bool says whether mailbox data arrived.
+    /// IDLE coroutine sends DONE; the returned bool says whether mailbox data arrived. A server
+    /// that has not completed IDLE [`DONE_ANSWER`] after DONE is a `TimedOut` error.
     async fn drive<C>(
         &mut self,
         mut coroutine: C,
@@ -344,6 +369,7 @@ impl Connection {
     {
         let mut buf = vec![0; READ_BUFFER];
         let mut changed = false;
+        let mut done_answer_by = None;
         let mut arg: Option<&[u8]> = None;
         let mut tag;
         loop {
@@ -364,9 +390,16 @@ impl Connection {
                 ImapIdleYield::WantsRead => {
                     let read = self.stream.read(&mut buf);
                     let n = match idle {
-                        Some((done, deadline)) if !done.load(Ordering::Relaxed) => {
-                            match tokio::time::timeout_at(deadline, read).await {
+                        None => read.await?,
+                        Some((done, deadline)) => {
+                            let done_sent = done.load(Ordering::Relaxed);
+                            let until = match done_sent {
+                                true => *done_answer_by.get_or_insert_with(|| Instant::now() + DONE_ANSWER),
+                                false => deadline,
+                            };
+                            match tokio::time::timeout_at(until, read).await {
                                 Ok(n) => n?,
+                                Err(_) if done_sent => return Err(io::ErrorKind::TimedOut.into()),
                                 Err(_) => {
                                     done.store(true, Ordering::Relaxed);
                                     arg = None;
@@ -374,11 +407,11 @@ impl Connection {
                                 }
                             }
                         }
-                        _ => read.await?,
                     };
                     if n == 0 {
                         return Err(io::ErrorKind::UnexpectedEof.into());
                     }
+                    self.updates.observe(&buf[..n], self.fetching);
                     arg = Some(&buf[..n]);
                 }
                 ImapIdleYield::Event(event) => {
@@ -414,7 +447,7 @@ impl Connection {
     }
 }
 
-impl ImapClientAsync for Connection {
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapClientAsync for Connection<S> {
     async fn run<C, T, E>(&mut self, coroutine: C) -> std::result::Result<T, ImapClientError>
     where
         C: ImapCoroutine<Yield = ImapYield, Return = std::result::Result<T, E>> + Send,
@@ -433,6 +466,22 @@ fn invalid(err: impl Display) -> Error {
 
 fn mailbox_arg(name: &str) -> Result<ImapMailbox<'static>> {
     ImapMailbox::try_from(name.to_owned()).map_err(|e| Error::Protocol(format!("mailbox name {name:?}: {e}")))
+}
+
+/// Names what a FETCH response lost: a summary missing its envelope, or a message missing
+/// altogether, would pass for complete data.
+fn undecoded(skipped_lines: usize, partial: &[ImapFetchPartial]) -> String {
+    let mut text = String::from("FETCH response did not decode:");
+    if skipped_lines > 0 {
+        text += &format!(" {skipped_lines} untagged line(s) skipped;");
+    }
+    for message in partial {
+        let failed: Vec<&str> = message.failed.iter().map(|item| item.name.as_str()).collect();
+        let uid = message.uid.map_or_else(|| "?".to_owned(), |uid| uid.to_string());
+        text += &format!(" message {} (UID {uid}) lost {};", message.seq, failed.join(", "));
+    }
+    text.pop();
+    text
 }
 
 fn uid_label(uid: Uid) -> String {
@@ -459,4 +508,120 @@ fn error(err: ImapClientError) -> Error {
 
 fn network(err: io::Error) -> Error {
     Error::Network(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
+
+    use super::*;
+
+    const SELECTED: &str = "* 30 EXISTS\r\n* OK [UIDVALIDITY 7] v\r\n* OK [UIDNEXT 31] n\r\n\
+                            * OK [HIGHESTMODSEQ 53] m\r\nTAG OK [READ-WRITE] selected\r\n";
+
+    /// A server that answers each command line with the next reply, `TAG` replaced by the
+    /// command's tag (for DONE, the IDLE's), then stays connected and silent.
+    async fn scripted(replies: &[&'static str]) -> Session<DuplexStream> {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let replies = replies.to_vec();
+        tokio::spawn(async move {
+            let mut server = BufReader::new(server);
+            let greeting = "* OK [CAPABILITY IMAP4rev1 CONDSTORE QRESYNC IDLE] ready\r\n";
+            server.get_mut().write_all(greeting.as_bytes()).await.unwrap();
+            let mut tag = String::new();
+            for reply in replies {
+                let mut line = String::new();
+                server.read_line(&mut line).await.unwrap();
+                if line != "DONE\r\n" {
+                    tag = line.split(' ').next().unwrap().to_owned();
+                }
+                let reply = reply.replace("TAG", &tag);
+                server.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        Session::start(client).await.unwrap()
+    }
+
+    fn uid(n: u32) -> Uid {
+        Uid::new(n).unwrap()
+    }
+
+    fn range(first: u32, last: u32) -> UidRange {
+        UidRange::new(uid(first), uid(last)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn vanished_earlier_over_every_uid_stays_one_range() {
+        let reply = "* 0 EXISTS\r\n* OK [UIDVALIDITY 7] v\r\n* OK [UIDNEXT 31] n\r\n\
+                     * OK [HIGHESTMODSEQ 60] m\r\n* VANISHED (EARLIER) 1:4294967295\r\n\
+                     TAG OK [READ-WRITE] selected\r\n";
+        let mut session = scripted(&[reply]).await;
+        let (_, vanished) = session
+            .select_qresync("INBOX", UidValidity::new(7).unwrap(), ModSeq::new(53).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(vanished, [range(1, u32::MAX)]);
+    }
+
+    #[tokio::test]
+    async fn fetch_with_an_undecodable_envelope_is_a_protocol_error() {
+        let reply = "* 1 FETCH (UID 1 FLAGS () ENVELOPE (\"date\" \"subject\"))\r\n\
+                     * 2 FETCH (UID 2 FLAGS () ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL))\r\n\
+                     TAG OK done\r\n";
+        let mut session = scripted(&[SELECTED, reply]).await;
+        session.select("INBOX").await.unwrap();
+        let result = session.fetch_summaries(range(1, 2)).await;
+        match result {
+            Err(Error::Protocol(text)) => {
+                assert!(text.contains("UID 1") && text.contains("ENVELOPE"), "{text}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_with_a_skipped_line_is_a_protocol_error() {
+        let reply = "* 1 FETCH (UID 1 BODY[]<0> {3}\r\nabc)\r\n* 2 FETCH \x01\r\nTAG OK done\r\n";
+        let mut session = scripted(&[SELECTED, reply]).await;
+        session.select("INBOX").await.unwrap();
+        let result = session.fetch_body_chunk(uid(1), 0, 3).await;
+        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_reports_an_exists_sent_with_an_earlier_fetch() {
+        let fetch = "* 31 EXISTS\r\n* 5 FETCH (UID 5 FLAGS (\\Seen) MODSEQ (54))\r\nTAG OK done\r\n";
+        let mut session = scripted(&[SELECTED, fetch]).await;
+        session.select("INBOX").await.unwrap();
+        let since = ModSeq::new(53).unwrap();
+        assert_eq!(session.fetch_flags_changed_since(since).await.unwrap().len(), 1);
+
+        let started = Instant::now();
+        let event = session.idle(Duration::from_secs(29 * 60)).await.unwrap();
+        assert_eq!((event, started.elapsed()), (IdleEvent::Changed, Duration::ZERO));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_times_out_when_the_fetch_brought_no_news() {
+        let fetch = "* 30 EXISTS\r\n* 5 FETCH (UID 5 FLAGS (\\Seen) MODSEQ (54))\r\nTAG OK done\r\n";
+        let mut session = scripted(&[SELECTED, fetch, "+ idling\r\n", "TAG OK idle done\r\n"]).await;
+        session.select("INBOX").await.unwrap();
+        session
+            .fetch_flags_changed_since(ModSeq::new(53).unwrap())
+            .await
+            .unwrap();
+        let event = session.idle(Duration::from_secs(60)).await.unwrap();
+        assert_eq!(event, IdleEvent::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_without_an_answer_to_done_is_a_network_error() {
+        let mut session = scripted(&[SELECTED, "+ idling\r\n"]).await;
+        session.select("INBOX").await.unwrap();
+        let started = Instant::now();
+        let result = session.idle(Duration::from_secs(60)).await;
+        assert!(matches!(result, Err(Error::Network(_))), "{result:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(60) + DONE_ANSWER);
+    }
 }

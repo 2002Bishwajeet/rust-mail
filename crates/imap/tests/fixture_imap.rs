@@ -316,7 +316,7 @@ async fn qresync_reports_vanished_uids_on_reconnect_after_a_delete() {
         .select_qresync("INBOX", before.uid_validity, before.highest_modseq.unwrap())
         .await
         .unwrap();
-    assert_eq!(vanished, [uid(3), uid(4)]);
+    assert_eq!(vanished, [range(3, 4)]);
     assert_eq!(after.message_count, before.message_count - 2);
 }
 
@@ -361,6 +361,32 @@ async fn idle_wakes_within_two_seconds_of_an_append_by_another_session() {
         "woke {latency:?} after the append"
     );
     assert_eq!(watcher.list_uids().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn idle_reports_an_append_announced_during_an_earlier_command() {
+    if !fresh_fixture() {
+        return;
+    }
+    let (mut watcher, state) = inbox(fixture::BOB).await;
+    let mut writer = login(fixture::BOB).await;
+    writer
+        .append("INBOX", &message(1), &Flags::default())
+        .await
+        .unwrap();
+    watcher
+        .fetch_flags_changed_since(state.highest_modseq.unwrap())
+        .await
+        .unwrap();
+
+    let started = Instant::now();
+    let event = watcher.idle(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(event, IdleEvent::Changed);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]

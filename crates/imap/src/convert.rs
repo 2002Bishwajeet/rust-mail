@@ -1,4 +1,5 @@
 use std::num::NonZeroU32;
+use std::ops::RangeInclusive;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use engine::{
@@ -12,7 +13,7 @@ use io_imap::types::fetch::MessageDataItem;
 use io_imap::types::flag::{Flag, FlagFetch, FlagNameAttribute};
 use io_imap::types::mailbox::Mailbox as ImapMailbox;
 use io_imap::types::sequence::{SeqOrUid, Sequence, SequenceSet};
-use mime::codec::rfc2047;
+use mail_parser::{DateTime, HeaderForm};
 
 pub(crate) fn mailbox_name(mailbox: &ImapMailbox<'_>) -> String {
     match mailbox {
@@ -114,6 +115,14 @@ pub(crate) fn uid_range(range: UidRange) -> SequenceSet {
     Sequence::Range(first, last).into()
 }
 
+/// The ranges as sent: a server may report `1:4294967295` (RFC 7162 §3.2.10).
+pub(crate) fn uid_ranges(ranges: &[RangeInclusive<NonZeroU32>]) -> Vec<UidRange> {
+    ranges
+        .iter()
+        .filter_map(|range| UidRange::new(Uid::new(range.start().get())?, Uid::new(range.end().get())?))
+        .collect()
+}
+
 /// `None` when `uids` is empty.
 pub(crate) fn uid_set(uids: &[Uid]) -> Option<SequenceSet> {
     SequenceSet::try_from(uids.iter().copied().map(non_zero).collect::<Vec<_>>()).ok()
@@ -204,25 +213,26 @@ fn bytes<'a>(value: &'a NString<'_>) -> Option<&'a [u8]> {
 }
 
 fn decode(raw: &[u8]) -> String {
-    rfc2047::decode_text(raw).into_owned()
+    HeaderForm::Text
+        .parse(raw)
+        .value()
+        .as_text()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn lossy(raw: &[u8]) -> String {
     String::from_utf8_lossy(raw).trim().to_owned()
 }
 
-/// RFC 5322 §3.3 date. The weekday is dropped first: it is informational and chrono rejects
-/// a wrong one, which real mailers send.
 fn date(raw: &[u8]) -> Option<SystemTime> {
-    let raw = std::str::from_utf8(raw).ok()?.trim();
-    let without_weekday = match raw.split_once(',') {
-        Some((weekday, rest)) if weekday.len() == 3 => rest,
-        _ => raw,
-    };
-    let seconds = chrono::DateTime::parse_from_rfc2822(without_weekday.trim())
-        .ok()?
-        .timestamp();
-    UNIX_EPOCH.checked_add(Duration::from_secs(u64::try_from(seconds).ok()?))
+    let date = HeaderForm::Date
+        .parse(raw)
+        .value()
+        .as_datetime()
+        .filter(DateTime::is_valid)?;
+    let seconds = u64::try_from(date.to_timestamp()).ok()?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
 }
 
 /// The `<id>` tokens of a References header (RFC 5322 §3.6.4).
@@ -489,6 +499,28 @@ mod tests {
             ..Flags::default()
         };
         assert!(matches!(imap_flags(&flags), Err(Error::Protocol(_))));
+    }
+
+    #[test]
+    fn vanished_ranges_stay_ranges() {
+        let all = NonZeroU32::MIN..=NonZeroU32::MAX;
+        assert_eq!(
+            uid_ranges(&[all]),
+            [UidRange::new(uid(1), uid(u32::MAX)).unwrap()]
+        );
+    }
+
+    #[test]
+    fn date_with_comments_and_obsolete_zone_parses() {
+        assert_eq!(
+            date(b"Wed, 11 Nov 2026 12:00:00 EST (Eastern)"),
+            date(b"Wed, 11 Nov 2026 17:00:00 +0000")
+        );
+    }
+
+    #[test]
+    fn unparseable_date_is_none() {
+        assert_eq!(date(b"yesterday"), None);
     }
 
     #[test]

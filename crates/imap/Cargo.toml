@@ -6,16 +6,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 engine = { path = "../engine" }
 io-imap = { version = "0.12", default-features = false, features = ["std"] }
-mime-rs = { version = "0.2", default-features = false, features = ["base64", "encoding"] }
+mail-parser = { version = "1.0", features = ["full_encoding"] }
 tokio = { version = "1", features = ["io-util", "net", "time"] }
 tokio-rustls = { version = "0.26", default-features = false }
 
 [dev-dependencies]
 fixture = { path = "../fixture" }
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 
 [lints]
 workspace = true
