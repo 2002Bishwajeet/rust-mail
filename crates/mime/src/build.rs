@@ -188,9 +188,15 @@ fn quote(text: &str) -> String {
         .join("\n")
 }
 
+/// RFC 5322 §3.6.4: the parent's References, or its In-Reply-To when it has none, then its
+/// Message-ID.
 fn references(original: &ParsedMessage) -> Vec<String> {
     let envelope = &original.envelope;
-    let mut references = envelope.references.clone();
+    let mut references = if envelope.references.is_empty() {
+        envelope.in_reply_to.iter().cloned().collect()
+    } else {
+        envelope.references.clone()
+    };
     references.extend(envelope.message_id.iter().cloned());
     references
 }
@@ -241,6 +247,17 @@ mod tests {
                 Some("m2@example.com"),
                 vec!["m1@example.com".to_owned(), "m2@example.com".to_owned()]
             )
+        );
+    }
+
+    #[test]
+    fn reply_threads_from_in_reply_to_when_parent_has_no_references() {
+        let mut parent = original();
+        parent.envelope.references.clear();
+        let draft = Draft::reply(&parent, me(), false);
+        assert_eq!(
+            draft.references,
+            vec!["m1@example.com".to_owned(), "m2@example.com".to_owned()]
         );
     }
 

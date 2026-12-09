@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ammonia::{Builder, UrlRelative};
@@ -48,7 +49,9 @@ pub fn sanitize_html(html: &str, attachments: &[Attachment]) -> SanitizedHtml {
         .attribute_filter(move |element, attribute, value| filter.attribute(element, attribute, value))
         .clean(html)
         .to_string();
-    let remote_resources = std::mem::take(&mut *resolver.remote());
+    let mut remote: Vec<_> = std::mem::take(&mut *resolver.remote()).into_iter().collect();
+    remote.sort_unstable_by_key(|&(_, index)| index);
+    let remote_resources = remote.into_iter().map(|(url, _)| url).collect();
     SanitizedHtml {
         html,
         remote_resources,
@@ -65,7 +68,7 @@ pub fn html_to_text(html: &str) -> String {
 
 struct Resolver {
     content_ids: Vec<Option<String>>,
-    remote: Mutex<Vec<String>>,
+    remote: Mutex<HashMap<String, usize>>,
 }
 
 impl Resolver {
@@ -99,14 +102,12 @@ impl Resolver {
             return None;
         }
         let mut remote = self.remote();
-        let index = remote.iter().position(|seen| seen == url).unwrap_or_else(|| {
-            remote.push(url.to_owned());
-            remote.len() - 1
-        });
+        let next = remote.len();
+        let index = *remote.entry(url.to_owned()).or_insert(next);
         Some(format!("remote:{index}"))
     }
 
-    fn remote(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+    fn remote(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
         self.remote.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -234,6 +235,20 @@ mod tests {
             out.html,
             r#"<img src="remote:0"><img src="remote:1"><img src="remote:0">"#
         );
+    }
+
+    #[test]
+    fn indexes_many_distinct_remote_urls_in_order() {
+        let url = |i: usize| format!("https://t.example/p?id={i}");
+        let html: String = (0..20_000)
+            .map(|i| format!(r#"<img src="{}">"#, url(i)))
+            .collect();
+        let out = clean(&html);
+        assert_eq!(
+            (out.remote_resources.len(), &out.remote_resources[19_999]),
+            (20_000, &url(19_999))
+        );
+        assert!(out.html.ends_with(r#"<img src="remote:19999">"#));
     }
 
     #[test]
