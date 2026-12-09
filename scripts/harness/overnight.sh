@@ -7,6 +7,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 issues=$1 until=$2
 log=~/agent-work/rust-mail-run-$(date +%Y%m%d-%H%M).log
+mkdir -p .harness && printf '%s\n%s\n%s\n' "$issues" "$until" "$log" > .harness/run-args
 mkdir -p ~/agent-work
 tmux kill-session -t rm-overnight 2>/dev/null || true
 # tmux's default shell may be fish, so the command runs under bash explicitly.
