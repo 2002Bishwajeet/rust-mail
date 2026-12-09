@@ -14,4 +14,9 @@ in-reply-to: -
 references: 
 pgp: None
 attachments:
-  - - | multipart/mixed | 73 bytes | cid -
+--- text ---
+--whatever
+Content-Type: text/plain
+
+Lost in the void.
+--whatever--

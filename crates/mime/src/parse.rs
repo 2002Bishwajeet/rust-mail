@@ -1,7 +1,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use engine::{Address, Envelope};
-use mail_parser::{AddressList, MessageParser, MessagePart, PartKind};
+use mail_parser::{AddressList, Message, MessageParser, MessagePart, PartKind};
 
 use crate::html_to_text;
 
@@ -60,8 +60,14 @@ pub fn parse(raw: &[u8]) -> ParsedMessage {
     let Some(message) = MessageParser::new().parse(raw) else {
         return ParsedMessage::default();
     };
-    let text = join_bodies(message.text_body(), |kind| matches!(kind, PartKind::Text));
-    let html = join_bodies(message.html_body(), |kind| matches!(kind, PartKind::Html));
+    let (unsplit, attachments): (Vec<_>, Vec<_>) = attachment_parts(&message)
+        .into_iter()
+        .partition(is_unsplit_multipart);
+    let unsplit_text = unsplit
+        .iter()
+        .map(|part| String::from_utf8_lossy(&part.decoded()).into_owned());
+    let text = join(bodies(message.text_body(), |kind| matches!(kind, PartKind::Text)).chain(unsplit_text));
+    let html = join(bodies(message.html_body(), |kind| matches!(kind, PartKind::Html)));
     let pgp = pgp_mime(message.root_part()).or_else(|| text.as_deref().and_then(inline_pgp));
     ParsedMessage {
         envelope: Envelope {
@@ -87,20 +93,44 @@ pub fn parse(raw: &[u8]) -> ParsedMessage {
         reply_to: addresses(message.reply_to()),
         text,
         html,
-        attachments: message.attachments().map(attachment).collect(),
+        attachments: attachments.into_iter().map(attachment).collect(),
         pgp,
     }
 }
 
-fn join_bodies<'m>(
+fn bodies<'m>(
     parts: impl Iterator<Item = MessagePart<'m>>,
     wanted: impl Fn(PartKind<'m>) -> bool,
-) -> Option<String> {
-    let bodies: Vec<_> = parts
-        .filter(|part| wanted(part.kind()))
-        .filter_map(|part| part.text())
-        .collect();
+) -> impl Iterator<Item = String> {
+    parts
+        .filter(move |part| wanted(part.kind()))
+        .filter_map(|part| part.text().map(|text| text.into_owned()))
+}
+
+fn join(bodies: impl Iterator<Item = String>) -> Option<String> {
+    let bodies: Vec<_> = bodies.collect();
     (!bodies.is_empty()).then(|| bodies.join("\n"))
+}
+
+/// Every leaf part that is not a text or HTML body part, in document order. mail-parser follows
+/// RFC 8621 §4.1.4, which leaves inline media shown in both bodies out of `attachments`.
+fn attachment_parts<'m>(message: &'m Message<'_>) -> Vec<MessagePart<'m>> {
+    let inline_media = message
+        .text_body()
+        .chain(message.html_body())
+        .filter(|part| !matches!(part.kind(), PartKind::Text | PartKind::Html));
+    let mut parts: Vec<_> = message.attachments().chain(inline_media).collect();
+    parts.sort_by_key(MessagePart::id);
+    parts.dedup_by_key(|part| part.id());
+    parts
+}
+
+/// A `multipart/*` part that could not be split, e.g. for want of a `boundary` parameter.
+fn is_unsplit_multipart(part: &MessagePart<'_>) -> bool {
+    !part.is_multipart()
+        && part
+            .content_type()
+            .is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("multipart"))
 }
 
 fn addresses(list: Option<AddressList<'_>>) -> Vec<Address> {
@@ -280,6 +310,69 @@ mod tests {
             content_id: Some("dot@example".into()),
         }];
         assert_eq!(msg.attachments, expected);
+    }
+
+    #[test]
+    fn inline_image_between_text_parts_is_an_attachment() {
+        let msg = parse(&crlf(&[
+            "Content-Type: multipart/mixed; boundary=b",
+            "",
+            "--b",
+            "Content-Type: text/plain",
+            "",
+            "before",
+            "--b",
+            "Content-Type: image/jpeg",
+            "Content-Disposition: inline; filename=IMG_1234.jpg",
+            "Content-Transfer-Encoding: base64",
+            "Content-ID: <x>",
+            "",
+            "AAECAwQF",
+            "--b",
+            "Content-Type: text/plain",
+            "",
+            "after",
+            "--b--",
+        ]));
+        let expected = vec![Attachment {
+            name: Some("IMG_1234.jpg".into()),
+            content_type: "image/jpeg".into(),
+            size: 6,
+            content_id: Some("x".into()),
+        }];
+        assert_eq!(
+            (msg.text.as_deref(), msg.attachments),
+            (Some("before\nafter"), expected)
+        );
+    }
+
+    #[test]
+    fn single_part_image_message_is_an_attachment() {
+        let msg = parse(&crlf(&[
+            "Content-Type: image/png; name=dot.png",
+            "Content-Transfer-Encoding: base64",
+            "",
+            "AAECAwQF",
+        ]));
+        assert_eq!(
+            (msg.attachments.len(), msg.attachments[0].name.as_deref()),
+            (1, Some("dot.png"))
+        );
+    }
+
+    #[test]
+    fn multipart_without_boundary_keeps_its_body_as_text() {
+        let msg = parse(&crlf(&[
+            "Content-Type: multipart/mixed",
+            "",
+            "--lost",
+            "Content-Type: text/plain",
+            "",
+            "Lost in the void.",
+            "--lost--",
+        ]));
+        assert!(msg.attachments.is_empty(), "{:?}", msg.attachments);
+        assert!(msg.text.is_some_and(|text| text.contains("Lost in the void.")));
     }
 
     #[test]

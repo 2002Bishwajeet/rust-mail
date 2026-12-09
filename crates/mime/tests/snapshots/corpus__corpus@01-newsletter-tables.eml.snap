@@ -65,20 +65,17 @@ Unsubscribe: https://example-news.com/unsubscribe?u=1
   remote:4 = https://cdn.example-news.com/story2.jpg
   remote:5 = https://track.example-news.com/open.gif?u=1&c=42
 --- html as text ---
-────────────────────────────────────────────────────────────────────────────────
-[[Example News]]                                                                
-────────────────────────────────────────────────────────────────────────────────
-# This week in Rust mail clients                                                
-                                                                                
-Three stories you might have missed, plus a deal on coffee.                     
-                                                                                
-──────────────────────────────────────┬─────────────────────────────────────────
-[Story one]                           │[Story two]                              
-                                      │                                         
-Story one: IMAP IDLE explained.       │Story two: why HTML email is hard.       
-──────────────────────────────────────┴─────────────────────────────────────────
-                                                                                
-[Read more]                                                                     
-────────────────────────────────────────────────────────────────────────────────
-You are receiving this because you subscribed. [Unsubscribe]                    
-────────────────────────────────────────────────────────────────────────────────
+[[Example News]]
+# This week in Rust mail clients
+
+Three stories you might have missed, plus a deal on coffee.
+
+[Story one]
+
+Story one: IMAP IDLE explained.
+[Story two]
+
+Story two: why HTML email is hard.
+
+[Read more]
+You are receiving this because you subscribed. [Unsubscribe]

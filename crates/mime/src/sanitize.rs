@@ -60,10 +60,14 @@ pub fn sanitize_html(html: &str, attachments: &[Attachment]) -> SanitizedHtml {
 
 /// Plain text of an HTML body, for previews, search and the fallback reader.
 pub fn html_to_text(html: &str) -> String {
-    html2text::config::plain_no_decorate()
+    let text = html2text::config::plain_no_decorate()
+        .raw_mode(true)
         .allow_width_overflow()
         .string_from_read(html.as_bytes(), 80)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    text.lines()
+        .map(|line| line.trim_end().to_owned() + "\n")
+        .collect()
 }
 
 struct Resolver {
@@ -320,5 +324,15 @@ mod tests {
     fn html_to_text_keeps_words_and_drops_markup() {
         let text = html_to_text("<h1>Title</h1><p>Hello <b>world</b></p><script>x()</script>");
         assert_eq!(text, "# Title\n\nHello world\n");
+    }
+
+    #[test]
+    fn html_to_text_of_table_layout_has_no_borders_or_padding() {
+        let text = html_to_text(
+            r#"<table width="600"><tr><td>Weekly digest</td></tr><tr><td>Story one</td><td>Story two</td></tr></table>"#,
+        );
+        assert!(text.trim_start().starts_with("Weekly digest"), "{text:?}");
+        assert!(!text.contains(['─', '│', '┬', '┴', '┼']), "{text:?}");
+        assert!(text.lines().all(|line| line == line.trim_end()), "{text:?}");
     }
 }
