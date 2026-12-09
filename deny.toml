@@ -3,6 +3,9 @@ all-features = true
 
 [advisories]
 yanked = "deny"
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable; io-imap, imap-codec and the async-imap fallback all depend on it (docs/spikes/io-imap.md)" },
+]
 
 # Permissive and file-level copyleft only: the product may be sold (CLAUDE.md, Dependencies).
 [licenses]
