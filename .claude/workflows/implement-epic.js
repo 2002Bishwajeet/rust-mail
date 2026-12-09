@@ -4,7 +4,8 @@ export const meta = {
   whenToUse: 'Run via /implement; args = { issues: [{number,title,size,area?,model?,effort?,dependsOn?,pr?,branch?}], repoRoot, deadline }',
   phases: [
     { title: 'Implement', detail: 'one worktree per issue, 2 at a time; model/effort follow Size' },
-    { title: 'Check', detail: 'scripts/gate.sh decides; a fresh reviewer reads the diff for M/L issues; 2 fix rounds' },
+    { title: 'Simplify', detail: 'M/L or large diffs: a fresh agent removes duplication, over-engineering and comment noise' },
+    { title: 'Check', detail: 'scripts/gate.sh decides; a fresh reviewer reads the diff for M/L issues; blockers and should-fix both fixed; 2 fix rounds' },
     { title: 'Publish', detail: 'PR on pass, STOP comment + blocked label otherwise', model: 'haiku' },
     { title: 'Land', detail: 'merge-guard waits for CI, land agent reads screenshots + diff, squash-merge; CI fix rounds' },
   ],
@@ -15,7 +16,7 @@ const MAX_FIX_ROUNDS = 2
 const MAX_CI_ROUNDS = 2
 const MAX_FAILS_IN_A_ROW = 3
 const LANES = 2 // 16 GB machine and cargo builds are heavy; serial.sh serialises builds anyway
-const { issues = [], repoRoot, deadline } = args || {}
+const { issues = [], repoRoot, deadline, epic } = args || {}
 
 const EFFORT = { S: 'medium', M: 'high', L: 'xhigh' }
 const UI_AREAS = /ui|app|render/
@@ -128,6 +129,14 @@ Write tests first for logic, then the code. ${HEAVY} ${GATE} ${UI_AREAS.test((is
 Work only inside this worktree, never in ${repoRoot} itself. Commit on the branch with conventional commits referencing #${issue.number}. ${NO_ATTRIBUTION} Don't push or open a PR; a later stage does. Before returning, run \`scripts/harness/serial.sh scripts/gate.sh --changed\` and make sure it passes, or say exactly what still fails.`
 }
 
+function simplifyPrompt(issue, impl) {
+  return `Simplify the change for issue #${issue.number} of ${REPO}, branch ${impl.branch}. ${cdInto(impl)} and work only there. Don't invoke skills or spawn subagents.
+
+Read \`git diff origin/main...HEAD\`, \`.claude/agents/comment-sicko.md\` and \`${repoRoot}/.claude/skills/rust-best-practices/SKILL.md\`. In the lines this branch added: delete comments that narrate code (keep only comment-sicko's exceptions; where a comment explained our own code, rename or extract instead), reuse existing helpers and types instead of near-copies (\`rg\` the repo), and cut what wasn't asked for: unused options and parameters, single-use traits or wrappers, needless clones and allocations, \`Box<dyn>\` where a generic or concrete type is enough, defensive code for impossible cases, dead code. Keep behaviour, tests, and anything the spec or ADRs require.
+If you changed anything: ${HEAVY} run \`scripts/harness/serial.sh scripts/gate.sh --changed\`; if it fails and you can't fix it quickly, \`git checkout -- .\` to drop your edits. Commit passing edits as \`refactor: simplify #${issue.number}\`. ${NO_ATTRIBUTION} Don't push.
+Return the implementer fields (status "done") with summary = what you removed, or "nothing to simplify".`
+}
+
 function checkPrompt(issue, impl) {
   return `Check issue #${issue.number} of ${REPO}, branch ${impl.branch}. ${cdInto(impl)} and work only there. Don't edit, commit or push.
 
@@ -150,7 +159,7 @@ function fixPrompt(issue, impl, check, review) {
   const failedExtra = (check?.extraChecks || []).filter((c) => String(c.exitCode) !== '0')
   return `You implemented issue #${issue.number} of ${REPO} on branch ${impl.branch}. ${cdInto(impl)} and work only there. ${CLOCK}
 
-Independent checks found these problems. Fix each one within the issue's scope (files the fix forces are in scope). Add a test for each real bug. If you judge a review finding wrong, leave it and say why in your summary.
+Independent checks found these problems. Fix each one, should-fix findings included, within the issue's scope (files the fix forces are in scope). Add a test for each real bug. If you judge a review finding wrong, leave it and say why in your summary.
 
 Gate failures:
 ${check?.gateFailures || '(none)'}
@@ -182,7 +191,9 @@ ${NO_ATTRIBUTION} No PR. Return result "stopped: <condition>".`
 2. \`git push -u origin ${impl.branch}\` (never to main).
 3. Write the PR body to a file: first line \`Closes #${issue.number}\`; \`## Summary\` for a human reviewer (what changed and why, from the notes below); \`## Checks\` with the gate result as a table \`check | exit\` from the gate JSON and the other checks as \`command | exit\`; remaining should-fix notes as a list; owner-only items as unchecked \`- [ ]\` boxes. ${NO_ATTRIBUTION}
 4. \`gh pr create -R ${REPO} --base main --head ${impl.branch} --label agent-harness --title ${JSON.stringify(`${issue.title} (#${issue.number})`)} --body-file <file>\`
-5. Only if there are should-fix notes: open one follow-up issue \`gh issue create -R ${REPO} --title ${JSON.stringify(`Follow-up to #${issue.number}: review notes`)} --body-file <file>\` with \`## Goal\`, \`## Scope\`, \`## Acceptance criteria\` (one box per note), \`## Verification\` (\`scripts/gate.sh\`), \`## STOP conditions\` (none beyond CLAUDE.md) and \`## Metadata\` (Size: S, Depends on: #${issue.number}, Area: ${issue.area || 'engine'}). Do not add the agent-ready label: follow-ups wait for the owner, so a run can't feed itself.
+5. Only if there are should-fix notes: open one follow-up issue \`gh issue create -R ${REPO} --title ${JSON.stringify(`Follow-up to #${issue.number}: review notes`)} --body-file <file>\` with \`## Goal\`, \`## Scope\`, \`## Acceptance criteria\` (one box per note), \`## Verification\` (\`scripts/gate.sh\`), \`## STOP conditions\` (none beyond CLAUDE.md) and \`## Metadata\` (Size: S, Depends on: #${issue.number}, Area: ${issue.area || 'engine'}). ${/^Follow-up to /.test(issue.title)
+    ? 'This issue is itself a follow-up, so do not schedule the new one: no agent-ready label (the owner decides), which keeps a run from feeding itself.'
+    : `Schedule it: add the \`agent-ready\` label, and attach it to the epic so the next wave picks it up: \`p=$(gh api repos/${REPO}/issues/${issue.number}/parent --jq .number 2>/dev/null || echo ${epic || ''})\`; if p is set, \`gh api -X POST repos/${REPO}/issues/$p/sub_issues -F sub_issue_id=$(gh api repos/${REPO}/issues/<new number> --jq .id)\`.`}
 Don't merge or wait for CI. Return the PR URL.
 
 Notes: ${JSON.stringify(impl.summary)}
@@ -245,8 +256,14 @@ async function runIssue(issue) {
   if (!impl) return { issue: issue.number, result: 'stopped: implementer died' }
   if (impl.status === 'stopped' && impl.condition === 'deadline') return { issue: issue.number, deadline: true, result: 'not started: deadline' }
 
-  // Small, contained changes skip the reviewer: the gate script and the checker cover them.
+  // Small, contained changes skip the simplifier and the reviewer: the gate script and the checker cover them.
   const wantsReview = size !== 'S' || (impl.linesChanged || 0) > 150
+  if (wantsReview && impl.status === 'done') {
+    const simp = await agent(simplifyPrompt(issue, impl), {
+      label: `simplify ${tag}`, phase: 'Simplify', schema: IMPL_SCHEMA, model: 'sonnet', effort: 'medium',
+    })
+    if (simp?.summary) log(`${tag}: simplify: ${simp.summary.slice(0, 160)}`)
+  }
   let check = null
   let review = null
   for (let round = 0; impl.status === 'done'; round++) {
@@ -265,13 +282,15 @@ async function runIssue(issue) {
     const gatePassed = /"pass":\s*true/.test(check.gateJson || '')
     const extraFailed = (check.extraChecks || []).some((c) => String(c.exitCode) !== '0')
     const blockers = (review?.findings || []).filter((f) => f.severity === 'blocker')
-    const clean = gatePassed && !extraFailed && !(check.unmetCriteria || []).length && !blockers.length
-    if (clean) break
+    const shouldFix = (review?.findings || []).filter((f) => f.severity === 'should-fix')
+    const passing = gatePassed && !extraFailed && !(check.unmetCriteria || []).length && !blockers.length
+    if (passing && !shouldFix.length) break
+    if (passing && round === MAX_FIX_ROUNDS) break // remaining should-fix notes become a follow-up issue
     if (round === MAX_FIX_ROUNDS) {
       impl = { ...impl, status: 'stopped', condition: 'checks still failing after fix rounds', details: [check.gateFailures, ...(check.unmetCriteria || []), ...blockers.map((f) => f.problem)].filter(Boolean).join('; ').slice(0, 2000) }
       break
     }
-    log(`${tag}: gate ${gatePassed ? 'pass' : 'FAIL'}, ${(check.unmetCriteria || []).length} unmet, ${blockers.length} blockers; fix round ${round + 1}`)
+    log(`${tag}: gate ${gatePassed ? 'pass' : 'FAIL'}, ${(check.unmetCriteria || []).length} unmet, ${blockers.length} blockers, ${shouldFix.length} should-fix; fix round ${round + 1}`)
     const fixed = await agent(fixPrompt(issue, impl, check, review), {
       label: `fix ${tag} (round ${round + 1})`, phase: 'Implement', schema: IMPL_SCHEMA, model, effort,
     })
