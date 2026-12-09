@@ -127,6 +127,8 @@ impl FakeMailbox {
             uid_validity: UidValidity::new(self.uid_validity)
                 .unwrap_or_else(|| unreachable!("fake UIDVALIDITY starts at 1")),
             uid_next: uid_of(self.uid_next),
+            message_count: u32::try_from(self.messages.len())
+                .unwrap_or_else(|_| unreachable!("fake mailboxes are small")),
             highest_modseq: Some(modseq_of(self.highest_modseq)),
         }
     }
@@ -192,6 +194,8 @@ impl ImapSession for FakeSession {
     }
 
     async fn select(&mut self, mailbox: &str) -> Result<SyncState> {
+        drop(self.authenticated()?);
+        self.selected = None;
         let mut state = self.authenticated()?;
         let sync = state.mailbox_mut(mailbox)?.sync_state();
         drop(state);
@@ -231,13 +235,17 @@ impl ImapSession for FakeSession {
         })
     }
 
-    async fn fetch_body(&mut self, uid: Uid) -> Result<Vec<u8>> {
+    async fn list_uids(&mut self) -> Result<Vec<Uid>> {
+        self.with_selected(|mailbox| mailbox.messages.iter().map(|m| uid_of(m.uid)).collect())
+    }
+
+    async fn fetch_body_chunk(&mut self, uid: Uid, offset: u64, max_len: u32) -> Result<Vec<u8>> {
         self.with_selected(|mailbox| {
-            mailbox
-                .messages
-                .iter()
-                .find(|m| m.uid == uid.get())
-                .map(|m| m.raw.clone())
+            mailbox.messages.iter().find(|m| m.uid == uid.get()).map(|m| {
+                let start = usize::try_from(offset).map_or(m.raw.len(), |o| o.min(m.raw.len()));
+                let end = start.saturating_add(max_len as usize).min(m.raw.len());
+                m.raw[start..end].to_vec()
+            })
         })?
         .ok_or_else(|| Error::NotFound(format!("UID {}", uid.get())))
     }
@@ -398,6 +406,17 @@ Hello.\r\n";
         }
     }
 
+    async fn body(session: &mut FakeSession, uid: Uid) -> Vec<u8> {
+        let mut body = Vec::new();
+        loop {
+            let chunk = session.fetch_body_chunk(uid, body.len() as u64, 7).await.unwrap();
+            if chunk.is_empty() {
+                return body;
+            }
+            body.extend(chunk);
+        }
+    }
+
     async fn logged_in(server: &FakeServer) -> FakeSession {
         let mut session = server.session();
         session.login("ada", "secret").await.unwrap();
@@ -492,13 +511,13 @@ Hello.\r\n";
     #[tokio::test]
     async fn appended_body_is_fetched_unchanged() {
         let (_server, mut session, _) = inbox_with_one_message().await;
-        assert_eq!(session.fetch_body(uid(1)).await.unwrap(), RAW);
+        assert_eq!(body(&mut session, uid(1)).await, RAW);
     }
 
     #[tokio::test]
     async fn fetching_a_missing_body_is_not_found() {
         let (_server, mut session, _) = inbox_with_one_message().await;
-        let err = session.fetch_body(uid(2)).await.unwrap_err();
+        let err = session.fetch_body_chunk(uid(2), 0, 16).await.unwrap_err();
         assert!(matches!(err, Error::NotFound(_)));
     }
 
@@ -627,7 +646,7 @@ Hello.\r\n";
         server.add_mailbox("Archive", Some(MailboxRole::Archive));
         session.move_messages(&[uid(1)], "Archive").await.unwrap();
         session.select("Archive").await.unwrap();
-        assert_eq!(session.fetch_body(uid(1)).await.unwrap(), RAW);
+        assert_eq!(body(&mut session, uid(1)).await, RAW);
     }
 
     #[tokio::test]
@@ -652,5 +671,53 @@ Hello.\r\n";
         other.append("INBOX", RAW, &Flags::default()).await.unwrap();
         let event = idler.idle(Duration::from_secs(1)).await.unwrap();
         assert_eq!(event, IdleEvent::Changed);
+    }
+
+    #[tokio::test]
+    async fn expunged_message_leaves_the_uid_list() {
+        let (_server, mut session, _) = inbox_with_one_message().await;
+        session.append("INBOX", RAW, &Flags::default()).await.unwrap();
+        let deleted = Flags {
+            deleted: true,
+            ..Flags::default()
+        };
+        session
+            .store_flags(&[uid(1)], StoreMode::Add, &deleted)
+            .await
+            .unwrap();
+        session.expunge(&[uid(1)]).await.unwrap();
+        assert_eq!(session.list_uids().await.unwrap(), [uid(2)]);
+    }
+
+    #[tokio::test]
+    async fn select_reports_the_message_count() {
+        let (_server, _session, state) = inbox_with_one_message().await;
+        assert_eq!(state.message_count, 1);
+    }
+
+    #[tokio::test]
+    async fn body_chunks_stop_at_the_end() {
+        let (_server, mut session, _) = inbox_with_one_message().await;
+        let past_end = RAW.len() as u64 + 10;
+        assert!(
+            session
+                .fetch_body_chunk(uid(1), past_end, 8)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_select_deselects_the_current_mailbox() {
+        let (_server, mut session, _) = inbox_with_one_message().await;
+        session.select("Nope").await.unwrap_err();
+        let err = session.expunge(&[uid(1)]).await.unwrap_err();
+        assert_eq!(err, Error::Protocol("no mailbox selected".into()));
+        let err = session
+            .store_flags(&[uid(1)], StoreMode::Add, &seen())
+            .await
+            .unwrap_err();
+        assert_eq!(err, Error::Protocol("no mailbox selected".into()));
     }
 }
