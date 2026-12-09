@@ -1,0 +1,19 @@
+From: Bob <bob@example.org>
+To: Alice <alice@example.org>
+Subject: Inline encrypted
+Date: Mon, 07 Dec 2026 10:00:00 +0000
+Message-ID: <inline-encrypted@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+-----BEGIN PGP MESSAGE-----
+
+hF4Dfx13yElPsj0SAQdAhvYA+MvUUzhPZOMDI/BBZzg7SZCau1Dbr7vGjBVhxjcw
+20RD2V4ARsJZFzTnARrXkow5xMlYDmi16wDCymHWS8YWoVXxC3Mz7DcXfmh2Ps0g
+0sAVAZH3Z9/mIGercoscmrS9eaJRYj2XKXPwOXqKAjztZQ1wx/dBSRDzV4F1TPg8
+/K6ln2Mfpxmn2W7HRRyXz4Xofo/HczP+WYqZ0HT+Pk6oWTVUkh8szmVOpQECwodb
+KBmyEyXl41DmYnGGJH/xE1GRbhRM90F7w2y8ly+AGyAtzUyFqL3gcuujo/5usgER
+s+iBGZxMLgwcDnaVwDESJgtYG0RZ1tj/lt3dbNNoYAneBi29Cmw4Dllq6sorK86x
+C7LA01Z+OkidP6DG7k5pmhZo3FDz66JO
+=e7MV
+-----END PGP MESSAGE-----

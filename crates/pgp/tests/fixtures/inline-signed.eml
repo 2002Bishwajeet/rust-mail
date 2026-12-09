@@ -1,0 +1,22 @@
+From: Bob <bob@example.org>
+To: Alice <alice@example.org>
+Subject: Inline signed
+Date: Mon, 07 Dec 2026 10:00:00 +0000
+Message-ID: <inline-signed@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Hello Alice,
+
+- - inline plans
+
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQTwxrPTSstGkkAt/Ga8CCT8RQXBaAUCaxnM9wAKCRC8CCT8RQXB
+aNHTAP94TE8ounfnqMu4BaQ5zknY0H6kkN0pi/a8YYwIWxmshgEA/HFq3nP6muRI
+RylGursjSYhh5aI8o0hU2zavrBTt1QI=
+=kysz
+-----END PGP SIGNATURE-----
