@@ -182,6 +182,22 @@ mod tests {
     }
 
     #[test]
+    fn select_completion_split_across_reads_still_separates_the_change() {
+        let mut updates = Updates::new();
+        updates.begin_select();
+        for part in [
+            "* 30 EXISTS\r\nA3 OK [READ-WR",
+            "ITE] done\r\n* 3",
+            "1 EXISTS\r\n",
+        ] {
+            updates.observe(part.as_bytes(), false);
+        }
+        assert_eq!((updates.take_changed(), updates.take_changed()), (true, false));
+        updates.observe(b"* 31 EXISTS\r\n", false);
+        assert!(!updates.take_changed());
+    }
+
+    #[test]
     fn change_is_reported_once() {
         let mut updates = Updates::new();
         updates.observe(b"* 1 EXPUNGE\r\n", false);
