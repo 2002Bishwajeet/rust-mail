@@ -1,0 +1,16 @@
+From: Bob <bob@example.org>
+To: Alice <alice@example.org>
+Subject: Inline signed message
+Date: Mon, 07 Dec 2026 10:00:00 +0000
+Message-ID: <inline-signed-message@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+-----BEGIN PGP MESSAGE-----
+
+owGbwMvMwCUmeOZsct6N288ZTysnMWRLnr/vkZqTk6/gmJOZnKrDxaWrkJmXk5mX
+qlCQk5hXzNVRysIgxsUgK6bIYnF4s7lqdgm/tFNAE8wQViaQCQxcnAIwkdsvGBlm
+iz4y77Jecqs0ZYPGkxA2z7igLxlxX5/Ycc/ff/AN11QVRob5W82PnNVqtH7t7Luj
+NVxZ7WBICrf2x29f8wunXztQmcoPAA==
+=kwSd
+-----END PGP MESSAGE-----

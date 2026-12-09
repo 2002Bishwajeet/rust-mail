@@ -110,6 +110,21 @@ fn encrypted_message_reaches_every_recipient() {
 }
 
 #[test]
+fn copy_to_yourself_needs_no_public_key_of_your_own() {
+    let (ann, bob) = (person("Ann"), person("Bob"));
+    let mut message = to(&ann, &bob);
+    message.cc = vec![address("Ann", "Ann@Example.org")];
+    let raw = protect(
+        &message,
+        Protection::Encrypt,
+        slice::from_ref(&bob.key),
+        &ann.store,
+    )
+    .unwrap();
+    assert!(open(&raw, &[], &ann.store).is_ok());
+}
+
+#[test]
 fn signed_and_encrypted_message_verifies_after_decryption() {
     let (ann, bob, raw) = ann_to_bob(Protection::SignAndEncrypt);
     let opened = open(&raw, slice::from_ref(&ann.key), &bob.store).unwrap();

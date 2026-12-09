@@ -185,6 +185,88 @@ fn text_outside_the_inline_block_is_not_shown_as_signed() {
 }
 
 #[test]
+fn attachment_beside_the_inline_block_is_not_shown_as_signed() {
+    let raw = fixture("inline-signed.eml").replace(
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Content-Type: multipart/mixed; boundary=\"mix\"\r\n\r\n\
+         --mix\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
+    ) + "--mix\r\nContent-Type: application/pdf\r\n\
+         Content-Disposition: attachment; filename=\"invoice.pdf\"\r\n\r\n%PDF\r\n--mix--\r\n";
+    let opened = open(raw.as_bytes(), &[public("bob")], &MemoryStore::default()).unwrap();
+    assert_eq!(
+        (opened.signature, opened.message.attachments),
+        (by_bob(SignatureStatus::Valid), vec![])
+    );
+}
+
+/// `raw` with the data of its signature block replaced by something that is not a signature.
+fn with_garbled_signature(raw: &str) -> String {
+    let start = raw.find("-----BEGIN PGP SIGNATURE-----").unwrap();
+    let end = raw.find("-----END PGP SIGNATURE-----").unwrap();
+    format!(
+        "{}-----BEGIN PGP SIGNATURE-----\r\n\r\nnot a signature\r\n{}",
+        &raw[..start],
+        &raw[end..]
+    )
+}
+
+const UNREADABLE: Option<SignatureCheck> = Some(SignatureCheck {
+    status: SignatureStatus::Invalid,
+    signer: None,
+});
+
+#[test]
+fn mime_signed_with_garbled_signature_is_invalid_but_readable() {
+    let raw = with_garbled_signature(&fixture("mime-signed.eml"));
+    let opened = open(raw.as_bytes(), &[public("bob")], &MemoryStore::default()).unwrap();
+    assert_eq!(
+        (
+            opened.signature.clone(),
+            text(&opened).contains("the plans are attached")
+        ),
+        (UNREADABLE, true)
+    );
+}
+
+#[test]
+fn inline_signed_with_garbled_signature_is_invalid_but_readable() {
+    let raw = with_garbled_signature(&fixture("inline-signed.eml"));
+    let opened = open(raw.as_bytes(), &[public("bob")], &MemoryStore::default()).unwrap();
+    assert_eq!(
+        (opened.signature.clone(), text(&opened).contains("inline plans")),
+        (UNREADABLE, true)
+    );
+}
+
+#[test]
+fn inline_signed_without_signature_end_is_invalid_but_readable() {
+    let raw = fixture("inline-signed.eml").replace("-----END PGP SIGNATURE-----", "");
+    let opened = open(raw.as_bytes(), &[public("bob")], &MemoryStore::default()).unwrap();
+    assert_eq!(
+        (opened.signature.clone(), text(&opened).contains("inline plans")),
+        (UNREADABLE, true)
+    );
+}
+
+#[test]
+fn inline_signed_only_pgp_message_verifies_unencrypted() {
+    let opened = open(
+        fixture("inline-signed-message.eml").as_bytes(),
+        &[public("bob")],
+        &MemoryStore::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        (opened.encrypted, opened.signature.clone(), text(&opened)),
+        (
+            false,
+            by_bob(SignatureStatus::Valid),
+            "Hello Alice,\n\n- inline plans\n".to_owned()
+        )
+    );
+}
+
+#[test]
 fn inline_encrypted_decrypts_and_verifies() {
     let opened = open_fixture("inline-encrypted.eml");
     assert_eq!(

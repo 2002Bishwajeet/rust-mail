@@ -32,6 +32,12 @@ pub enum SignatureStatus {
     UnknownKey,
 }
 
+/// A signature block that does not parse, which anyone can send, so it never fails the message.
+const UNREADABLE_SIGNATURE: SignatureCheck = SignatureCheck {
+    status: SignatureStatus::Invalid,
+    signer: None,
+};
+
 const MESSAGE_BEGIN: &str = "-----BEGIN PGP MESSAGE-----";
 const MESSAGE_END: &str = "-----END PGP MESSAGE-----";
 const SIGNED_BEGIN: &str = "-----BEGIN PGP SIGNED MESSAGE-----";
@@ -47,23 +53,29 @@ pub fn open(raw: &[u8], keyring: &[PublicKey], store: &impl SecretKeyStore) -> R
         Some(Pgp::MimeEncrypted | Pgp::MimeSigned) => open_mime(raw, keyring, store)?,
         Some(Pgp::InlineEncrypted) => {
             let block = armored_block(text, MESSAGE_BEGIN, MESSAGE_END)?;
-            let (plain, signature) = decrypt(block.as_bytes(), keyring, store)?;
+            let read = read_message(block.as_bytes(), keyring, store)?;
             inline(
                 &outer,
-                String::from_utf8_lossy(&plain).into_owned(),
-                true,
-                signature,
+                String::from_utf8_lossy(&read.plain).into_owned(),
+                read.encrypted,
+                read.signature,
             )
         }
         Some(Pgp::InlineSigned) => {
-            let block = armored_block(text, SIGNED_BEGIN, SIGNED_END)?;
-            let (cleartext, _) = CleartextSignedMessage::from_string(block)?;
-            let signed = cleartext.signed_text();
-            let signature = cleartext
-                .signatures()
-                .first()
-                .map(|sig| verify(sig, signed.as_bytes(), keyring));
-            inline(&outer, signed, false, signature)
+            let (shown, check) = match clearsigned(text) {
+                Ok(cleartext) => {
+                    let signed = cleartext.signed_text();
+                    let check = cleartext
+                        .signatures()
+                        .first()
+                        .map_or(UNREADABLE_SIGNATURE, |sig| {
+                            verify(sig, signed.as_bytes(), keyring)
+                        });
+                    (signed, check)
+                }
+                Err(_) => (text.to_owned(), UNREADABLE_SIGNATURE),
+            };
+            inline(&outer, shown, false, Some(check))
         }
         None => Opened {
             message: outer.clone(),
@@ -81,18 +93,21 @@ pub fn open(raw: &[u8], keyring: &[PublicKey], store: &impl SecretKeyStore) -> R
 fn open_mime(raw: &[u8], keyring: &[PublicKey], store: &impl SecretKeyStore) -> Result<Opened> {
     match pgp_payload(raw) {
         Some(PgpPayload::Encrypted(data)) => {
-            let (entity, signature) = decrypt(&data, keyring, store)?;
-            let mut inner = open_mime(&entity, keyring, store)?;
-            inner.encrypted = true;
-            inner.signature = inner.signature.or(signature);
+            let read = read_message(&data, keyring, store)?;
+            let mut inner = open_mime(&read.plain, keyring, store)?;
+            inner.encrypted |= read.encrypted;
+            inner.signature = inner.signature.or(read.signature);
             Ok(inner)
         }
         Some(PgpPayload::Signed { content, signature }) => {
-            let (detached, _) = DetachedSignature::from_reader_single(signature.as_slice())?;
+            let check = match DetachedSignature::from_reader_single(signature.as_slice()) {
+                Ok((detached, _)) => verify(&detached.signature, &content, keyring),
+                Err(_) => UNREADABLE_SIGNATURE,
+            };
             Ok(Opened {
                 message: parse(&content),
                 encrypted: false,
-                signature: Some(verify(&detached.signature, &content, keyring)),
+                signature: Some(check),
             })
         }
         None => Ok(Opened {
@@ -103,18 +118,24 @@ fn open_mime(raw: &[u8], keyring: &[PublicKey], store: &impl SecretKeyStore) -> 
     }
 }
 
-/// The message showing only `text` from the armored block: what surrounds the block is neither
-/// signed nor encrypted, so it must not appear under the block's indicators.
+/// The message showing only `text` from the armored block: what surrounds the block, other
+/// body parts and attachments included, is neither signed nor encrypted, so it must not appear
+/// under the block's indicators.
 fn inline(outer: &ParsedMessage, text: String, encrypted: bool, signature: Option<SignatureCheck>) -> Opened {
     Opened {
         message: ParsedMessage {
             text: Some(text),
-            html: None,
-            ..outer.clone()
+            pgp: outer.pgp,
+            ..ParsedMessage::default()
         },
         encrypted,
         signature,
     }
+}
+
+fn clearsigned(text: &str) -> Result<CleartextSignedMessage> {
+    let block = armored_block(text, SIGNED_BEGIN, SIGNED_END)?;
+    Ok(CleartextSignedMessage::from_string(block)?.0)
 }
 
 fn armored_block<'t>(text: &'t str, begin: &str, end: &str) -> Result<&'t str> {
@@ -123,25 +144,28 @@ fn armored_block<'t>(text: &'t str, begin: &str, end: &str) -> Result<&'t str> {
     block.ok_or_else(|| Error::Pgp(format!("no complete {begin} block")))
 }
 
-/// The plaintext of an OpenPGP message, armored or binary, and the check of the signature
-/// inside it, if any.
-fn decrypt(
-    data: &[u8],
-    keyring: &[PublicKey],
-    store: &impl SecretKeyStore,
-) -> Result<(Vec<u8>, Option<SignatureCheck>)> {
-    let secret_keys = secret_keys(store)?;
-    let (message, _) = Message::from_reader(data)?;
+struct ReadMessage {
+    plain: Vec<u8>,
+    encrypted: bool,
+    signature: Option<SignatureCheck>,
+}
+
+/// The plaintext of an OpenPGP message, armored or binary and encrypted or only signed, and the
+/// check of the signature inside it, if any.
+fn read_message(data: &[u8], keyring: &[PublicKey], store: &impl SecretKeyStore) -> Result<ReadMessage> {
+    let (mut message, _) = Message::from_reader(data)?;
+    let encrypted = message.is_encrypted();
+    let keys;
     let no_password = Password::empty();
-    let mut message = message
-        .decrypt_with_keys(
-            vec![&no_password; secret_keys.len()],
-            secret_keys.iter().collect(),
-        )
-        .map_err(|error| match error {
-            pgp::errors::Error::MissingKey => Error::NoDecryptionKey,
-            other => other.into(),
-        })?;
+    if encrypted {
+        keys = secret_keys(store)?;
+        message = message
+            .decrypt_with_keys(vec![&no_password; keys.len()], keys.iter().collect())
+            .map_err(|error| match error {
+                pgp::errors::Error::MissingKey => Error::NoDecryptionKey,
+                other => other.into(),
+            })?;
+    }
     if message.is_compressed() {
         message = message.decompress()?;
     }
@@ -150,7 +174,11 @@ fn decrypt(
         Message::Signed { reader, .. } => reader.signature(0)?.map(|sig| verify(sig, &plain, keyring)),
         _ => None,
     };
-    Ok((plain, signature))
+    Ok(ReadMessage {
+        plain,
+        encrypted,
+        signature,
+    })
 }
 
 /// Checks `signature` over `data` against the key in `keyring` that its issuer names.

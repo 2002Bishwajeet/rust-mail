@@ -93,6 +93,10 @@ def main():
         write("inline-encrypted.eml", headers("Inline encrypted", "inline-encrypted")
               + "Content-Type: text/plain; charset=utf-8\r\n\r\n"
               + encrypted.replace("\n", "\r\n"))
+        signed = gpg(home, "--armor", "--sign", "--local-user", bob, data=text.encode()).decode()
+        write("inline-signed-message.eml", headers("Inline signed message", "inline-signed-message")
+              + "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+              + signed.replace("\n", "\r\n"))
 
 
 if __name__ == "__main__":

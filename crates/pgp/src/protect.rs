@@ -15,9 +15,9 @@ pub enum Protection {
 }
 
 /// Serialises `draft` as RFC 3156 PGP/MIME. Signing uses the secret key in `store` whose user
-/// ID carries the sender's address. Encryption is to every To and Cc recipient, whose public
-/// keys must be in `keyring`, and to the sender. Combined signing and encryption signs inside
-/// the OpenPGP message (§6.2).
+/// ID carries the sender's address. Encryption is to the sender and to every To and Cc recipient,
+/// whose public keys must be in `keyring` unless the recipient is the sender. Combined signing
+/// and encryption signs inside the OpenPGP message (§6.2).
 pub fn protect(
     draft: &Draft,
     protection: Protection,
@@ -44,8 +44,12 @@ pub fn protect(
         return Ok(build_signed(draft, &entity, &armored));
     }
 
+    let own_emails = emails(&secret.details);
     let mut recipients = vec![secret.to_public_key()];
     for address in draft.to.iter().chain(&draft.cc) {
+        if own_emails.contains(&address.email.to_lowercase()) {
+            continue;
+        }
         let PublicKey(key) = keyring
             .iter()
             .find(|key| key.has_email(&address.email))
