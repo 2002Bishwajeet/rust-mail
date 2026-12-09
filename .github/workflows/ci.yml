@@ -1,0 +1,50 @@
+# Runs on the self-hosted G14 runner (label g14): no Actions minutes, warm cargo cache, lavapipe + xvfb for UI.
+# Every job calls a script from scripts/, so a green PR and a green local run mean the same thing.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  gate:
+    name: gate
+    runs-on: [self-hosted, g14]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: scripts/harness/serial.sh scripts/gate.sh
+
+  ui:
+    name: ui
+    runs-on: [self-hosted, g14]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: UI checks (screenshots + RSS budget)
+        run: |
+          if [ -x scripts/ui-check.sh ]; then scripts/harness/serial.sh scripts/ui-check.sh
+          else echo "no UI yet"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence
+          path: evidence/
+          if-no-files-found: ignore

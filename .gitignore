@@ -1,0 +1,6 @@
+/target
+/.harness/
+/.claude/worktrees/
+/.claude/settings.local.json
+/evidence/
+*.png.new
