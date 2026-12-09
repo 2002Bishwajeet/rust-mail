@@ -1,3 +1,5 @@
+use std::io::Read;
+
 use mail_mime::{ParsedMessage, Pgp, PgpPayload, parse, pgp_payload};
 use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, Message};
 use pgp::packet::Signature;
@@ -37,6 +39,10 @@ const UNREADABLE_SIGNATURE: SignatureCheck = SignatureCheck {
     status: SignatureStatus::Invalid,
     signer: None,
 };
+
+/// The largest decrypted or decompressed message [`open`] reads; a few KB of compressed data can
+/// expand far past it.
+pub const MAX_PLAINTEXT: usize = 32 * 1024 * 1024;
 
 const MESSAGE_BEGIN: &str = "-----BEGIN PGP MESSAGE-----";
 const MESSAGE_END: &str = "-----END PGP MESSAGE-----";
@@ -89,32 +95,39 @@ pub fn open(raw: &[u8], keyring: &[PublicKey], store: &impl SecretKeyStore) -> R
 }
 
 /// RFC 3156: a `multipart/encrypted` entity decrypts to another entity, which may itself be
-/// `multipart/signed` (§6.1) or carry its signature inside the OpenPGP message (§6.2).
+/// `multipart/signed` (§6.1) or carry its signature inside the OpenPGP message (§6.2). A
+/// decrypted entity that is `multipart/encrypted` again is shown as it is, not opened.
 fn open_mime(raw: &[u8], keyring: &[PublicKey], store: &impl SecretKeyStore) -> Result<Opened> {
     match pgp_payload(raw) {
         Some(PgpPayload::Encrypted(data)) => {
             let read = read_message(&data, keyring, store)?;
-            let mut inner = open_mime(&read.plain, keyring, store)?;
+            let mut inner = verify_mime(pgp_payload(&read.plain), &read.plain, keyring);
             inner.encrypted |= read.encrypted;
             inner.signature = inner.signature.or(read.signature);
             Ok(inner)
         }
+        payload => Ok(verify_mime(payload, raw, keyring)),
+    }
+}
+
+fn verify_mime(payload: Option<PgpPayload>, raw: &[u8], keyring: &[PublicKey]) -> Opened {
+    match payload {
         Some(PgpPayload::Signed { content, signature }) => {
             let check = match DetachedSignature::from_reader_single(signature.as_slice()) {
                 Ok((detached, _)) => verify(&detached.signature, &content, keyring),
                 Err(_) => UNREADABLE_SIGNATURE,
             };
-            Ok(Opened {
+            Opened {
                 message: parse(&content),
                 encrypted: false,
                 signature: Some(check),
-            })
+            }
         }
-        None => Ok(Opened {
+        _ => Opened {
             message: parse(raw),
             encrypted: false,
             signature: None,
-        }),
+        },
     }
 }
 
@@ -169,7 +182,14 @@ fn read_message(data: &[u8], keyring: &[PublicKey], store: &impl SecretKeyStore)
     if message.is_compressed() {
         message = message.decompress()?;
     }
-    let plain = message.as_data_vec()?;
+    let mut plain = Vec::new();
+    message
+        .by_ref()
+        .take(MAX_PLAINTEXT as u64 + 1)
+        .read_to_end(&mut plain)?;
+    if plain.len() > MAX_PLAINTEXT {
+        return Err(Error::TooLarge);
+    }
     let signature = match &message {
         Message::Signed { reader, .. } => reader.signature(0)?.map(|sig| verify(sig, &plain, keyring)),
         _ => None,

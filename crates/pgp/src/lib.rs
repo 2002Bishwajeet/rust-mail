@@ -7,7 +7,7 @@ mod protect;
 mod wkd;
 
 pub use keys::{Fingerprint, PublicKey, SecretKeyStore, generate_key, import_secret_key};
-pub use open::{Opened, SignatureCheck, SignatureStatus, open};
+pub use open::{MAX_PLAINTEXT, Opened, SignatureCheck, SignatureStatus, open};
 pub use protect::{Protection, protect};
 pub use wkd::{HttpsWkd, WkdClient, wkd_lookup, wkd_urls};
 
@@ -16,6 +16,8 @@ pub use wkd::{HttpsWkd, WkdClient, wkd_lookup, wkd_urls};
 pub enum Error {
     #[error("OpenPGP: {0}")]
     Pgp(String),
+    #[error("the message expands past {} bytes", open::MAX_PLAINTEXT)]
+    TooLarge,
     #[error("none of our secret keys can decrypt this message")]
     NoDecryptionKey,
     #[error("no secret key for {0}")]

@@ -2,12 +2,17 @@
 
 mod common;
 
+use std::io::{self, Read};
 use std::slice;
 
 use common::{MemoryStore, address, draft};
 use engine::Address;
-use mail_mime::{Draft, NewAttachment, build_message, parse};
-use mail_pgp::{Error, Protection, PublicKey, SignatureCheck, SignatureStatus, generate_key, open, protect};
+use mail_mime::{Draft, NewAttachment, Pgp, build_encrypted, build_message, parse};
+use mail_pgp::{
+    Error, MAX_PLAINTEXT, Protection, PublicKey, SignatureCheck, SignatureStatus, generate_key, open, protect,
+};
+use pgp::composed::{ArmorOptions, MessageBuilder};
+use pgp::types::CompressionAlgorithm;
 
 struct Person {
     address: Address,
@@ -213,5 +218,54 @@ fn unprotected_message_opens_as_is() {
     assert_eq!(
         (opened.encrypted, opened.signature, opened.message),
         (false, None, parse(&raw))
+    );
+}
+
+fn ann_to_bob_draft() -> Draft {
+    draft(
+        address("Ann", "ann@example.org"),
+        address("Bob", "bob@example.org"),
+    )
+}
+
+/// An OpenPGP message that is neither encrypted nor signed: anyone can send one.
+fn armored(data: impl Read, compression: Option<CompressionAlgorithm>) -> String {
+    let mut builder = MessageBuilder::from_reader("", data);
+    if let Some(algorithm) = compression {
+        builder.compression(algorithm);
+    }
+    builder
+        .to_armored_string(rand::thread_rng(), ArmorOptions::default())
+        .unwrap()
+}
+
+fn compression_bomb() -> String {
+    let zeros = io::repeat(0).take(MAX_PLAINTEXT as u64 + 1);
+    armored(zeros, Some(CompressionAlgorithm::ZLIB))
+}
+
+#[test]
+fn inline_message_expanding_past_the_limit_is_refused() {
+    let mut message = ann_to_bob_draft();
+    message.text = compression_bomb();
+    let raw = build_message(&message);
+    assert_eq!(open(&raw, &[], &MemoryStore::default()), Err(Error::TooLarge));
+}
+
+#[test]
+fn mime_encrypted_expanding_past_the_limit_is_refused() {
+    let raw = build_encrypted(&ann_to_bob_draft(), &compression_bomb());
+    assert_eq!(open(&raw, &[], &MemoryStore::default()), Err(Error::TooLarge));
+}
+
+#[test]
+fn mime_encrypted_inside_mime_encrypted_is_not_opened_again() {
+    let message = ann_to_bob_draft();
+    let innermost = build_encrypted(&message, &armored(&b"Hidden twice."[..], None));
+    let raw = build_encrypted(&message, &armored(innermost.as_slice(), None));
+    let opened = open(&raw, &[], &MemoryStore::default()).unwrap();
+    assert_eq!(
+        (opened.message.pgp, opened.message.text),
+        (Some(Pgp::MimeEncrypted), parse(&innermost).text)
     );
 }
