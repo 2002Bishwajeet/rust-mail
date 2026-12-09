@@ -79,13 +79,21 @@ pub fn seeded(mailbox: &str) -> usize {
         .count()
 }
 
+#[expect(
+    deprecated,
+    reason = "rustls 0.23.48 deprecates its ring provider for lacking post-quantum key exchange, \
+              which a localhost test server doesn't need; aws-lc-rs carries the OpenSSL licence"
+)]
+fn ring_provider() -> CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// TLS client config that accepts the fixture's self-signed certificate. Tests only.
 pub fn tls_config() -> Arc<ClientConfig> {
-    let builder = ClientConfig::builder();
-    let provider = CryptoProvider::get_default()
-        .expect("installed by ClientConfig::builder")
-        .clone();
-    let config = builder
+    let provider = Arc::new(ring_provider());
+    let config = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
         .with_no_client_auth();
@@ -133,11 +141,23 @@ impl ServerCertVerifier for AnyCertificate {
 
 #[cfg(test)]
 mod tests {
-    use super::seeded;
+    use rustls::crypto::CryptoProvider;
+
+    use super::{ring_provider, seeded, tls_config};
 
     #[test]
     fn corpus_holds_fifty_messages_across_three_mailboxes() {
         let counts = [seeded("INBOX"), seeded("Archive"), seeded("Sent")];
         assert_eq!(counts, [30, 12, 8]);
+    }
+
+    #[test]
+    fn tls_config_ignores_the_process_default_provider() {
+        let unusable = CryptoProvider {
+            cipher_suites: Vec::new(),
+            ..ring_provider()
+        };
+        unusable.install_default().expect("no provider installed yet");
+        assert!(!tls_config().crypto_provider().cipher_suites.is_empty());
     }
 }
