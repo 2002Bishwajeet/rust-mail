@@ -52,7 +52,7 @@ const SIGNED_END: &str = "-----END PGP SIGNATURE-----";
 /// Decrypts and verifies a raw message protected with PGP/MIME or inline PGP, using the secret
 /// keys in `store` and the senders' public keys in `keyring`. Unprotected messages come back
 /// parsed, neither encrypted nor signed.
-pub fn open(raw: &[u8], keyring: &[PublicKey], store: &impl SecretKeyStore) -> Result<Opened> {
+pub fn open(raw: &[u8], keyring: &[PublicKey], store: &dyn SecretKeyStore) -> Result<Opened> {
     let outer = parse(raw);
     let text = outer.text.as_deref().unwrap_or_default();
     let mut opened = match outer.pgp {
@@ -97,7 +97,7 @@ pub fn open(raw: &[u8], keyring: &[PublicKey], store: &impl SecretKeyStore) -> R
 /// RFC 3156: a `multipart/encrypted` entity decrypts to another entity, which may itself be
 /// `multipart/signed` (§6.1) or carry its signature inside the OpenPGP message (§6.2). A
 /// decrypted entity that is `multipart/encrypted` again is shown as it is, not opened.
-fn open_mime(raw: &[u8], keyring: &[PublicKey], store: &impl SecretKeyStore) -> Result<Opened> {
+fn open_mime(raw: &[u8], keyring: &[PublicKey], store: &dyn SecretKeyStore) -> Result<Opened> {
     match pgp_payload(raw) {
         Some(PgpPayload::Encrypted(data)) => {
             let read = read_message(&data, keyring, store)?;
@@ -165,7 +165,7 @@ struct ReadMessage {
 
 /// The plaintext of an OpenPGP message, armored or binary and encrypted or only signed, and the
 /// check of the signature inside it, if any.
-fn read_message(data: &[u8], keyring: &[PublicKey], store: &impl SecretKeyStore) -> Result<ReadMessage> {
+fn read_message(data: &[u8], keyring: &[PublicKey], store: &dyn SecretKeyStore) -> Result<ReadMessage> {
     let (mut message, _) = Message::from_reader(data)?;
     let encrypted = message.is_encrypted();
     let keys;
