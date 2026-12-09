@@ -1,0 +1,19 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/12-shift-jis-qp.eml
+---
+from: sato@example.jp
+to: suzuki@example.jp
+cc: 
+reply-to: 
+subject: 資料送付
+date: 1733790600
+message-id: sjis@example.jp
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- text ---
+お世話になっております。
+資料を送付いたします。

@@ -1,0 +1,37 @@
+From: Dev <dev@example.org>
+To: rust-mail-dev@lists.example.org
+Reply-To: rust-mail-dev@lists.example.org
+Subject: [rust-mail-dev] Patch review
+Date: Sun, 15 Dec 2024 12:00:00 +0000
+Message-ID: <list@example.org>
+List-Id: rust-mail development <rust-mail-dev.lists.example.org>
+List-Post: <mailto:rust-mail-dev@lists.example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="===============1234=="
+
+--===============1234==
+Content-Type: multipart/signed; micalg=pgp-sha512; protocol="application/pgp-signature"; boundary="sig"
+
+--sig
+Content-Type: text/plain; charset=us-ascii
+
+Please review the attached patch.
+
+--sig
+Content-Type: application/pgp-signature; name="signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+=abcd
+-----END PGP SIGNATURE-----
+
+--sig--
+
+--===============1234==
+Content-Type: text/plain; charset="us-ascii"
+Content-Disposition: inline
+
+_______________________________________________
+rust-mail-dev mailing list
+https://lists.example.org/listinfo/rust-mail-dev
+
+--===============1234==--

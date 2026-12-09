@@ -1,0 +1,22 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/08-windows-1252-html-only.eml
+---
+from: shop@example.com
+to: customer@example.org
+cc: 
+reply-to: 
+subject: Your receipt
+date: 1733486400
+message-id: cp1252@example.com
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- sanitized html ---
+<p>“Smart quotes” — and the euro sign: € 5,00 …</p>
+
+--- remote resources ---
+--- html as text ---
+“Smart quotes” — and the euro sign: € 5,00 …

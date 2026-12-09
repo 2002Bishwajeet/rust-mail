@@ -1,0 +1,84 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/01-newsletter-tables.eml
+---
+from: Example News <digest@example-news.com>
+to: reader@example.org
+cc: 
+reply-to: 
+subject: Weekly Digest #42 — Rust mail clients
+date: 1733216400
+message-id: 20241203090000.42.abc@mail.example-news.com
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- text ---
+This week in Rust mail clients
+==============================
+
+Three stories you might have missed, plus a deal on coffee.
+
+Story one: IMAP IDLE explained.
+Story two: why HTML email is hard.
+
+Read more: https://click.example-news.com/?u=2
+
+Unsubscribe: https://example-news.com/unsubscribe?u=1
+
+--- sanitized html ---
+
+
+
+
+
+<link rel="stylesheet" href="remote:0">
+
+
+<center>
+<table width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f4f4f4">
+<tbody><tr><td align="center" valign="top" style="padding:20px 0">
+<table width="600" cellpadding="0" cellspacing="0" border="0" style="background:#ffffff url(remote:1) repeat-y">
+<tbody><tr><td align="center"><a href="https://click.example-news.com/?u=1&amp;id=abc" rel="noopener noreferrer"><img src="remote:2" width="200" height="50" alt="Example News" style="display:block;border:0"></a></td></tr>
+<tr><td style="font-family:Helvetica,Arial,sans-serif;font-size:16px;color:#333333;padding:10px 30px">
+<h1 style="font-size:24px">This week in Rust mail clients</h1>
+<p>Three stories you might have missed, plus a deal on <strong>coffee</strong>.</p>
+<table width="100%"><tbody><tr>
+<td width="50%" valign="top"><img src="remote:3" width="250" alt="Story one"><p>Story one: IMAP IDLE explained.</p></td>
+<td width="50%" valign="top"><img src="remote:4" width="250" alt="Story two"><p>Story two: why HTML email is hard.</p></td>
+</tr></tbody></table>
+<p><a href="https://click.example-news.com/?u=2" style="background-color:#e85d04;color:#fff;padding:10px 20px;text-decoration:none" rel="noopener noreferrer">Read more</a></p>
+</td></tr>
+<tr><td style="font-size:11px;color:#999999;padding:20px" align="center">You are receiving this because you subscribed. <a href="https://example-news.com/unsubscribe?u=1" rel="noopener noreferrer">Unsubscribe</a></td></tr>
+</tbody></table>
+</td></tr></tbody></table>
+</center>
+<img src="remote:5" width="1" height="1" alt="" border="0">
+
+
+--- remote resources ---
+  remote:0 = https://fonts.example-cdn.com/css?family=Inter
+  remote:1 = https://cdn.example-news.com/bg.jpg
+  remote:2 = https://cdn.example-news.com/logo.png
+  remote:3 = https://cdn.example-news.com/story1.jpg
+  remote:4 = https://cdn.example-news.com/story2.jpg
+  remote:5 = https://track.example-news.com/open.gif?u=1&c=42
+--- html as text ---
+────────────────────────────────────────────────────────────────────────────────
+[[Example News]]                                                                
+────────────────────────────────────────────────────────────────────────────────
+# This week in Rust mail clients                                                
+                                                                                
+Three stories you might have missed, plus a deal on coffee.                     
+                                                                                
+──────────────────────────────────────┬─────────────────────────────────────────
+[Story one]                           │[Story two]                              
+                                      │                                         
+Story one: IMAP IDLE explained.       │Story two: why HTML email is hard.       
+──────────────────────────────────────┴─────────────────────────────────────────
+                                                                                
+[Read more]                                                                     
+────────────────────────────────────────────────────────────────────────────────
+You are receiving this because you subscribed. [Unsubscribe]                    
+────────────────────────────────────────────────────────────────────────────────

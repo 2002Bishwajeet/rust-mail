@@ -1,0 +1,19 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/06-base64-text.eml
+---
+from: bot@example.com
+to: you@example.org
+cc: 
+reply-to: 
+subject: Base64 subject 😀
+date: 1733389200
+message-id: b64@example.com
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- text ---
+Base64-encoded plain text.
+Second line with emoji 😀 and CJK 漢字.

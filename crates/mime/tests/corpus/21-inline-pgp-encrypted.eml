@@ -1,0 +1,12 @@
+From: carol@example.net
+To: dave@example.net
+Subject: secret
+Date: Thu, 12 Dec 2024 11:05:00 +0000
+Message-ID: <inlineenc@example.net>
+Content-Type: text/plain; charset=us-ascii
+
+-----BEGIN PGP MESSAGE-----
+
+hQEMAexampleexampleexampleexample
+=mnop
+-----END PGP MESSAGE-----

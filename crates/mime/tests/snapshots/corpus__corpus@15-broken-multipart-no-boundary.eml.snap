@@ -1,0 +1,17 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/15-broken-multipart-no-boundary.eml
+---
+from: sloppy@example.com
+to: you@example.org
+cc: 
+reply-to: 
+subject: Multipart without boundary
+date: 1733904300
+message-id: nob@example.com
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+  - - | multipart/mixed | 73 bytes | cid -

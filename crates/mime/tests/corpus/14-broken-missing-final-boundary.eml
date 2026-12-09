@@ -1,0 +1,17 @@
+From: sloppy@example.com
+To: you@example.org
+Subject: Truncated multipart
+Date: Wed, 11 Dec 2024 08:00:00 +0000
+Message-ID: <trunc@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="XYZ"
+
+--XYZ
+Content-Type: text/plain; charset=utf-8
+
+The text part survives.
+
+--XYZ
+Content-Type: text/html; charset=utf-8
+
+<p>The HTML part was cut off in trans

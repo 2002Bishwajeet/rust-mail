@@ -1,0 +1,87 @@
+Return-Path: <bounce-42@mail.example-news.com>
+Received: from mta1.example-news.com (mta1.example-news.com [192.0.2.10])
+	by mx.example.org with ESMTPS id abc123
+	for <reader@example.org>; Tue, 03 Dec 2024 09:00:01 +0000
+From: "Example News" <digest@example-news.com>
+To: reader@example.org
+Subject: =?utf-8?Q?Weekly_Digest_#42_=E2=80=94_Rust_mail_clients?=
+Date: Tue, 03 Dec 2024 09:00:00 +0000
+Message-ID: <20241203090000.42.abc@mail.example-news.com>
+List-Unsubscribe: <https://example-news.com/unsubscribe?u=1>, <mailto:unsub@example-news.com>
+List-Unsubscribe-Post: List-Unsubscribe=One-Click
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="_----------=_MCPart_1234567890"
+
+This is a multi-part message in MIME format
+
+--_----------=_MCPart_1234567890
+Content-Type: text/plain; charset="utf-8"; format="fixed"
+Content-Transfer-Encoding: quoted-printable
+
+This week in Rust mail clients
+=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=3D=
+=3D=3D=3D=3D=3D
+
+Three stories you might have missed, plus a deal on coffee.
+
+Story one: IMAP IDLE explained.
+Story two: why HTML email is hard.
+
+Read more: https://click.example-news.com/?u=3D2
+
+Unsubscribe: https://example-news.com/unsubscribe?u=3D1
+
+--_----------=_MCPart_1234567890
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.=
+w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns=3D"http://www.w3.org/1999/xhtml"><head>
+<meta http-equiv=3D"Content-Type" content=3D"text/html; charset=3DUTF-8">
+<title>Weekly Digest #42</title>
+<style type=3D"text/css">body{margin:0;padding:0}.btn{background:url(https:=
+//cdn.example-news.com/btn.png)} @media only screen and (max-width:480px){.=
+col{width:100%!important}}</style>
+<link rel=3D"stylesheet" href=3D"https://fonts.example-cdn.com/css?family=
+=3DInter">
+</head>
+<body style=3D"margin:0;background-color:#f4f4f4">
+<center>
+<table role=3D"presentation" width=3D"100%" cellpadding=3D"0" cellspacing=
+=3D"0" border=3D"0" bgcolor=3D"#f4f4f4">
+<tr><td align=3D"center" valign=3D"top" style=3D"padding:20px 0">
+<table width=3D"600" cellpadding=3D"0" cellspacing=3D"0" border=3D"0" style=
+=3D"background:#ffffff url('https://cdn.example-news.com/bg.jpg') repeat-y">
+<tr><td align=3D"center"><a href=3D"https://click.example-news.com/?u=3D1&a=
+mp;id=3Dabc"><img src=3D"https://cdn.example-news.com/logo.png" width=3D"20=
+0" height=3D"50" alt=3D"Example News" style=3D"display:block;border:0"></a>=
+</td></tr>
+<tr><td class=3D"col" style=3D"font-family:Helvetica,Arial,sans-serif;font-=
+size:16px;color:#333333;padding:10px 30px">
+<h1 style=3D"font-size:24px">This week in Rust mail clients</h1>
+<p>Three stories you might have missed, plus a deal on <strong>coffee</stro=
+ng>.</p>
+<table width=3D"100%"><tr>
+<td width=3D"50%" valign=3D"top"><img src=3D"https://cdn.example-news.com/s=
+tory1.jpg" width=3D"250" alt=3D"Story one"><p>Story one: IMAP IDLE explaine=
+d.</p></td>
+<td width=3D"50%" valign=3D"top"><img src=3D"https://cdn.example-news.com/s=
+tory2.jpg" width=3D"250" alt=3D"Story two"><p>Story two: why HTML email is =
+hard.</p></td>
+</tr></table>
+<p><a href=3D"https://click.example-news.com/?u=3D2" class=3D"btn" style=3D=
+"background-color:#e85d04;color:#fff;padding:10px 20px;text-decoration:none=
+">Read more</a></p>
+</td></tr>
+<tr><td style=3D"font-size:11px;color:#999999;padding:20px" align=3D"center=
+">You are receiving this because you subscribed. <a href=3D"https://example=
+-news.com/unsubscribe?u=3D1">Unsubscribe</a></td></tr>
+</table>
+</td></tr></table>
+</center>
+<img src=3D"https://track.example-news.com/open.gif?u=3D1&amp;c=3D42" width=
+=3D"1" height=3D"1" alt=3D"" border=3D"0">
+</body></html>
+
+--_----------=_MCPart_1234567890--

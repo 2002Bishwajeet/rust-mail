@@ -1,0 +1,362 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use engine::{Address, Envelope};
+use mail_parser::{AddressList, MessageParser, MessagePart, PartKind};
+
+use crate::html_to_text;
+
+/// A received message, decoded for the reader, search and the MCP server.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedMessage {
+    pub envelope: Envelope,
+    pub reply_to: Vec<Address>,
+    /// The `text/plain` body parts, joined; `None` when there are none.
+    pub text: Option<String>,
+    /// The `text/html` body parts, joined and unsanitised: pass them through
+    /// [`crate::sanitize_html`] before display.
+    pub html: Option<String>,
+    pub attachments: Vec<Attachment>,
+    pub pgp: Option<Pgp>,
+}
+
+impl ParsedMessage {
+    /// The text body, or the HTML body converted to text when there is none.
+    pub fn plain_text(&self) -> String {
+        match (&self.text, &self.html) {
+            (Some(text), _) => text.clone(),
+            (None, Some(html)) => html_to_text(html),
+            (None, None) => String::new(),
+        }
+    }
+}
+
+/// A non-body part, listed without its content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub name: Option<String>,
+    /// Lower-case MIME type, e.g. `image/png`.
+    pub content_type: String,
+    /// Decoded size in bytes.
+    pub size: usize,
+    /// Content-ID without angle brackets: what `cid:` URLs point at.
+    pub content_id: Option<String>,
+}
+
+/// How a message is protected with OpenPGP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pgp {
+    /// `multipart/encrypted` (RFC 3156 §4).
+    MimeEncrypted,
+    /// `multipart/signed` (RFC 3156 §5).
+    MimeSigned,
+    /// An armored `PGP MESSAGE` block in the text body.
+    InlineEncrypted,
+    /// An armored `PGP SIGNED MESSAGE` block in the text body.
+    InlineSigned,
+}
+
+/// Parses a raw RFC 5322 message. Never fails: broken MIME yields whatever could be recovered.
+pub fn parse(raw: &[u8]) -> ParsedMessage {
+    let Some(message) = MessageParser::new().parse(raw) else {
+        return ParsedMessage::default();
+    };
+    let text = join_bodies(message.text_body(), |kind| matches!(kind, PartKind::Text));
+    let html = join_bodies(message.html_body(), |kind| matches!(kind, PartKind::Html));
+    let pgp = pgp_mime(message.root_part()).or_else(|| text.as_deref().and_then(inline_pgp));
+    ParsedMessage {
+        envelope: Envelope {
+            from: addresses(message.from()),
+            to: addresses(message.to()),
+            cc: addresses(message.cc()),
+            subject: message.subject().map(str::to_owned),
+            date: message
+                .date()
+                .filter(|date| date.is_valid())
+                .and_then(|date| u64::try_from(date.to_timestamp()).ok())
+                .map(|secs| UNIX_EPOCH + Duration::from_secs(secs)),
+            message_id: message.message_id().map(str::to_owned),
+            in_reply_to: message
+                .in_reply_to()
+                .and_then(|ids| ids.first())
+                .map(str::to_owned),
+            references: message
+                .references()
+                .map(|ids| ids.iter().map(str::to_owned).collect())
+                .unwrap_or_default(),
+        },
+        reply_to: addresses(message.reply_to()),
+        text,
+        html,
+        attachments: message.attachments().map(attachment).collect(),
+        pgp,
+    }
+}
+
+fn join_bodies<'m>(
+    parts: impl Iterator<Item = MessagePart<'m>>,
+    wanted: impl Fn(PartKind<'m>) -> bool,
+) -> Option<String> {
+    let bodies: Vec<_> = parts
+        .filter(|part| wanted(part.kind()))
+        .filter_map(|part| part.text())
+        .collect();
+    (!bodies.is_empty()).then(|| bodies.join("\n"))
+}
+
+fn addresses(list: Option<AddressList<'_>>) -> Vec<Address> {
+    let Some(list) = list else { return Vec::new() };
+    list.mailboxes()
+        .filter_map(|mailbox| {
+            Some(Address {
+                name: mailbox.name().map(str::to_owned),
+                email: mailbox.address()?.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn attachment(part: MessagePart<'_>) -> Attachment {
+    let content_type = part
+        .content_type()
+        .map(|ct| match ct.subtype() {
+            Some(subtype) => format!("{}/{subtype}", ct.ctype()),
+            None => ct.ctype().to_owned(),
+        })
+        .unwrap_or_else(|| "application/octet-stream".to_owned())
+        .to_ascii_lowercase();
+    Attachment {
+        name: part.attachment_name().map(str::to_owned),
+        content_type,
+        size: part.decoded_len(),
+        content_id: part.content_id().map(str::to_owned),
+    }
+}
+
+fn pgp_mime(part: MessagePart<'_>) -> Option<Pgp> {
+    let protocol_is = |expected: &str| {
+        part.content_type()
+            .and_then(|ct| ct.attribute("protocol"))
+            .is_some_and(|protocol| protocol.trim().eq_ignore_ascii_case(expected))
+    };
+    if part.is_content_type("multipart", "encrypted") && protocol_is("application/pgp-encrypted") {
+        return Some(Pgp::MimeEncrypted);
+    }
+    if part.is_content_type("multipart", "signed") && protocol_is("application/pgp-signature") {
+        return Some(Pgp::MimeSigned);
+    }
+    part.children().find_map(pgp_mime)
+}
+
+fn inline_pgp(text: &str) -> Option<Pgp> {
+    text.lines().find_map(|line| match line.trim_end() {
+        "-----BEGIN PGP MESSAGE-----" => Some(Pgp::InlineEncrypted),
+        "-----BEGIN PGP SIGNED MESSAGE-----" => Some(Pgp::InlineSigned),
+        _ => None,
+    })
+}
+
+/// The `Date:` of `time` in RFC 5322 form, for attribution lines.
+pub(crate) fn rfc822_date(time: SystemTime) -> String {
+    let secs = time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    mail_parser::DateTime::from_timestamp(i64::try_from(secs).unwrap_or(i64::MAX)).to_rfc822()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crlf(lines: &[&str]) -> Vec<u8> {
+        lines.join("\r\n").into_bytes()
+    }
+
+    #[test]
+    fn parse_reads_envelope_fields() {
+        let msg = parse(&crlf(&[
+            "From: Ann Example <ann@example.com>",
+            "To: bob@example.org, \"Cy\" <cy@example.org>",
+            "Cc: dee@example.net",
+            "Reply-To: list@example.com",
+            "Subject: =?utf-8?q?caf=C3=A9?=",
+            "Date: Sat, 20 Nov 2021 14:22:01 -0800",
+            "Message-ID: <m2@example.com>",
+            "In-Reply-To: <m1@example.com>",
+            "References: <m0@example.com> <m1@example.com>",
+            "",
+            "hi",
+        ]));
+        let expected = Envelope {
+            from: vec![Address {
+                name: Some("Ann Example".into()),
+                email: "ann@example.com".into(),
+            }],
+            to: vec![
+                Address {
+                    name: None,
+                    email: "bob@example.org".into(),
+                },
+                Address {
+                    name: Some("Cy".into()),
+                    email: "cy@example.org".into(),
+                },
+            ],
+            cc: vec![Address {
+                name: None,
+                email: "dee@example.net".into(),
+            }],
+            subject: Some("café".into()),
+            date: Some(UNIX_EPOCH + Duration::from_secs(1_637_446_921)),
+            message_id: Some("m2@example.com".into()),
+            in_reply_to: Some("m1@example.com".into()),
+            references: vec!["m0@example.com".into(), "m1@example.com".into()],
+        };
+        assert_eq!(msg.envelope, expected);
+        assert_eq!(msg.reply_to[0].email, "list@example.com");
+    }
+
+    #[test]
+    fn parse_of_empty_input_is_empty() {
+        assert_eq!(parse(b""), ParsedMessage::default());
+    }
+
+    #[test]
+    fn alternative_yields_both_bodies_without_copies() {
+        let msg = parse(&crlf(&[
+            "Content-Type: multipart/alternative; boundary=b",
+            "",
+            "--b",
+            "Content-Type: text/plain",
+            "",
+            "plain",
+            "--b",
+            "Content-Type: text/html",
+            "",
+            "<p>rich</p>",
+            "--b--",
+        ]));
+        assert_eq!(
+            (msg.text.as_deref(), msg.html.as_deref()),
+            (Some("plain"), Some("<p>rich</p>"))
+        );
+    }
+
+    #[test]
+    fn html_only_message_has_no_text_body() {
+        let msg = parse(&crlf(&["Content-Type: text/html", "", "<b>x</b>"]));
+        assert_eq!(msg.text, None);
+    }
+
+    #[test]
+    fn plain_text_falls_back_to_converted_html() {
+        let msg = parse(&crlf(&[
+            "Content-Type: text/html",
+            "",
+            "<p>Hello <b>there</b></p>",
+        ]));
+        assert_eq!(msg.plain_text().trim(), "Hello there");
+    }
+
+    #[test]
+    fn attachments_report_name_type_size_and_content_id() {
+        let msg = parse(&crlf(&[
+            "Content-Type: multipart/mixed; boundary=b",
+            "",
+            "--b",
+            "Content-Type: text/plain",
+            "",
+            "see attached",
+            "--b",
+            "Content-Type: Image/PNG; name=\"dot.png\"",
+            "Content-Transfer-Encoding: base64",
+            "Content-ID: <dot@example>",
+            "Content-Disposition: attachment",
+            "",
+            "AAECAwQF",
+            "--b--",
+        ]));
+        let expected = vec![Attachment {
+            name: Some("dot.png".into()),
+            content_type: "image/png".into(),
+            size: 6,
+            content_id: Some("dot@example".into()),
+        }];
+        assert_eq!(msg.attachments, expected);
+    }
+
+    #[test]
+    fn detects_pgp_mime_encrypted() {
+        let msg = parse(&crlf(&[
+            "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b",
+            "",
+            "--b",
+            "Content-Type: application/pgp-encrypted",
+            "",
+            "Version: 1",
+            "--b",
+            "Content-Type: application/octet-stream",
+            "",
+            "-----BEGIN PGP MESSAGE-----",
+            "--b--",
+        ]));
+        assert_eq!(msg.pgp, Some(Pgp::MimeEncrypted));
+    }
+
+    #[test]
+    fn detects_pgp_mime_signed_nested_in_mixed() {
+        let msg = parse(&crlf(&[
+            "Content-Type: multipart/mixed; boundary=outer",
+            "",
+            "--outer",
+            "Content-Type: multipart/signed; micalg=pgp-sha256; protocol=\"application/pgp-signature\"; boundary=b",
+            "",
+            "--b",
+            "Content-Type: text/plain",
+            "",
+            "signed text",
+            "--b",
+            "Content-Type: application/pgp-signature",
+            "",
+            "-----BEGIN PGP SIGNATURE-----",
+            "--b--",
+            "--outer--",
+        ]));
+        assert_eq!(msg.pgp, Some(Pgp::MimeSigned));
+    }
+
+    #[test]
+    fn smime_signed_is_not_pgp() {
+        let msg = parse(&crlf(&[
+            "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=b",
+            "",
+            "--b",
+            "Content-Type: text/plain",
+            "",
+            "hi",
+            "--b--",
+        ]));
+        assert_eq!(msg.pgp, None);
+    }
+
+    #[test]
+    fn detects_inline_pgp_signed() {
+        let msg = parse(&crlf(&[
+            "",
+            "-----BEGIN PGP SIGNED MESSAGE-----",
+            "Hash: SHA256",
+            "",
+            "hi",
+        ]));
+        assert_eq!(msg.pgp, Some(Pgp::InlineSigned));
+    }
+
+    #[test]
+    fn quoted_inline_pgp_block_is_not_detected() {
+        let msg = parse(&crlf(&["", "> -----BEGIN PGP MESSAGE-----"]));
+        assert_eq!(msg.pgp, None);
+    }
+
+    #[test]
+    fn rfc822_date_formats_utc() {
+        let date = rfc822_date(UNIX_EPOCH + Duration::from_secs(1_637_446_921));
+        assert_eq!(date, "Sat, 20 Nov 2021 22:22:01 +0000");
+    }
+}
