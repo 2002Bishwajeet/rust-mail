@@ -1,75 +1,21 @@
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use fixture::{ALICE, Account, BOB, HOST, IMAPS_PORT, SMTPS_PORT};
-use rustls::{ClientConnection, StreamOwned};
+use fixture::{ALICE, BOB, Connection, Imap, SMTPS_PORT};
 
-struct Connection(BufReader<StreamOwned<ClientConnection, TcpStream>>);
-
-impl Connection {
-    fn open(port: u16) -> Self {
-        let tcp = TcpStream::connect((HOST, port)).expect("connect to fixture");
-        tcp.set_read_timeout(Some(Duration::from_secs(10)))
-            .expect("set timeout");
-        let tls = ClientConnection::new(fixture::tls_config(), "localhost".try_into().expect("name"))
-            .expect("tls client");
-        Self(BufReader::new(StreamOwned::new(tls, tcp)))
-    }
-
-    fn send(&mut self, line: &str) {
-        let stream = self.0.get_mut();
-        stream.write_all(format!("{line}\r\n").as_bytes()).expect("write");
-        stream.flush().expect("flush");
-    }
-
-    fn line(&mut self) -> String {
-        let mut line = String::new();
-        self.0.read_line(&mut line).expect("read");
-        assert!(!line.is_empty(), "server closed the connection");
-        line.trim_end().to_owned()
-    }
+/// Runs `command` and returns its untagged lines, asserting the tagged OK.
+fn run(imap: &mut Imap, command: &str) -> Vec<String> {
+    let reply = imap.run(command, None).expect(command);
+    assert!(reply.status.starts_with("OK"), "{command}: {}", reply.status);
+    reply.untagged.into_iter().map(|u| u.line).collect()
 }
 
-struct Imap {
-    conn: Connection,
-    tag: u32,
-}
-
-impl Imap {
-    fn login(account: &Account) -> Self {
-        let mut conn = Connection::open(IMAPS_PORT);
-        let greeting = conn.line();
-        assert!(greeting.starts_with("* OK"), "{greeting}");
-        let mut imap = Self { conn, tag: 0 };
-        imap.run(&format!("LOGIN {} {}", account.email, account.password));
-        imap
-    }
-
-    /// Runs a command, asserts the tagged OK and returns the untagged responses.
-    fn run(&mut self, command: &str) -> Vec<String> {
-        self.tag += 1;
-        let tag = format!("a{}", self.tag);
-        self.conn.send(&format!("{tag} {command}"));
-        let mut untagged = Vec::new();
-        loop {
-            let line = self.conn.line();
-            if let Some(status) = line.strip_prefix(&format!("{tag} ")) {
-                assert!(status.starts_with("OK"), "{command}: {line}");
-                return untagged;
-            }
-            untagged.push(line);
-        }
-    }
-
-    fn messages(&mut self, mailbox: &str) -> usize {
-        let status = self.run(&format!("STATUS \"{mailbox}\" (MESSAGES)"));
-        let count = status[0].rsplit_once("MESSAGES ").expect("MESSAGES in STATUS").1;
-        count.trim_end_matches(')').parse().expect("message count")
-    }
+fn messages(imap: &mut Imap, mailbox: &str) -> usize {
+    let status = run(imap, &format!("STATUS \"{mailbox}\" (MESSAGES)"));
+    let count = status[0].rsplit_once("MESSAGES ").expect("MESSAGES in STATUS").1;
+    count.trim_end_matches(')').parse().expect("message count")
 }
 
 struct Smtp(Connection);
@@ -78,10 +24,10 @@ impl Smtp {
     /// Sends a command and returns the final line of the reply, asserting its code.
     fn expect(&mut self, command: &str, code: &str) -> String {
         if !command.is_empty() {
-            self.0.send(command);
+            self.0.send(command).expect("write");
         }
         loop {
-            let line = self.0.line();
+            let line = self.0.line().expect("read");
             if line.as_bytes().get(3) != Some(&b'-') {
                 assert!(line.starts_with(code), "{command}: {line}");
                 return line;
@@ -98,14 +44,14 @@ fn imap_lists_mailboxes_and_counts_seeded_inbox() {
     fixture::reset();
     let mut imap = Imap::login(&ALICE);
 
-    let list = imap.run("LIST \"\" \"*\"");
+    let list = run(&mut imap, "LIST \"\" \"*\"");
     for mailbox in ["\"INBOX\"", "\"Archive\"", "\"Sent Items\""] {
         assert!(
             list.iter().any(|line| line.ends_with(mailbox)),
             "{mailbox} missing from {list:?}"
         );
     }
-    assert_eq!(imap.messages("INBOX"), fixture::seeded("INBOX"));
+    assert_eq!(messages(&mut imap, "INBOX"), fixture::seeded("INBOX"));
 }
 
 #[test]
@@ -114,7 +60,7 @@ fn smtp_delivers_from_alice_to_bob() {
         return;
     }
     fixture::reset();
-    let mut smtp = Smtp(Connection::open(SMTPS_PORT));
+    let mut smtp = Smtp(Connection::open(SMTPS_PORT).expect("connect to fixture"));
     smtp.expect("", "220");
     smtp.expect("EHLO localhost", "250");
     let credentials = STANDARD.encode(format!("\0{}\0{}", ALICE.email, ALICE.password));
@@ -133,8 +79,8 @@ fn smtp_delivers_from_alice_to_bob() {
 
     let mut imap = Imap::login(&BOB);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while imap.messages("INBOX") == 0 && Instant::now() < deadline {
+    while messages(&mut imap, "INBOX") == 0 && Instant::now() < deadline {
         sleep(Duration::from_millis(200));
     }
-    assert_eq!(imap.messages("INBOX"), 1);
+    assert_eq!(messages(&mut imap, "INBOX"), 1);
 }

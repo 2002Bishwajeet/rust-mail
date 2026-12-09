@@ -12,6 +12,7 @@ ignore = [
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via rPGP; no fix on that line" },
     # Only the AVX-512 backend, which needs nightly cfgs or AVX-512 target flags we don't set.
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4 via rPGP; AVX-512 backend unused" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable; io-imap, imap-codec and the async-imap fallback all depend on it (docs/spikes/io-imap.md)" },
 ]
 
 # Permissive and file-level copyleft only: the product may be sold (CLAUDE.md, Dependencies).

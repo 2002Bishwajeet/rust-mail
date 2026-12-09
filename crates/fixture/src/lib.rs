@@ -4,6 +4,8 @@
 //! one at a time in the `fixture` group (`.config/nextest.toml`), because [`reset`] wipes the
 //! server for everyone. The ports and accounts here match `scripts/fixture/lib.sh` and `seed.sh`.
 
+mod client;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -12,6 +14,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+
+pub use client::{Connection, Imap, Reply, Untagged};
 
 /// The fixture listens on localhost only.
 pub const HOST: &str = "127.0.0.1";
