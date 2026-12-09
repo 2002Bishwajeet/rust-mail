@@ -66,8 +66,8 @@ pub fn parse(raw: &[u8]) -> ParsedMessage {
     let unsplit_text = unsplit
         .iter()
         .map(|part| String::from_utf8_lossy(&part.decoded()).into_owned());
-    let text = join(bodies(message.text_body(), |kind| matches!(kind, PartKind::Text)).chain(unsplit_text));
-    let html = join(bodies(message.html_body(), |kind| matches!(kind, PartKind::Html)));
+    let text = merged_body(message.text_body(), false, html_to_text, unsplit_text);
+    let html = merged_body(message.html_body(), true, escape_html, std::iter::empty());
     let pgp = pgp_mime(message.root_part())
         .map(|(kind, _)| kind)
         .or_else(|| text.as_deref().and_then(inline_pgp));
@@ -100,18 +100,38 @@ pub fn parse(raw: &[u8]) -> ParsedMessage {
     }
 }
 
-fn bodies<'m>(
+/// The parts of one body list in document order, those not of the wanted kind converted with
+/// `convert`. `None` unless a part of the wanted kind (or an `extra` one) is present, so an
+/// HTML-only message has no text body and a plain one has no HTML body.
+fn merged_body<'m>(
     parts: impl Iterator<Item = MessagePart<'m>>,
-    wanted: impl Fn(PartKind<'m>) -> bool,
-) -> impl Iterator<Item = String> {
-    parts
-        .filter(move |part| wanted(part.kind()))
-        .filter_map(|part| part.text().map(|text| text.into_owned()))
+    html: bool,
+    convert: impl Fn(&str) -> String,
+    extra: impl Iterator<Item = String>,
+) -> Option<String> {
+    let mut has_wanted = false;
+    let mut bodies: Vec<String> = parts
+        .filter_map(|part| {
+            let is_html = matches!(part.kind(), PartKind::Html);
+            let text = part.text()?;
+            has_wanted |= is_html == html;
+            Some(if is_html == html {
+                text.into_owned()
+            } else {
+                convert(&text)
+            })
+        })
+        .collect();
+    let extra: Vec<_> = extra.collect();
+    has_wanted |= !extra.is_empty();
+    bodies.extend(extra);
+    has_wanted.then(|| bodies.join("\n"))
 }
 
-fn join(bodies: impl Iterator<Item = String>) -> Option<String> {
-    let bodies: Vec<_> = bodies.collect();
-    (!bodies.is_empty()).then(|| bodies.join("\n"))
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// Every leaf part that is not a text or HTML body part, in document order. mail-parser follows
@@ -297,6 +317,50 @@ mod tests {
         assert_eq!(
             (msg.text.as_deref(), msg.html.as_deref()),
             (Some("plain"), Some("<p>rich</p>"))
+        );
+    }
+
+    #[test]
+    fn mixed_html_message_with_plain_footer_keeps_the_message_in_text() {
+        let msg = parse(&crlf(&[
+            "Content-Type: multipart/mixed; boundary=b",
+            "",
+            "--b",
+            "Content-Type: text/html",
+            "",
+            "<p>The announcement</p>",
+            "--b",
+            "Content-Type: text/plain",
+            "",
+            "-- list footer",
+            "--b--",
+        ]));
+        let text = msg.plain_text();
+        assert!(
+            text.contains("The announcement") && text.contains("-- list footer"),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn mixed_plain_intro_with_html_keeps_the_intro_in_html() {
+        let msg = parse(&crlf(&[
+            "Content-Type: multipart/mixed; boundary=b",
+            "",
+            "--b",
+            "Content-Type: text/plain",
+            "",
+            "Intro <here> & now",
+            "--b",
+            "Content-Type: text/html",
+            "",
+            "<p>Body</p>",
+            "--b--",
+        ]));
+        let html = msg.html.unwrap_or_default();
+        assert!(
+            html.contains("Intro &lt;here&gt; &amp; now") && html.contains("<p>Body</p>"),
+            "{html:?}"
         );
     }
 
