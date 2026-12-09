@@ -72,6 +72,13 @@ So the SPEC bar (idle RSS < 100 MB with 10k messages) can't be judged under lava
 - **Moving the selection in `List` costs O(n).** `RowsCache::position_of` scans every row on each move. Near row 5,000 that's about 2 ms per keypress in release and 17 ms in debug. That's fine for 10k rows but not for 100k. The ids GPUI Kit generates for list items also depend on the index (`list-item-{ix}`). When the store-backed list arrives, it should probably keep selection by message id over `v_virtual_list`.
 - Debug builds are slow to drive: the same flow takes 90 s in debug against 12 s in release. That's why the UI check builds in release.
 
+## Blocked on an owner decision: `cargo deny`
+
+GPUI Kit's dependency tree fails `cargo deny` as `deny.toml` stands:
+
+- **Licences.** `enum-iterator` 2.3.0 and `enum-iterator-derive` 1.5.0 are 0BSD. `gpui-component` requires them, so they can't be turned off with a feature. 0BSD has no conditions at all, but it isn't on the allow-list, and adding it is the owner's call (CLAUDE.md, Licensing).
+- **Unmaintained advisories, all transitive through GPUI:** `instant` (RUSTSEC-2024-0384), `paste` (RUSTSEC-2024-0436), `rustls-pemfile` (RUSTSEC-2025-0134), `ttf-parser` (RUSTSEC-2026-0192), `zbus_names` (RUSTSEC-2026-0371), `zvariant` (RUSTSEC-2026-0370) and `zvariant_derive` (RUSTSEC-2026-0372). None are vulnerabilities. One option is `unmaintained = "workspace"` under `[advisories]`, which reports only unmaintained crates we depend on directly. Another is an ignore entry per ID, with a reason.
+
 ## Verification
 
 - `scripts/gate.sh --changed`: fmt, clippy, the 11 tests in `app` (7 unit tests and 4 UI tests; the driver parser's 7 tests run with `--features driver`), deny and the diff guard.
