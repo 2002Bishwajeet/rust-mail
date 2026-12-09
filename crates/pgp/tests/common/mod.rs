@@ -32,8 +32,11 @@ pub fn draft(from: Address, to: Address) -> Draft {
         cc: Vec::new(),
         subject: "Plans".into(),
         text: "Meet at noon.\n".into(),
+        signature: String::new(),
+        quoted: String::new(),
         in_reply_to: None,
         references: Vec::new(),
+        reply_to: None,
         attachments: Vec::new(),
     }
 }
