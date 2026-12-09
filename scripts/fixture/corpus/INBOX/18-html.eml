@@ -1,0 +1,11 @@
+From: Carol Jones <carol@example.org>
+To: Alice Example <alice@rust-mail.test>
+Subject: HTML only 2
+Date: Sat, 07 Nov 2026 08:00:00 +0000
+Message-ID: <17@corpus.rust-mail.test>
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<html><body><h1>HTML only 2</h1><p>This message has no text part.</p><p><a hr=
+ef=3D"https://example.com/17">Read more</a></p></body></html>

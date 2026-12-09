@@ -1,0 +1,13 @@
+From: Bob Example <bob@rust-mail.test>
+To: Alice Example <alice@rust-mail.test>
+Subject: Re: Plans for the release
+Date: Thu, 12 Nov 2026 07:00:00 +0000
+Message-ID: <34@corpus.rust-mail.test>
+In-Reply-To: <33@corpus.rust-mail.test>
+References: <30@corpus.rust-mail.test> <31@corpus.rust-mail.test>
+ <32@corpus.rust-mail.test> <33@corpus.rust-mail.test>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Thread message 5 of 5.

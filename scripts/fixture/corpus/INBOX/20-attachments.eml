@@ -1,0 +1,33 @@
+From: Carol Jones <carol@example.org>
+To: Alice Example <alice@rust-mail.test>
+Subject: Holiday photos
+Date: Sat, 07 Nov 2026 22:00:00 +0000
+Message-ID: <19@corpus.rust-mail.test>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="=_rm_19_0"
+
+--=_rm_19_0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+Two pictures from the trip.
+
+--=_rm_19_0
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="sunset.png"
+MIME-Version: 1.0
+
+iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGP4VaEBRwzEcQCnshmh
+G1vsWwAAAABJRU5ErkJggg==
+
+--=_rm_19_0
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="sea.png"
+MIME-Version: 1.0
+
+iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGMQiToBRwzEcQDswxNh
+NOw5YwAAAABJRU5ErkJggg==
+
+--=_rm_19_0--

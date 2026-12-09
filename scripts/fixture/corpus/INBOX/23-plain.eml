@@ -1,0 +1,10 @@
+From: Dave =?utf-8?q?M=C3=BCller?= <dave@example.net>
+To: Alice Example <alice@rust-mail.test>
+Subject: =?utf-8?q?Gr=C3=BC=C3=9Fe_aus_M=C3=BCnchen?=
+Date: Sun, 08 Nov 2026 19:00:00 +0000
+Message-ID: <22@corpus.rust-mail.test>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+MIME-Version: 1.0
+
+Non-ASCII subject: Grüße aus München
