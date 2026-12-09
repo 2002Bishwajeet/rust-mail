@@ -64,7 +64,13 @@ fn reports_change(line: &[u8], exists: &mut Option<u32>, fetching: bool) -> bool
             true
         }
         Some(_) if is(b"FETCH") => !fetching,
-        None => first.eq_ignore_ascii_case(b"VANISHED"),
+        None if first.eq_ignore_ascii_case(b"VANISHED") => {
+            // RFC 7162 §3.2.10: a VANISHED without (EARLIER) lowers the message count.
+            if !is(b"(EARLIER)") {
+                *exists = None;
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -97,6 +103,25 @@ mod tests {
     fn expunge_and_vanished_are_changes() {
         assert!(after(&["* 3 EXPUNGE\r\n"], true));
         assert!(after(&["* VANISHED 3:4\r\n"], true));
+    }
+
+    fn exists_after_taking(vanished: &[u8]) -> bool {
+        let mut updates = Updates::new();
+        updates.observe(b"* 30 EXISTS\r\n", false);
+        updates.observe(vanished, false);
+        updates.take_changed();
+        updates.observe(b"* 30 EXISTS\r\n", true);
+        updates.take_changed()
+    }
+
+    #[test]
+    fn message_count_after_vanished_is_a_change() {
+        assert!(exists_after_taking(b"* VANISHED 1:2\r\n"));
+    }
+
+    #[test]
+    fn vanished_earlier_keeps_the_message_count() {
+        assert!(!exists_after_taking(b"* VANISHED (EARLIER) 1:2\r\n"));
     }
 
     #[test]
