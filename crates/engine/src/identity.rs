@@ -49,12 +49,12 @@ impl Identities {
         }
     }
 
-    pub fn default_identity(&self) -> &Identity {
-        &self.all[self.default]
+    pub fn default_identity(&self) -> Identity {
+        self.all[self.default].clone()
     }
 
-    pub fn all(&self) -> &[Identity] {
-        &self.all
+    pub fn all(&self) -> Vec<Identity> {
+        self.all.clone()
     }
 
     /// Removes the identity with this address. The last one, and a missing one, stay; the
@@ -74,14 +74,14 @@ impl Identities {
 
     /// The identity `original` was sent from or addressed to: the first of its From, To then Cc
     /// addresses that is one of ours, else the default.
-    pub fn for_reply(&self, original: &Envelope) -> &Identity {
+    pub fn for_reply(&self, original: &Envelope) -> Identity {
         original
             .from
             .iter()
             .chain(&original.to)
             .chain(&original.cc)
             .find_map(|recipient| self.position(&recipient.email))
-            .map_or_else(|| self.default_identity(), |index| &self.all[index])
+            .map_or_else(|| self.default_identity(), |index| self.all[index].clone())
     }
 
     fn position(&self, email: &str) -> Option<usize> {
