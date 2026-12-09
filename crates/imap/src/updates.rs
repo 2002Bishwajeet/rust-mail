@@ -10,6 +10,7 @@ pub(crate) struct Updates {
     framing: Fragmentizer,
     exists: Option<u32>,
     changed: bool,
+    selecting: bool,
 }
 
 impl Updates {
@@ -18,6 +19,7 @@ impl Updates {
             framing: Fragmentizer::new(PREFIX),
             exists: None,
             changed: false,
+            selecting: false,
         }
     }
 
@@ -28,19 +30,35 @@ impl Updates {
             framing,
             exists,
             changed,
+            selecting,
         } = self;
         framing.enqueue_bytes(bytes);
         while let Some(fragment) = framing.progress() {
             if let FragmentInfo::Line { start: 0, .. } = fragment {
+                if *selecting && is_tagged(framing.fragment_bytes(fragment)) {
+                    *changed = false;
+                    *selecting = false;
+                }
                 *changed |= reports_change(framing.fragment_bytes(fragment), exists, fetching);
             }
         }
+    }
+
+    /// Starts a SELECT: what the server reports up to its tagged completion is the answer to
+    /// the command, not a change; anything after it is.
+    pub fn begin_select(&mut self) {
+        self.changed = false;
+        self.selecting = true;
     }
 
     /// Whether the mailbox changed since the last call.
     pub fn take_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)
     }
+}
+
+fn is_tagged(line: &[u8]) -> bool {
+    !matches!(line.first(), Some(b'*' | b'+'))
 }
 
 /// Reads the start of a response line, keeping `exists` up to date.
@@ -140,6 +158,26 @@ mod tests {
     #[test]
     fn a_response_split_across_reads_is_still_seen() {
         assert!(after(&["* 3", "1 EXIS", "TS\r\n"], true));
+    }
+
+    fn select_response(rest: &str) -> bool {
+        let mut updates = Updates::new();
+        updates.observe(b"* 30 EXISTS\r\n", false);
+        updates.take_changed();
+        updates.begin_select();
+        let response = format!("* 30 EXISTS\r\n* OK [UIDVALIDITY 1]\r\nA3 OK [READ-WRITE] SELECT completed\r\n{rest}");
+        updates.observe(response.as_bytes(), false);
+        updates.take_changed()
+    }
+
+    #[test]
+    fn select_answer_is_not_a_change() {
+        assert!(!select_response(""));
+    }
+
+    #[test]
+    fn exists_after_the_tagged_select_completion_is_a_change() {
+        assert!(select_response("* 31 EXISTS\r\n"));
     }
 
     #[test]

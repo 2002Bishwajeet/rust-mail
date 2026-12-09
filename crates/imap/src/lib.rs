@@ -113,6 +113,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         uid_validity: UidValidity,
         modseq: ModSeq,
     ) -> Result<(SyncState, Vec<UidRange>)> {
+        self.conn.updates.begin_select();
         let known = NonZeroU32::new(uid_validity.get()).unwrap_or(NonZeroU32::MIN);
         let data = self
             .conn
@@ -120,7 +121,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             .await
             .map_err(|e| select_error(e, mailbox))?
             .data;
-        self.conn.updates.take_changed();
         let vanished = convert::uid_ranges(&data.vanished_earlier);
         Ok((convert::sync_state(&data)?, vanished))
     }
@@ -194,6 +194,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
     }
 
     async fn select(&mut self, mailbox: &str) -> Result<SyncState> {
+        self.conn.updates.begin_select();
         let parameters = match self.condstore() {
             true => vec![SelectParameter::CondStore],
             false => Vec::new(),
@@ -204,7 +205,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
             .await
             .map_err(|e| select_error(e, mailbox))?
             .data;
-        self.conn.updates.take_changed();
         convert::sync_state(&data)
     }
 
