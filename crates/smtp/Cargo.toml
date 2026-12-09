@@ -1,0 +1,24 @@
+[package]
+name = "mail-smtp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+testing = []
+
+[dependencies]
+engine = { path = "../engine" }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1-rustls", "ring", "webpki-roots"] }
+mail-mime = { path = "../mime" }
+
+[dev-dependencies]
+engine = { path = "../engine", features = ["testing"] }
+fixture = { path = "../fixture" }
+mail-smtp = { path = ".", features = ["testing"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[lints]
+workspace = true
