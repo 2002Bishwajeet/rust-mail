@@ -1,6 +1,8 @@
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::SystemTime;
 
+use crate::Identities;
+
 /// Local identifier of a configured account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AccountId(pub u64);
@@ -30,6 +32,7 @@ pub struct Account {
     pub port: u16,
     pub tls: TlsMode,
     pub username: String,
+    pub identities: Identities,
 }
 
 /// IMAP message UID; never zero (RFC 9051 §2.3.1.1).

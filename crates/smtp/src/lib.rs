@@ -164,8 +164,11 @@ mod tests {
             cc: vec![addr("cy@example.org")],
             subject: "Engines".into(),
             text: "Notes attached.\n".into(),
+            signature: String::new(),
+            quoted: String::new(),
             in_reply_to: None,
             references: Vec::new(),
+            reply_to: None,
             attachments: vec![NewAttachment {
                 name: "notes.txt".into(),
                 content_type: "text/plain".into(),
