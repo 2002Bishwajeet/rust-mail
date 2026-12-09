@@ -28,6 +28,7 @@ impl Smtp {
     }
 
     /// Skips certificate checks. Only for the local test fixture's self-signed certificate.
+    #[cfg(feature = "testing")]
     pub fn accepting_any_certificate(server: &SmtpServer, password: &str) -> Result<Self> {
         let tls = TlsParameters::builder(server.host.clone())
             .dangerous_accept_invalid_certs(true)
@@ -107,11 +108,14 @@ fn envelope(message: &Outgoing) -> Result<Envelope> {
 }
 
 /// RFC 5321 §4.2.1: 4yz replies are transient and 5yz permanent; 530, 534 and 535 refuse the
-/// login (RFC 4954 §6).
+/// login (RFC 4954 §6). 421 closes the connection (RFC 5321 §3.8) and 454 is a temporary
+/// login or TLS failure (RFC 4954 §6, RFC 3207 §4), so neither is about the message.
 fn engine_error(error: lettre::transport::smtp::Error) -> Error {
     match error.status().map(u16::from) {
         Some(530 | 534 | 535) => Error::Auth(error.to_string()),
+        Some(421 | 454) => Error::Network(error.to_string()),
         _ if error.is_permanent() => Error::Rejected(error.to_string()),
+        _ if error.is_transient() => Error::Deferred(error.to_string()),
         _ if error.is_client() || error.is_response() || error.is_tls() || failed_tls(&error) => {
             Error::Protocol(error.to_string())
         }
@@ -315,10 +319,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transient_reply_is_a_network_error() {
-        let (port, _seen) = scripted(&[("MAIL", "451 4.3.0 try again later")]);
+    async fn transient_reply_defers_the_message() {
+        let (port, _seen) = scripted(&[("RCPT", "452 4.5.3 too many recipients")]);
+        let err = send_to(port, &outgoing(&draft(), &[])).await.unwrap_err();
+        assert!(matches!(err, Error::Deferred(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn closing_connection_is_a_network_error() {
+        let (port, _seen) = scripted(&[("MAIL", "421 4.3.2 shutting down")]);
         let err = send_to(port, &outgoing(&draft(), &[])).await.unwrap_err();
         assert!(matches!(err, Error::Network(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn starttls_missing_from_ehlo_never_sends_the_password() {
+        let (port, seen) = scripted(&[("EHLO", "250-test\r\n250 AUTH PLAIN LOGIN")]);
+        let server = SmtpServer {
+            tls: TlsMode::StartTls,
+            ..server(port)
+        };
+        let result = Smtp::new(&server, "app-password")
+            .unwrap()
+            .send(&outgoing(&draft(), &[]))
+            .await;
+        let commands = seen.recv().unwrap().commands;
+        assert!(result.is_err(), "{result:?}");
+        assert!(!commands.iter().any(|c| c.starts_with("AUTH")), "{commands:?}");
     }
 
     #[tokio::test]

@@ -16,8 +16,9 @@ pub struct Outgoing {
 
 /// Submits mail. Implementations sit behind this trait like [`ImapSession`].
 pub trait Transport: Send {
-    /// A `Network` error means "try again later": no connection, or a transient server reply.
-    /// Any other error is final for this message.
+    /// `Network`: the server can't be reached now. `Deferred`: it turned this message away for
+    /// now. `Rejected`: it refused this message for good. Any other error, such as `Auth`, is
+    /// about the account rather than the message.
     fn send(&mut self, message: &Outgoing) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -28,12 +29,16 @@ pub enum Delivery {
     Queued,
 }
 
-/// A queued message the server refused for good. It has left the outbox.
+/// A message the outbox gave up on. It has left the outbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejected {
     pub message: Outgoing,
     pub error: Error,
+    /// It was sent, and only its copy to Sent was refused.
+    pub sent: bool,
 }
+
+const MAX_DEFERRALS: u32 = 5;
 
 /// Mail waiting for the network, oldest first, and sent mail whose Sent copy is still due.
 // ponytail: in memory, so a queue is lost on quit; the store (#6) will persist it.
@@ -41,12 +46,22 @@ pub struct Rejected {
 pub struct Outbox {
     server_saves_sent: bool,
     pending: VecDeque<Pending>,
+    rejected: Vec<Rejected>,
 }
 
 #[derive(Debug)]
 struct Pending {
     message: Outgoing,
     delivered: bool,
+    deferrals: u32,
+}
+
+enum Step {
+    Done,
+    Keep,
+    Offline,
+    GiveUp(Error),
+    Stop(Error),
 }
 
 impl Outbox {
@@ -55,6 +70,7 @@ impl Outbox {
         Self {
             server_saves_sent,
             pending: VecDeque::new(),
+            rejected: Vec::new(),
         }
     }
 
@@ -67,8 +83,15 @@ impl Outbox {
         self.pending.is_empty()
     }
 
-    /// Sends `message` and appends it to Sent, or queues it when offline or behind earlier
-    /// queued mail. On an error nothing is queued.
+    /// Messages given up on since the last call: refused, deferred too often, or sent with
+    /// their Sent copy refused.
+    pub fn take_rejected(&mut self) -> Vec<Rejected> {
+        std::mem::take(&mut self.rejected)
+    }
+
+    /// Sends `message` and appends it to Sent, or queues it when offline, deferred or behind
+    /// earlier queued mail. On an error, such as a refused login or a refused message, nothing
+    /// is queued.
     pub async fn send(
         &mut self,
         imap: &mut impl ImapSession,
@@ -79,12 +102,18 @@ impl Outbox {
         self.pending.push_back(Pending {
             message,
             delivered: false,
+            deferrals: 0,
         });
         if behind_queued_mail {
             return Ok(Delivery::Queued);
         }
-        if let Some(rejected) = self.flush(imap, smtp).await.pop() {
-            return Err(rejected.error);
+        let earlier_rejections = self.rejected.len();
+        if let Err(error) = self.flush(imap, smtp).await {
+            self.pending.pop_back();
+            return Err(error);
+        }
+        if let Some(i) = (earlier_rejections..self.rejected.len()).find(|&i| !self.rejected[i].sent) {
+            return Err(self.rejected.remove(i).error);
         }
         Ok(if self.has_unsent() {
             Delivery::Queued
@@ -93,35 +122,32 @@ impl Outbox {
         })
     }
 
-    /// Sends the queue in order, then appends each sent message to Sent. Stops sending at the
-    /// first `Network` error; Sent copies that fail stay queued for the next flush. Returns the
-    /// messages the server refused.
-    pub async fn flush(&mut self, imap: &mut impl ImapSession, smtp: &mut impl Transport) -> Vec<Rejected> {
-        let mut rejected = Vec::new();
+    /// Sends the queue in order, skipping deferred messages, then appends each sent message to
+    /// Sent. Stops sending when the server can't be reached; Sent copies that fail for that
+    /// reason stay queued. Messages given up on go to [`Outbox::take_rejected`]. An error, such
+    /// as a refused login, stops the flush and leaves the rest queued.
+    pub async fn flush(&mut self, imap: &mut impl ImapSession, smtp: &mut impl Transport) -> Result<()> {
         let mut i = 0;
         while let Some(entry) = self.pending.get_mut(i) {
-            if !entry.delivered {
-                match smtp.send(&entry.message).await {
-                    Ok(()) => entry.delivered = true,
-                    Err(Error::Network(_)) => break,
-                    Err(error) => {
-                        if let Some(entry) = self.pending.remove(i) {
-                            rejected.push(Rejected {
-                                message: entry.message,
-                                error,
-                            });
-                        }
-                        continue;
+            match attempt(imap, smtp, self.server_saves_sent, entry).await {
+                Step::Done => {
+                    self.pending.remove(i);
+                }
+                Step::Keep => i += 1,
+                Step::Offline => break,
+                Step::GiveUp(error) => {
+                    if let Some(entry) = self.pending.remove(i) {
+                        self.rejected.push(Rejected {
+                            message: entry.message,
+                            error,
+                            sent: entry.delivered,
+                        });
                     }
                 }
-            }
-            if self.server_saves_sent || copy_to_sent(imap, &entry.message.message).await {
-                self.pending.remove(i);
-            } else {
-                i += 1;
+                Step::Stop(error) => return Err(error),
             }
         }
-        rejected
+        Ok(())
     }
 
     fn has_unsent(&self) -> bool {
@@ -129,17 +155,48 @@ impl Outbox {
     }
 }
 
-/// Whether the message no longer needs a Sent copy.
-async fn copy_to_sent(imap: &mut impl ImapSession, message: &[u8]) -> bool {
+async fn attempt(
+    imap: &mut impl ImapSession,
+    smtp: &mut impl Transport,
+    server_saves_sent: bool,
+    entry: &mut Pending,
+) -> Step {
+    if !entry.delivered {
+        match smtp.send(&entry.message).await {
+            Ok(()) => entry.delivered = true,
+            Err(Error::Network(_)) => return Step::Offline,
+            Err(error @ Error::Deferred(_)) => {
+                entry.deferrals += 1;
+                return if entry.deferrals < MAX_DEFERRALS {
+                    Step::Keep
+                } else {
+                    Step::GiveUp(error)
+                };
+            }
+            Err(error @ Error::Rejected(_)) => return Step::GiveUp(error),
+            Err(error) => return Step::Stop(error),
+        }
+    }
+    if server_saves_sent {
+        return Step::Done;
+    }
+    match copy_to_sent(imap, &entry.message.message).await {
+        Ok(()) => Step::Done,
+        Err(Error::Network(_)) => Step::Keep,
+        Err(error) => Step::GiveUp(error),
+    }
+}
+
+async fn copy_to_sent(imap: &mut impl ImapSession, message: &[u8]) -> Result<()> {
     let seen = Flags {
         seen: true,
         ..Flags::default()
     };
     match mailbox_with_role(imap, MailboxRole::Sent).await {
-        Ok(sent) => imap.append(&sent, message, &seen).await.is_ok(),
+        Ok(sent) => imap.append(&sent, message, &seen).await.map(drop),
         // ponytail: no Sent mailbox means no copy; creating one needs CREATE (RFC 6154 §3).
-        Err(Error::NotFound(_)) => true,
-        Err(_) => false,
+        Err(Error::NotFound(_)) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -150,23 +207,34 @@ mod tests {
     use crate::{Uid, UidRange};
 
     const REFUSED: &str = "nobody@example.org";
+    const DEFERRED: &str = "crowd@example.org";
 
     #[derive(Default)]
     struct FakeSmtp {
-        offline: bool,
+        failing: Option<Error>,
         sent: Vec<Outgoing>,
     }
 
     impl Transport for FakeSmtp {
         async fn send(&mut self, message: &Outgoing) -> Result<()> {
-            if self.offline {
-                return Err(Error::Network("connection refused".into()));
+            if let Some(error) = &self.failing {
+                return Err(error.clone());
             }
             if message.recipients.iter().any(|r| r == REFUSED) {
                 return Err(Error::Rejected(format!("550 {REFUSED}: no such user")));
             }
+            if message.recipients.iter().any(|r| r == DEFERRED) {
+                return Err(Error::Deferred("452 too many recipients".into()));
+            }
             self.sent.push(message.clone());
             Ok(())
+        }
+    }
+
+    fn offline() -> FakeSmtp {
+        FakeSmtp {
+            failing: Some(Error::Network("connection refused".into())),
+            ..FakeSmtp::default()
         }
     }
 
@@ -178,9 +246,9 @@ mod tests {
         }
     }
 
-    fn refused(subject: &str) -> Outgoing {
+    fn to(recipient: &str, subject: &str) -> Outgoing {
         Outgoing {
-            recipients: vec![REFUSED.into()],
+            recipients: vec![recipient.into()],
             ..message(subject)
         }
     }
@@ -215,6 +283,19 @@ mod tests {
             .into_iter()
             .map(|(_, raw)| raw)
             .collect()
+    }
+
+    /// An outbox holding `messages`, queued while offline.
+    async fn queued(imap: &mut FakeSession, messages: Vec<Outgoing>) -> Outbox {
+        let mut outbox = Outbox::new(false);
+        for message in messages {
+            outbox.send(imap, &mut offline(), message).await.unwrap();
+        }
+        outbox
+    }
+
+    fn messages_of(rejected: &[Rejected]) -> Vec<Outgoing> {
+        rejected.iter().map(|r| r.message.clone()).collect()
     }
 
     #[tokio::test]
@@ -281,13 +362,9 @@ mod tests {
     #[tokio::test]
     async fn sending_offline_queues_the_message() {
         let server = server();
-        let mut smtp = FakeSmtp {
-            offline: true,
-            ..FakeSmtp::default()
-        };
         let mut outbox = Outbox::new(false);
         let delivery = outbox
-            .send(&mut session(&server).await, &mut smtp, message("a"))
+            .send(&mut session(&server).await, &mut offline(), message("a"))
             .await
             .unwrap();
         assert_eq!((delivery, outbox.len()), (Delivery::Queued, 1));
@@ -296,15 +373,7 @@ mod tests {
     #[tokio::test]
     async fn queued_message_has_no_sent_copy_yet() {
         let server = server();
-        let mut smtp = FakeSmtp {
-            offline: true,
-            ..FakeSmtp::default()
-        };
-        let mut outbox = Outbox::new(false);
-        outbox
-            .send(&mut session(&server).await, &mut smtp, message("a"))
-            .await
-            .unwrap();
+        queued(&mut session(&server).await, vec![message("a")]).await;
         assert!(sent_folder(&server).await.is_empty());
     }
 
@@ -312,18 +381,11 @@ mod tests {
     async fn flush_after_reconnect_sends_the_queue_in_order() {
         let server = server();
         let mut imap = session(&server).await;
-        let mut smtp = FakeSmtp {
-            offline: true,
-            ..FakeSmtp::default()
-        };
-        let mut outbox = Outbox::new(false);
-        for subject in ["a", "b"] {
-            outbox.send(&mut imap, &mut smtp, message(subject)).await.unwrap();
-        }
-        smtp.offline = false;
-        let rejected = outbox.flush(&mut imap, &mut smtp).await;
+        let mut outbox = queued(&mut imap, vec![message("a"), message("b")]).await;
+        let mut smtp = FakeSmtp::default();
+        outbox.flush(&mut imap, &mut smtp).await.unwrap();
         assert_eq!(
-            (rejected, smtp.sent, outbox.len()),
+            (outbox.take_rejected(), smtp.sent, outbox.len()),
             (vec![], vec![message("a"), message("b")], 0)
         );
     }
@@ -332,14 +394,8 @@ mod tests {
     async fn flush_appends_sent_copies() {
         let server = server();
         let mut imap = session(&server).await;
-        let mut smtp = FakeSmtp {
-            offline: true,
-            ..FakeSmtp::default()
-        };
-        let mut outbox = Outbox::new(false);
-        outbox.send(&mut imap, &mut smtp, message("a")).await.unwrap();
-        smtp.offline = false;
-        outbox.flush(&mut imap, &mut smtp).await;
+        let mut outbox = queued(&mut imap, vec![message("a")]).await;
+        outbox.flush(&mut imap, &mut FakeSmtp::default()).await.unwrap();
         assert_eq!(sent_folder(&server).await, [message("a").message]);
     }
 
@@ -347,13 +403,8 @@ mod tests {
     async fn message_waits_behind_queued_mail() {
         let server = server();
         let mut imap = session(&server).await;
-        let mut smtp = FakeSmtp {
-            offline: true,
-            ..FakeSmtp::default()
-        };
-        let mut outbox = Outbox::new(false);
-        outbox.send(&mut imap, &mut smtp, message("a")).await.unwrap();
-        smtp.offline = false;
+        let mut outbox = queued(&mut imap, vec![message("a")]).await;
+        let mut smtp = FakeSmtp::default();
         let delivery = outbox.send(&mut imap, &mut smtp, message("b")).await.unwrap();
         assert_eq!((delivery, smtp.sent.len()), (Delivery::Queued, 0));
     }
@@ -366,49 +417,117 @@ mod tests {
             .send(
                 &mut session(&server).await,
                 &mut FakeSmtp::default(),
-                refused("a"),
+                to(REFUSED, "a"),
             )
             .await
             .unwrap_err();
         assert_eq!(
-            (err, outbox.len()),
-            (Error::Rejected(format!("550 {REFUSED}: no such user")), 0)
+            (err, outbox.len(), outbox.take_rejected()),
+            (Error::Rejected(format!("550 {REFUSED}: no such user")), 0, vec![])
         );
     }
 
     #[tokio::test]
-    async fn flush_returns_refused_mail_and_sends_the_rest() {
+    async fn refused_login_on_send_is_an_error_and_not_queued() {
         let server = server();
-        let mut imap = session(&server).await;
         let mut smtp = FakeSmtp {
-            offline: true,
+            failing: Some(Error::Auth("535 bad credentials".into())),
             ..FakeSmtp::default()
         };
         let mut outbox = Outbox::new(false);
-        outbox.send(&mut imap, &mut smtp, refused("a")).await.unwrap();
-        outbox.send(&mut imap, &mut smtp, message("b")).await.unwrap();
-        smtp.offline = false;
-        let rejected = outbox.flush(&mut imap, &mut smtp).await;
-        let rejected: Vec<_> = rejected.into_iter().map(|r| r.message).collect();
+        let err = outbox
+            .send(&mut session(&server).await, &mut smtp, message("a"))
+            .await
+            .unwrap_err();
         assert_eq!(
-            (rejected, smtp.sent, outbox.len()),
-            (vec![refused("a")], vec![message("b")], 0)
+            (err, outbox.len()),
+            (Error::Auth("535 bad credentials".into()), 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_login_on_flush_keeps_the_queue() {
+        let server = server();
+        let mut imap = session(&server).await;
+        let mut outbox = queued(&mut imap, vec![message("a"), message("b")]).await;
+        let mut smtp = FakeSmtp {
+            failing: Some(Error::Auth("535 bad credentials".into())),
+            ..FakeSmtp::default()
+        };
+        let err = outbox.flush(&mut imap, &mut smtp).await.unwrap_err();
+        assert_eq!(
+            (err, outbox.len(), outbox.take_rejected()),
+            (Error::Auth("535 bad credentials".into()), 2, vec![])
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_tls_on_flush_keeps_the_queue() {
+        let server = server();
+        let mut imap = session(&server).await;
+        let mut outbox = queued(&mut imap, vec![message("a")]).await;
+        let mut smtp = FakeSmtp {
+            failing: Some(Error::Protocol("invalid peer certificate".into())),
+            ..FakeSmtp::default()
+        };
+        outbox.flush(&mut imap, &mut smtp).await.unwrap_err();
+        smtp.failing = None;
+        outbox.flush(&mut imap, &mut smtp).await.unwrap();
+        assert_eq!((smtp.sent, outbox.len()), (vec![message("a")], 0));
+    }
+
+    #[tokio::test]
+    async fn flush_gives_up_refused_mail_and_sends_the_rest() {
+        let server = server();
+        let mut imap = session(&server).await;
+        let mut outbox = queued(&mut imap, vec![to(REFUSED, "a"), message("b")]).await;
+        let mut smtp = FakeSmtp::default();
+        outbox.flush(&mut imap, &mut smtp).await.unwrap();
+        assert_eq!(
+            (messages_of(&outbox.take_rejected()), smtp.sent, outbox.len()),
+            (vec![to(REFUSED, "a")], vec![message("b")], 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_message_does_not_hold_back_the_rest() {
+        let server = server();
+        let mut imap = session(&server).await;
+        let mut outbox = queued(&mut imap, vec![to(DEFERRED, "a"), message("b")]).await;
+        let mut smtp = FakeSmtp::default();
+        outbox.flush(&mut imap, &mut smtp).await.unwrap();
+        assert_eq!(
+            (smtp.sent, outbox.len(), outbox.take_rejected()),
+            (vec![message("b")], 1, vec![])
+        );
+    }
+
+    #[tokio::test]
+    async fn message_deferred_too_often_is_given_up() {
+        let server = server();
+        let mut imap = session(&server).await;
+        let mut outbox = queued(&mut imap, vec![to(DEFERRED, "a")]).await;
+        for _ in 0..MAX_DEFERRALS {
+            outbox.flush(&mut imap, &mut FakeSmtp::default()).await.unwrap();
+        }
+        let rejected = outbox.take_rejected();
+        assert_eq!(
+            (messages_of(&rejected), rejected[0].sent, outbox.len()),
+            (vec![to(DEFERRED, "a")], false, 0)
         );
     }
 
     #[tokio::test]
     async fn failed_sent_copy_is_retried_without_resending() {
         let server = server();
+        let mut imap = session(&server).await;
         let mut smtp = FakeSmtp::default();
         let mut outbox = Outbox::new(false);
-        let mut logged_out = server.session();
-        let delivery = outbox
-            .send(&mut logged_out, &mut smtp, message("a"))
-            .await
-            .unwrap();
+        server.fail_next("append", Error::Network("connection reset".into()));
+        let delivery = outbox.send(&mut imap, &mut smtp, message("a")).await.unwrap();
         assert_eq!((delivery, outbox.len()), (Delivery::Sent, 1));
 
-        outbox.flush(&mut session(&server).await, &mut smtp).await;
+        outbox.flush(&mut imap, &mut smtp).await.unwrap();
         assert_eq!(
             (smtp.sent.len(), outbox.len(), sent_folder(&server).await),
             (1, 0, vec![message("a").message])
@@ -416,19 +535,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refused_sent_copy_is_given_up() {
+        let server = server();
+        let mut outbox = Outbox::new(false);
+        let over_quota = Error::Protocol("NO [OVERQUOTA] mailbox full".into());
+        server.fail_next("append", over_quota.clone());
+        let delivery = outbox
+            .send(
+                &mut session(&server).await,
+                &mut FakeSmtp::default(),
+                message("a"),
+            )
+            .await
+            .unwrap();
+        let expected = Rejected {
+            message: message("a"),
+            error: over_quota,
+            sent: true,
+        };
+        assert_eq!(
+            (delivery, outbox.len(), outbox.take_rejected()),
+            (Delivery::Sent, 0, vec![expected])
+        );
+    }
+
+    #[tokio::test]
     async fn pending_sent_copy_does_not_hold_back_new_mail() {
         let server = server();
+        let mut imap = session(&server).await;
         let mut smtp = FakeSmtp::default();
         let mut outbox = Outbox::new(false);
-        let mut logged_out = server.session();
-        outbox
-            .send(&mut logged_out, &mut smtp, message("a"))
-            .await
-            .unwrap();
-        let delivery = outbox
-            .send(&mut logged_out, &mut smtp, message("b"))
-            .await
-            .unwrap();
+        server.fail_next("list_mailboxes", Error::Network("connection reset".into()));
+        outbox.send(&mut imap, &mut smtp, message("a")).await.unwrap();
+        let delivery = outbox.send(&mut imap, &mut smtp, message("b")).await.unwrap();
         assert_eq!((delivery, smtp.sent.len()), (Delivery::Sent, 2));
     }
 }

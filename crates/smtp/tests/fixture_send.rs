@@ -1,8 +1,6 @@
 //! Sending, the Sent copy, the offline outbox and drafts against the local fixture (ADR-0007).
-//! Until the IMAP crate exists, a minimal blocking IMAP client below stands in for it.
+//! Until the IMAP crate exists, the fixture's blocking IMAP client stands in for it.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use engine::{
@@ -10,100 +8,33 @@ use engine::{
     MessageSummary, ModSeq, Outbox, Result, StoreMode, SyncState, TlsMode, Uid, UidRange, UidValidity,
     save_draft,
 };
-use fixture::{ALICE, Account, BOB, HOST, IMAPS_PORT, SMTPS_PORT};
+use fixture::{ALICE, Account, BOB, HOST, SMTPS_PORT, Untagged};
 use mail_mime::{Draft, NewAttachment, ParsedMessage, build_message, parse};
 use mail_smtp::{Smtp, SmtpServer, outgoing};
-use rustls::{ClientConnection, StreamOwned};
 
-/// One untagged response line, with the literals it carried.
-struct Untagged {
-    line: String,
-    literals: Vec<Vec<u8>>,
-}
-
-struct Imap {
-    stream: BufReader<StreamOwned<ClientConnection, TcpStream>>,
-    tag: u32,
-}
+/// [`fixture::Imap`] as an engine [`ImapSession`].
+struct Imap(fixture::Imap);
 
 impl Imap {
-    async fn connect(account: &Account) -> Imap {
-        let tcp = TcpStream::connect((HOST, IMAPS_PORT)).expect("connect to fixture");
-        tcp.set_read_timeout(Some(Duration::from_secs(10)))
-            .expect("set timeout");
-        let tls = ClientConnection::new(fixture::tls_config(), "localhost".try_into().expect("name"))
-            .expect("tls client");
-        let mut imap = Imap {
-            stream: BufReader::new(StreamOwned::new(tls, tcp)),
-            tag: 0,
-        };
-        imap.read_line().expect("greeting");
-        imap.login(account.email, account.password).await.expect("login");
-        imap
+    fn connect(account: &Account) -> Imap {
+        Imap(fixture::Imap::login(account))
     }
 
-    fn read_line(&mut self) -> Result<String> {
-        let mut line = Vec::new();
-        self.stream.read_until(b'\n', &mut line).map_err(network)?;
-        if line.is_empty() {
-            return Err(Error::Network("connection closed".into()));
-        }
-        Ok(String::from_utf8_lossy(&line).trim_end().to_owned())
-    }
-
-    fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        let stream = self.stream.get_mut();
-        stream
-            .write_all(bytes)
-            .and_then(|()| stream.flush())
-            .map_err(network)
-    }
-
-    /// Runs `command`, sending `literal` after the server's continuation, and returns the
-    /// untagged responses and the tagged OK line.
+    /// Runs `command` and returns its untagged responses and the tagged OK line.
     fn run(&mut self, command: &str, literal: Option<&[u8]>) -> Result<(Vec<Untagged>, String)> {
-        self.tag += 1;
-        let tag = format!("a{} ", self.tag);
-        self.write(format!("{tag}{command}\r\n").as_bytes())?;
-        if let Some(literal) = literal {
-            let continuation = self.read_line()?;
-            if !continuation.starts_with('+') {
-                return Err(Error::Protocol(continuation));
-            }
-            self.write(&[literal, b"\r\n"].concat())?;
-        }
-        let mut untagged = Vec::new();
-        loop {
-            let mut line = self.read_line()?;
-            if let Some(status) = line.strip_prefix(&tag) {
-                return match status.starts_with("OK") {
-                    true => Ok((untagged, status.to_owned())),
-                    false => Err(Error::Protocol(format!("{command}: {status}"))),
-                };
-            }
-            let mut literals = Vec::new();
-            while let Some(size) = literal_size(&line) {
-                let mut bytes = vec![0; size];
-                self.stream.read_exact(&mut bytes).map_err(network)?;
-                literals.push(bytes);
-                line.push_str(&self.read_line()?);
-            }
-            untagged.push(Untagged { line, literals });
+        let reply = self
+            .0
+            .run(command, literal)
+            .map_err(|e| Error::Network(e.to_string()))?;
+        match reply.status.starts_with("OK") {
+            true => Ok((reply.untagged, reply.status)),
+            false => Err(Error::Protocol(format!("{command}: {}", reply.status))),
         }
     }
 
     fn untagged(&mut self, command: &str) -> Result<Vec<Untagged>> {
         Ok(self.run(command, None)?.0)
     }
-}
-
-fn network(error: std::io::Error) -> Error {
-    Error::Network(error.to_string())
-}
-
-/// `N` when `line` ends with the literal marker `{N}` (RFC 9051 §4.3).
-fn literal_size(line: &str) -> Option<usize> {
-    line.strip_suffix('}')?.rsplit_once('{')?.1.parse().ok()
 }
 
 /// The number after `key` in `text`, e.g. `UIDNEXT 7` in `* OK [UIDNEXT 7] predicted`.
@@ -313,7 +244,7 @@ async fn find(imap: &mut Imap, mailbox: &str, subject: &str) -> Option<ParsedMes
 
 /// Delivery to the recipient's Inbox is asynchronous on the server.
 async fn delivered_to_bob(subject: &str) -> Option<ParsedMessage> {
-    let mut bob = Imap::connect(&BOB).await;
+    let mut bob = Imap::connect(&BOB);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let found = find(&mut bob, "INBOX", subject).await;
@@ -338,7 +269,7 @@ async fn fixture_bob_receives_alices_message_with_its_attachment() {
         return;
     }
     fixture::reset();
-    let mut alice = Imap::connect(&ALICE).await;
+    let mut alice = Imap::connect(&ALICE);
     let delivery = Outbox::new(false)
         .send(
             &mut alice,
@@ -362,7 +293,7 @@ async fn fixture_sent_message_is_copied_to_alices_sent() {
         return;
     }
     fixture::reset();
-    let mut alice = Imap::connect(&ALICE).await;
+    let mut alice = Imap::connect(&ALICE);
     let message = outgoing(&letter("Quarterly figures"), &[]);
     Outbox::new(false)
         .send(&mut alice, &mut smtp(&ALICE, SMTPS_PORT), message)
@@ -384,7 +315,7 @@ async fn fixture_mail_queued_offline_is_sent_on_reconnect() {
         .and_then(|l| l.local_addr())
         .expect("free port")
         .port();
-    let mut alice = Imap::connect(&ALICE).await;
+    let mut alice = Imap::connect(&ALICE);
     let mut outbox = Outbox::new(false);
     let delivery = outbox
         .send(
@@ -396,7 +327,11 @@ async fn fixture_mail_queued_offline_is_sent_on_reconnect() {
         .expect("queued");
     assert_eq!(delivery, Delivery::Queued);
 
-    let rejected = outbox.flush(&mut alice, &mut smtp(&ALICE, SMTPS_PORT)).await;
+    outbox
+        .flush(&mut alice, &mut smtp(&ALICE, SMTPS_PORT))
+        .await
+        .expect("flush");
+    let rejected = outbox.take_rejected();
     assert!(rejected.is_empty(), "{rejected:?}");
     assert!(delivered_to_bob("Written offline").await.is_some());
 }
@@ -407,16 +342,17 @@ async fn fixture_draft_round_trips_and_is_replaced_on_update() {
         return;
     }
     fixture::reset();
-    let mut alice = Imap::connect(&ALICE).await;
+    let mut alice = Imap::connect(&ALICE);
     let mut draft = letter("Plans");
     draft.text = "First thoughts.\n".into();
-    let first = save_draft(&mut alice, &build_message(&draft), None)
+    let first = save_draft(&mut alice, &build_message(&draft), &[])
         .await
         .expect("save");
     draft.text = "Second thoughts.\n".into();
-    save_draft(&mut alice, &build_message(&draft), first)
+    let second = save_draft(&mut alice, &build_message(&draft), first.saved.as_slice())
         .await
         .expect("update");
+    assert_eq!(second.stale, []);
 
     let drafts = messages(&mut alice, "Drafts").await;
     let texts: Vec<Option<&str>> = drafts.iter().map(|m| m.text.as_deref()).collect();

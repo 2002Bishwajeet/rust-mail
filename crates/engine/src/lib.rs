@@ -8,7 +8,7 @@ mod send;
 pub mod testing;
 mod types;
 
-pub use drafts::{SavedDraft, delete_draft, save_draft};
+pub use drafts::{DraftSave, SavedDraft, delete_draft, save_draft};
 pub use error::{Error, Result};
 pub use imap::{IdleEvent, ImapSession};
 pub use send::{Delivery, Outbox, Outgoing, Rejected, Transport};

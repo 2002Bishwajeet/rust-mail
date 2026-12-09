@@ -555,6 +555,7 @@ dependencies = [
  "fixture",
  "lettre",
  "mail-mime",
+ "mail-smtp",
  "rustls",
  "tokio",
 ]
