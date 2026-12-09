@@ -603,6 +603,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn idle_reports_an_exists_arriving_right_after_the_select_completion() {
+        let reply = format!("{SELECTED}* 31 EXISTS\r\n");
+        let mut session = scripted(&[&*Box::leak(reply.into_boxed_str())]).await;
+        let state = session.select("INBOX").await.unwrap();
+        assert_eq!(state.message_count, 31);
+
+        let started = Instant::now();
+        let event = session.idle(Duration::from_secs(29 * 60)).await.unwrap();
+        assert_eq!((event, started.elapsed()), (IdleEvent::Changed, Duration::ZERO));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_reports_an_exists_arriving_right_after_the_qresync_completion() {
+        let reply = format!("{SELECTED}* 31 EXISTS\r\n");
+        let mut session = scripted(&[&*Box::leak(reply.into_boxed_str())]).await;
+        let (state, _) = session
+            .select_qresync("INBOX", UidValidity::new(7).unwrap(), ModSeq::new(53).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(state.message_count, 31);
+
+        let started = Instant::now();
+        let event = session.idle(Duration::from_secs(29 * 60)).await.unwrap();
+        assert_eq!((event, started.elapsed()), (IdleEvent::Changed, Duration::ZERO));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn idle_times_out_when_the_fetch_brought_no_news() {
         let fetch = "* 30 EXISTS\r\n* 5 FETCH (UID 5 FLAGS (\\Seen) MODSEQ (54))\r\nTAG OK done\r\n";
         let mut session = scripted(&[SELECTED, fetch, "+ idling\r\n", "TAG OK idle done\r\n"]).await;
