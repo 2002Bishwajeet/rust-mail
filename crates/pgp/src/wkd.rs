@@ -48,7 +48,7 @@ impl WkdClient for HttpsWkd {
 /// Looks up the public key for `email` in its domain's Web Key Directory, trying the advanced
 /// method, then the direct one (draft-koch-openpgp-webkey-service §3.1). `None` when neither
 /// publishes a valid key with that address.
-pub fn wkd_lookup(email: &str, client: &impl WkdClient) -> Result<Option<PublicKey>> {
+pub fn wkd_lookup(email: &str, client: &dyn WkdClient) -> Result<Option<PublicKey>> {
     let urls = wkd_urls(email).ok_or_else(|| Error::Wkd(format!("not an address: {email}")))?;
     let mut outcome = Ok(None);
     for url in urls {

@@ -71,7 +71,7 @@ pub trait SecretKeyStore {
 
 /// Generates an Ed25519 signing key with a Curve25519 encryption subkey for `owner`, saves the
 /// secret key in `store` and returns the public key to publish.
-pub fn generate_key(owner: &Address, store: &mut impl SecretKeyStore) -> Result<PublicKey> {
+pub fn generate_key(owner: &Address, store: &mut dyn SecretKeyStore) -> Result<PublicKey> {
     let user_id = match &owner.name {
         Some(name) => format!("{name} <{}>", owner.email),
         None => format!("<{}>", owner.email),
@@ -98,7 +98,7 @@ pub fn generate_key(owner: &Address, store: &mut impl SecretKeyStore) -> Result<
 pub fn import_secret_key(
     armored: &str,
     passphrase: &str,
-    store: &mut impl SecretKeyStore,
+    store: &mut dyn SecretKeyStore,
 ) -> Result<PublicKey> {
     let (mut key, _) = SignedSecretKey::from_reader_single(armored.as_bytes())?;
     key.verify_bindings()?;
@@ -110,12 +110,12 @@ pub fn import_secret_key(
     save(key, store)
 }
 
-fn save(key: SignedSecretKey, store: &mut impl SecretKeyStore) -> Result<PublicKey> {
+fn save(key: SignedSecretKey, store: &mut dyn SecretKeyStore) -> Result<PublicKey> {
     store.save_secret_key(&key.fingerprint().into(), key.to_bytes()?)?;
     Ok(PublicKey(key.to_public_key()))
 }
 
-pub(crate) fn secret_keys(store: &impl SecretKeyStore) -> Result<Vec<SignedSecretKey>> {
+pub(crate) fn secret_keys(store: &dyn SecretKeyStore) -> Result<Vec<SignedSecretKey>> {
     store
         .secret_keys()?
         .iter()

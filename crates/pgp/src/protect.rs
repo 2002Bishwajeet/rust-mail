@@ -22,7 +22,7 @@ pub fn protect(
     draft: &Draft,
     protection: Protection,
     keyring: &[PublicKey],
-    store: &impl SecretKeyStore,
+    store: &dyn SecretKeyStore,
 ) -> Result<Vec<u8>> {
     let sender = draft.from.email.to_lowercase();
     let secret = secret_keys(store)?
