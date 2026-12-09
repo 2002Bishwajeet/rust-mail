@@ -166,6 +166,7 @@ mod tests {
             text: "Notes attached.\n".into(),
             in_reply_to: None,
             references: Vec::new(),
+            reply_to: None,
             attachments: vec![NewAttachment {
                 name: "notes.txt".into(),
                 content_type: "text/plain".into(),

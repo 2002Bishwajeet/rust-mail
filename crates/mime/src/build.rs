@@ -1,6 +1,6 @@
 use std::slice;
 
-use engine::Address;
+use engine::{Address, Identity};
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address as BuilderAddress;
 use mail_builder::headers::message_id::MessageId;
@@ -21,6 +21,7 @@ pub struct Draft {
     /// Message-ID being replied to, without angle brackets.
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
+    pub reply_to: Option<Address>,
     pub attachments: Vec<NewAttachment>,
 }
 
@@ -64,6 +65,7 @@ impl Draft {
             text: format!("\n\n{attribution}\n{}", quote(&original.plain_text())),
             in_reply_to: envelope.message_id.clone(),
             references: references(original),
+            reply_to: None,
             attachments: Vec::new(),
         }
     }
@@ -96,8 +98,17 @@ impl Draft {
             cc: Vec::new(),
             in_reply_to: None,
             references: envelope.message_id.iter().cloned().collect(),
+            reply_to: None,
             attachments: Vec::new(),
         }
+    }
+
+    /// Sends the draft as `identity`: its address, Reply-To and signature.
+    pub fn as_identity(mut self, identity: &Identity) -> Draft {
+        self.from = identity.address();
+        self.reply_to = identity.reply_to.clone();
+        self.text = identity.sign(&self.text);
+        self
     }
 }
 
@@ -118,6 +129,9 @@ pub fn build_message(draft: &Draft) -> Vec<u8> {
     }
     if !draft.cc.is_empty() {
         builder = builder.cc(builder_addresses(&draft.cc));
+    }
+    if let Some(reply_to) = &draft.reply_to {
+        builder = builder.reply_to(builder_address(reply_to));
     }
     if let Some(id) = &draft.in_reply_to {
         builder = builder.in_reply_to(id.as_str());
@@ -345,6 +359,25 @@ mod tests {
     }
 
     #[test]
+    fn reply_as_identity_signs_above_the_quote_and_sets_reply_to() {
+        let work = Identity {
+            name: Some("Ada".into()),
+            email: "work@example.com".into(),
+            reply_to: Some(addr(None, "desk@example.com")),
+            signature: "Ada\nExample Ltd".into(),
+        };
+        let draft = Draft::reply(&original(), me(), false).as_identity(&work);
+        let parsed = parse(&build_message(&draft));
+        let text = &draft.text;
+        let (signature, quote) = (text.find("\n-- \nAda\nExample Ltd"), text.find("> "));
+        assert!(signature.unwrap() < quote.unwrap(), "{text}");
+        assert_eq!(
+            (draft.from.email.as_str(), parsed.reply_to[0].email.as_str()),
+            ("work@example.com", "desk@example.com")
+        );
+    }
+
+    #[test]
     fn built_message_parses_back() {
         let draft = Draft {
             from: me(),
@@ -354,6 +387,7 @@ mod tests {
             text: "Hallo Zoë\n".into(),
             in_reply_to: Some("m2@example.com".into()),
             references: vec!["m1@example.com".into(), "m2@example.com".into()],
+            reply_to: None,
             attachments: vec![NewAttachment {
                 name: "notes.txt".into(),
                 content_type: "text/plain".into(),

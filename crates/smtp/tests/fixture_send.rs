@@ -217,6 +217,7 @@ fn letter(subject: &str) -> Draft {
         text: "The figures are attached.\n".into(),
         in_reply_to: None,
         references: Vec::new(),
+        reply_to: None,
         attachments: vec![NewAttachment {
             name: "figures.csv".into(),
             content_type: "text/csv".into(),
