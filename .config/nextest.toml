@@ -1,0 +1,9 @@
+# Tests against the local mail fixture (scripts/fixture/) share one server and reset it, so
+# they run one at a time. Their output is shown so a skip (no podman) is visible.
+[test-groups]
+fixture = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "binary(/^fixture_/)"
+test-group = "fixture"
+success-output = "immediate"

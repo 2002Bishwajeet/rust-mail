@@ -1,0 +1,27 @@
+From: Weekly Digest <news@lists.example.com>
+To: Alice Example <alice@rust-mail.test>
+Subject: Digest issue 1
+Date: Thu, 05 Nov 2026 07:00:00 +0000
+Message-ID: <10@corpus.rust-mail.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="=_rm_10_0"
+
+--=_rm_10_0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+Digest issue 1
+
+Highlights for issue 1.
+
+Read more: https://example.com/10
+
+--=_rm_10_0
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<html><body><h1>Digest issue 1</h1><p>Highlights for issue 1.</p><p><a href=
+=3D"https://example.com/10">Read more</a></p></body></html>
+
+--=_rm_10_0--

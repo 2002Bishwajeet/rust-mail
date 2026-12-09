@@ -1,0 +1,33 @@
+From: Bob Example <bob@rust-mail.test>
+To: Alice Example <alice@rust-mail.test>
+Subject: Encrypted: quarterly numbers
+Date: Mon, 09 Nov 2026 23:00:00 +0000
+Message-ID: <26@corpus.rust-mail.test>
+MIME-Version: 1.0
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted";
+ boundary="=_rm_26_0"
+
+--=_rm_26_0
+Content-Type: application/pgp-encrypted
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+Content-Description: PGP/MIME version identification
+
+Version: 1
+
+--=_rm_26_0
+Content-Type: application/octet-stream
+Content-Transfer-Encoding: 7bit
+Content-Disposition: inline; filename="encrypted.asc"
+MIME-Version: 1.0
+Content-Description: OpenPGP encrypted message
+
+-----BEGIN PGP MESSAGE-----
+
+0oEBbjQLnP+zepicpUTmu3gKLHiQHT+zNzh2hRGjBhevoB1L9RIvNEVUxTveLruM
+0rfj0WAK1jHDhaXXzOI8d4VFmtvBtMkA/+SNV1tdpcY4BAEl9l2w/j4kSUt26phk
+V9mGCE/tCLl4r019GWp0RqhrWACeY2thHbFiEbZamq3/KcU=
+=VQZm
+-----END PGP MESSAGE-----
+
+--=_rm_26_0--
