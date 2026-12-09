@@ -31,7 +31,7 @@ for wt in .claude/worktrees/*/; do
   fi
 done
 git worktree prune
-for br in $(git branch --format='%(refname:short)' --list 'agent/*' --merged origin/main); do
+for br in $(git branch --format='%(if)%(worktreepath)%(then)%(else)%(refname:short)%(end)' --list 'agent/*' --merged origin/main); do
   git branch -D "$br" >/dev/null && echo "deleted merged branch $br"
 done
 target=${CARGO_TARGET_DIR:-$HOME/.cache/rust-mail-target}
