@@ -1,0 +1,656 @@
+//! An in-memory IMAP server for tests, enabled by the `testing` feature.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use crate::{
+    Address, Envelope, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxRole,
+    MessageSummary, ModSeq, Result, StoreMode, SyncState, Uid, UidRange, UidValidity,
+};
+
+const DELIMITER: char = '/';
+
+/// Shared mailbox state; every [`FakeSession`] from one server sees the same mail.
+///
+/// Envelopes are parsed from the appended bytes, From/To/Cc/Subject/Message-ID/
+/// In-Reply-To/References only, with `date` left `None`. `idle` never waits: it reports
+/// `Changed` if the selected mailbox changed since the last `select` or `idle`, else `TimedOut`.
+#[derive(Clone)]
+pub struct FakeServer {
+    state: Arc<Mutex<State>>,
+}
+
+struct State {
+    username: String,
+    password: String,
+    mailboxes: Vec<FakeMailbox>,
+}
+
+struct FakeMailbox {
+    name: String,
+    role: Option<MailboxRole>,
+    uid_validity: u32,
+    uid_next: u32,
+    highest_modseq: u64,
+    messages: Vec<FakeMessage>,
+}
+
+struct FakeMessage {
+    uid: u32,
+    flags: Flags,
+    modseq: u64,
+    raw: Vec<u8>,
+}
+
+impl FakeServer {
+    /// A server with one account and an empty `INBOX`.
+    pub fn new(username: &str, password: &str) -> Self {
+        let server = Self {
+            state: Arc::new(Mutex::new(State {
+                username: username.to_owned(),
+                password: password.to_owned(),
+                mailboxes: Vec::new(),
+            })),
+        };
+        server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+        server
+    }
+
+    pub fn add_mailbox(&self, name: &str, role: Option<MailboxRole>) {
+        self.lock().mailboxes.push(FakeMailbox {
+            name: name.to_owned(),
+            role,
+            uid_validity: 1,
+            uid_next: 1,
+            highest_modseq: 1,
+            messages: Vec::new(),
+        });
+    }
+
+    /// Renumbers the mailbox as a server does after a rebuild: new UIDVALIDITY, UIDs from 1.
+    pub fn change_uid_validity(&self, mailbox: &str) -> Result<()> {
+        let mut state = self.lock();
+        let mailbox = state.mailbox_mut(mailbox)?;
+        mailbox.uid_validity += 1;
+        mailbox.uid_next = 1;
+        for message in &mut mailbox.messages {
+            message.uid = mailbox.uid_next;
+            mailbox.uid_next += 1;
+        }
+        Ok(())
+    }
+
+    pub fn session(&self) -> FakeSession {
+        FakeSession {
+            server: self.clone(),
+            logged_in: false,
+            selected: None,
+            seen_modseq: 0,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl State {
+    fn mailbox_mut(&mut self, name: &str) -> Result<&mut FakeMailbox> {
+        self.mailboxes
+            .iter_mut()
+            .find(|m| m.name == name)
+            .ok_or_else(|| Error::NotFound(format!("mailbox {name}")))
+    }
+}
+
+impl FakeMailbox {
+    fn bump_modseq(&mut self) -> u64 {
+        self.highest_modseq += 1;
+        self.highest_modseq
+    }
+
+    fn deliver(&mut self, raw: Vec<u8>, flags: Flags) -> Uid {
+        let uid = self.uid_next;
+        self.uid_next += 1;
+        let modseq = self.bump_modseq();
+        self.messages.push(FakeMessage {
+            uid,
+            flags,
+            modseq,
+            raw,
+        });
+        uid_of(uid)
+    }
+
+    fn sync_state(&self) -> SyncState {
+        SyncState {
+            uid_validity: UidValidity::new(self.uid_validity)
+                .unwrap_or_else(|| unreachable!("fake UIDVALIDITY starts at 1")),
+            uid_next: uid_of(self.uid_next),
+            highest_modseq: Some(modseq_of(self.highest_modseq)),
+        }
+    }
+}
+
+fn uid_of(value: u32) -> Uid {
+    Uid::new(value).unwrap_or_else(|| unreachable!("fake UIDs start at 1"))
+}
+
+fn modseq_of(value: u64) -> ModSeq {
+    ModSeq::new(value).unwrap_or_else(|| unreachable!("fake mod-sequences start at 1"))
+}
+
+pub struct FakeSession {
+    server: FakeServer,
+    logged_in: bool,
+    selected: Option<String>,
+    seen_modseq: u64,
+}
+
+impl FakeSession {
+    fn authenticated(&self) -> Result<MutexGuard<'_, State>> {
+        if self.logged_in {
+            Ok(self.server.lock())
+        } else {
+            Err(Error::Protocol("not logged in".into()))
+        }
+    }
+
+    fn with_selected<T>(&self, f: impl FnOnce(&mut FakeMailbox) -> T) -> Result<T> {
+        let mut state = self.authenticated()?;
+        let name = self
+            .selected
+            .as_deref()
+            .ok_or_else(|| Error::Protocol("no mailbox selected".into()))?;
+        Ok(f(state.mailbox_mut(name)?))
+    }
+}
+
+impl ImapSession for FakeSession {
+    async fn login(&mut self, username: &str, password: &str) -> Result<()> {
+        let state = self.server.lock();
+        if state.username != username || state.password != password {
+            return Err(Error::Auth("invalid credentials".into()));
+        }
+        drop(state);
+        self.logged_in = true;
+        Ok(())
+    }
+
+    async fn list_mailboxes(&mut self) -> Result<Vec<Mailbox>> {
+        let state = self.authenticated()?;
+        Ok(state
+            .mailboxes
+            .iter()
+            .map(|m| Mailbox {
+                name: m.name.clone(),
+                delimiter: Some(DELIMITER),
+                role: m.role,
+                sync: None,
+            })
+            .collect())
+    }
+
+    async fn select(&mut self, mailbox: &str) -> Result<SyncState> {
+        let mut state = self.authenticated()?;
+        let sync = state.mailbox_mut(mailbox)?.sync_state();
+        drop(state);
+        self.selected = Some(mailbox.to_owned());
+        self.seen_modseq = sync.highest_modseq.map_or(0, ModSeq::get);
+        Ok(sync)
+    }
+
+    async fn fetch_summaries(&mut self, uids: UidRange) -> Result<Vec<MessageSummary>> {
+        self.with_selected(|mailbox| {
+            mailbox
+                .messages
+                .iter()
+                .filter(|m| uids.contains(uid_of(m.uid)))
+                .map(|m| MessageSummary {
+                    uid: uid_of(m.uid),
+                    flags: m.flags.clone(),
+                    envelope: parse_envelope(&m.raw),
+                    modseq: Some(modseq_of(m.modseq)),
+                })
+                .collect()
+        })
+    }
+
+    async fn fetch_flags_changed_since(&mut self, modseq: ModSeq) -> Result<Vec<FlagUpdate>> {
+        self.with_selected(|mailbox| {
+            mailbox
+                .messages
+                .iter()
+                .filter(|m| m.modseq > modseq.get())
+                .map(|m| FlagUpdate {
+                    uid: uid_of(m.uid),
+                    flags: m.flags.clone(),
+                    modseq: modseq_of(m.modseq),
+                })
+                .collect()
+        })
+    }
+
+    async fn fetch_body(&mut self, uid: Uid) -> Result<Vec<u8>> {
+        self.with_selected(|mailbox| {
+            mailbox
+                .messages
+                .iter()
+                .find(|m| m.uid == uid.get())
+                .map(|m| m.raw.clone())
+        })?
+        .ok_or_else(|| Error::NotFound(format!("UID {}", uid.get())))
+    }
+
+    async fn store_flags(&mut self, uids: &[Uid], mode: StoreMode, flags: &Flags) -> Result<()> {
+        self.with_selected(|mailbox| {
+            let mut modseq = mailbox.highest_modseq;
+            for message in &mut mailbox.messages {
+                if uids.contains(&uid_of(message.uid)) && message.flags.apply(mode, flags) {
+                    modseq += 1;
+                    message.modseq = modseq;
+                }
+            }
+            mailbox.highest_modseq = modseq;
+        })
+    }
+
+    async fn move_messages(&mut self, uids: &[Uid], to: &str) -> Result<()> {
+        let source = self
+            .selected
+            .clone()
+            .ok_or_else(|| Error::Protocol("no mailbox selected".into()))?;
+        let mut state = self.authenticated()?;
+        state.mailbox_mut(to)?;
+        let from = state.mailbox_mut(&source)?;
+        let (moved, kept): (Vec<FakeMessage>, Vec<FakeMessage>) = std::mem::take(&mut from.messages)
+            .into_iter()
+            .partition(|m| uids.contains(&uid_of(m.uid)));
+        from.messages = kept;
+        if !moved.is_empty() {
+            from.bump_modseq();
+        }
+        let dest = state.mailbox_mut(to)?;
+        for message in moved {
+            dest.deliver(message.raw, message.flags);
+        }
+        Ok(())
+    }
+
+    async fn expunge(&mut self, uids: &[Uid]) -> Result<()> {
+        self.with_selected(|mailbox| {
+            let before = mailbox.messages.len();
+            mailbox
+                .messages
+                .retain(|m| !(m.flags.deleted && uids.contains(&uid_of(m.uid))));
+            if mailbox.messages.len() != before {
+                mailbox.bump_modseq();
+            }
+        })
+    }
+
+    async fn append(&mut self, mailbox: &str, message: &[u8], flags: &Flags) -> Result<Option<Uid>> {
+        let mut state = self.authenticated()?;
+        let uid = state
+            .mailbox_mut(mailbox)?
+            .deliver(message.to_vec(), flags.clone());
+        Ok(Some(uid))
+    }
+
+    async fn idle(&mut self, _timeout: Duration) -> Result<IdleEvent> {
+        let current = self.with_selected(|mailbox| mailbox.highest_modseq)?;
+        let changed = current != self.seen_modseq;
+        self.seen_modseq = current;
+        Ok(if changed {
+            IdleEvent::Changed
+        } else {
+            IdleEvent::TimedOut
+        })
+    }
+}
+
+fn parse_envelope(raw: &[u8]) -> Envelope {
+    let text = String::from_utf8_lossy(raw);
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in text.lines().take_while(|l| !l.is_empty()) {
+        match (line.starts_with([' ', '\t']), headers.last_mut()) {
+            (true, Some((_, value))) => {
+                value.push(' ');
+                value.push_str(line.trim());
+            }
+            _ => {
+                if let Some((name, value)) = line.split_once(':') {
+                    headers.push((name.trim().to_owned(), value.trim().to_owned()));
+                }
+            }
+        }
+    }
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+    Envelope {
+        from: parse_addresses(header("From")),
+        to: parse_addresses(header("To")),
+        cc: parse_addresses(header("Cc")),
+        subject: header("Subject"),
+        date: None,
+        message_id: header("Message-ID"),
+        in_reply_to: header("In-Reply-To"),
+        references: header("References")
+            .map(|v| v.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default(),
+    }
+}
+
+fn parse_addresses(value: Option<String>) -> Vec<Address> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(|a| match a.rsplit_once('<') {
+            Some((name, email)) => {
+                let name = name.trim().trim_matches('"');
+                Address {
+                    name: (!name.is_empty()).then(|| name.to_owned()),
+                    email: email.trim_end_matches('>').trim().to_owned(),
+                }
+            }
+            None => Address {
+                name: None,
+                email: a.to_owned(),
+            },
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RAW: &[u8] = b"From: \"Ada Lovelace\" <ada@example.org>\r\n\
+To: bob@example.org, Carol <carol@example.org>\r\n\
+Subject: Engines\r\n\
+\tand notes\r\n\
+Message-ID: <1@example.org>\r\n\
+In-Reply-To: <0@example.org>\r\n\
+References: <a@example.org> <0@example.org>\r\n\
+\r\n\
+Hello.\r\n";
+
+    fn uid(n: u32) -> Uid {
+        Uid::new(n).unwrap()
+    }
+
+    fn all() -> UidRange {
+        UidRange::new(uid(1), uid(u32::MAX)).unwrap()
+    }
+
+    fn seen() -> Flags {
+        Flags {
+            seen: true,
+            ..Flags::default()
+        }
+    }
+
+    async fn logged_in(server: &FakeServer) -> FakeSession {
+        let mut session = server.session();
+        session.login("ada", "secret").await.unwrap();
+        session
+    }
+
+    async fn inbox_with_one_message() -> (FakeServer, FakeSession, SyncState) {
+        let server = FakeServer::new("ada", "secret");
+        let mut session = logged_in(&server).await;
+        session.append("INBOX", RAW, &Flags::default()).await.unwrap();
+        let state = session.select("INBOX").await.unwrap();
+        (server, session, state)
+    }
+
+    #[tokio::test]
+    async fn wrong_password_is_an_auth_error() {
+        let server = FakeServer::new("ada", "secret");
+        let err = server.session().login("ada", "nope").await.unwrap_err();
+        assert!(matches!(err, Error::Auth(_)));
+    }
+
+    #[tokio::test]
+    async fn commands_before_login_are_protocol_errors() {
+        let server = FakeServer::new("ada", "secret");
+        let err = server.session().select("INBOX").await.unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn selecting_an_unknown_mailbox_is_not_found() {
+        let server = FakeServer::new("ada", "secret");
+        let err = logged_in(&server).await.select("Nope").await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn lists_mailboxes_with_roles() {
+        let server = FakeServer::new("ada", "secret");
+        server.add_mailbox("Sent", Some(MailboxRole::Sent));
+        let mailboxes = logged_in(&server).await.list_mailboxes().await.unwrap();
+        let roles: Vec<_> = mailboxes.iter().map(|m| (m.name.as_str(), m.role)).collect();
+        assert_eq!(
+            roles,
+            [
+                ("INBOX", Some(MailboxRole::Inbox)),
+                ("Sent", Some(MailboxRole::Sent))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn append_returns_the_next_uid() {
+        let server = FakeServer::new("ada", "secret");
+        let mut session = logged_in(&server).await;
+        let before = session.select("INBOX").await.unwrap().uid_next;
+        let appended = session.append("INBOX", RAW, &seen()).await.unwrap();
+        assert_eq!(appended, Some(before));
+    }
+
+    #[tokio::test]
+    async fn appended_message_is_fetched_with_its_envelope() {
+        let (_server, mut session, _) = inbox_with_one_message().await;
+        let summaries = session.fetch_summaries(all()).await.unwrap();
+        let expected = Envelope {
+            from: vec![Address {
+                name: Some("Ada Lovelace".into()),
+                email: "ada@example.org".into(),
+            }],
+            to: vec![
+                Address {
+                    name: None,
+                    email: "bob@example.org".into(),
+                },
+                Address {
+                    name: Some("Carol".into()),
+                    email: "carol@example.org".into(),
+                },
+            ],
+            cc: Vec::new(),
+            subject: Some("Engines and notes".into()),
+            date: None,
+            message_id: Some("<1@example.org>".into()),
+            in_reply_to: Some("<0@example.org>".into()),
+            references: vec!["<a@example.org>".into(), "<0@example.org>".into()],
+        };
+        assert_eq!(
+            summaries.iter().map(|s| &s.envelope).collect::<Vec<_>>(),
+            [&expected]
+        );
+    }
+
+    #[tokio::test]
+    async fn appended_body_is_fetched_unchanged() {
+        let (_server, mut session, _) = inbox_with_one_message().await;
+        assert_eq!(session.fetch_body(uid(1)).await.unwrap(), RAW);
+    }
+
+    #[tokio::test]
+    async fn fetching_a_missing_body_is_not_found() {
+        let (_server, mut session, _) = inbox_with_one_message().await;
+        let err = session.fetch_body(uid(2)).await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn fetch_summaries_honours_the_range() {
+        let (_server, mut session, _) = inbox_with_one_message().await;
+        session.append("INBOX", RAW, &seen()).await.unwrap();
+        let range = UidRange::new(uid(2), uid(2)).unwrap();
+        let uids: Vec<u32> = session
+            .fetch_summaries(range)
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.uid.get())
+            .collect();
+        assert_eq!(uids, [2]);
+    }
+
+    #[tokio::test]
+    async fn flag_change_bumps_highest_modseq() {
+        let (_server, mut session, before) = inbox_with_one_message().await;
+        session
+            .store_flags(&[uid(1)], StoreMode::Add, &seen())
+            .await
+            .unwrap();
+        let after = session.select("INBOX").await.unwrap();
+        assert!(after.highest_modseq > before.highest_modseq);
+    }
+
+    #[tokio::test]
+    async fn changed_flags_are_reported_since_the_old_modseq() {
+        let (_server, mut session, before) = inbox_with_one_message().await;
+        session
+            .store_flags(&[uid(1)], StoreMode::Add, &seen())
+            .await
+            .unwrap();
+        let changes = session
+            .fetch_flags_changed_since(before.highest_modseq.unwrap())
+            .await
+            .unwrap();
+        let changed: Vec<_> = changes.iter().map(|c| (c.uid.get(), &c.flags)).collect();
+        assert_eq!(changed, [(1, &seen())]);
+    }
+
+    #[tokio::test]
+    async fn storing_unchanged_flags_keeps_modseq() {
+        let (_server, mut session, before) = inbox_with_one_message().await;
+        session
+            .store_flags(&[uid(1)], StoreMode::Remove, &seen())
+            .await
+            .unwrap();
+        let after = session.select("INBOX").await.unwrap();
+        assert_eq!(after.highest_modseq, before.highest_modseq);
+    }
+
+    #[tokio::test]
+    async fn uid_validity_change_is_visible_on_select() {
+        let (server, mut session, before) = inbox_with_one_message().await;
+        server.change_uid_validity("INBOX").unwrap();
+        let after = session.select("INBOX").await.unwrap();
+        assert_ne!(after.uid_validity, before.uid_validity);
+    }
+
+    #[tokio::test]
+    async fn uid_validity_change_renumbers_messages() {
+        let (server, mut session, _) = inbox_with_one_message().await;
+        session.append("INBOX", RAW, &seen()).await.unwrap();
+        session
+            .store_flags(
+                &[uid(1)],
+                StoreMode::Add,
+                &Flags {
+                    deleted: true,
+                    ..Flags::default()
+                },
+            )
+            .await
+            .unwrap();
+        session.expunge(&[uid(1)]).await.unwrap();
+        server.change_uid_validity("INBOX").unwrap();
+        session.select("INBOX").await.unwrap();
+        let uids: Vec<u32> = session
+            .fetch_summaries(all())
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.uid.get())
+            .collect();
+        assert_eq!(uids, [1]);
+    }
+
+    #[tokio::test]
+    async fn expunge_removes_only_deleted_messages() {
+        let (_server, mut session, _) = inbox_with_one_message().await;
+        session.append("INBOX", RAW, &seen()).await.unwrap();
+        let deleted = Flags {
+            deleted: true,
+            ..Flags::default()
+        };
+        session
+            .store_flags(&[uid(2)], StoreMode::Add, &deleted)
+            .await
+            .unwrap();
+        session.expunge(&[uid(1), uid(2)]).await.unwrap();
+        let left: Vec<u32> = session
+            .fetch_summaries(all())
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.uid.get())
+            .collect();
+        assert_eq!(left, [1]);
+    }
+
+    #[tokio::test]
+    async fn moved_message_leaves_the_source() {
+        let (server, mut session, _) = inbox_with_one_message().await;
+        server.add_mailbox("Archive", Some(MailboxRole::Archive));
+        session.move_messages(&[uid(1)], "Archive").await.unwrap();
+        assert!(session.fetch_summaries(all()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn moved_message_arrives_in_the_destination() {
+        let (server, mut session, _) = inbox_with_one_message().await;
+        server.add_mailbox("Archive", Some(MailboxRole::Archive));
+        session.move_messages(&[uid(1)], "Archive").await.unwrap();
+        session.select("Archive").await.unwrap();
+        assert_eq!(session.fetch_body(uid(1)).await.unwrap(), RAW);
+    }
+
+    #[tokio::test]
+    async fn moving_to_an_unknown_mailbox_keeps_the_message() {
+        let (_server, mut session, _) = inbox_with_one_message().await;
+        let err = session.move_messages(&[uid(1)], "Nope").await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)));
+        assert_eq!(session.fetch_summaries(all()).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_times_out_when_nothing_changed() {
+        let (_server, mut session, _) = inbox_with_one_message().await;
+        let event = session.idle(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(event, IdleEvent::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn idle_sees_changes_from_another_session() {
+        let (server, mut idler, _) = inbox_with_one_message().await;
+        let mut other = logged_in(&server).await;
+        other.append("INBOX", RAW, &Flags::default()).await.unwrap();
+        let event = idler.idle(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(event, IdleEvent::Changed);
+    }
+}
