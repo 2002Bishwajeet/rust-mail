@@ -1,5 +1,5 @@
-# Runs on the self-hosted G14 runner (label g14): no Actions minutes, warm cargo cache, lavapipe + xvfb for UI.
-# Every job calls a script from scripts/, so a green PR and a green local run mean the same thing.
+# GitHub-hosted runners (free for public repos). Every job calls a script from scripts/, so a green PR
+# and a green local run mean the same thing.
 name: CI
 
 on:
@@ -18,29 +18,43 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  CARGO_TARGET_DIR: target
 
 jobs:
   gate:
     name: gate
-    runs-on: [self-hosted, g14]
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: scripts/harness/serial.sh scripts/gate.sh
+      - name: System libraries (GPUI)
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev libxcb1-dev libx11-xcb-dev libasound2-dev libssl-dev pkg-config
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,cargo-deny
+      - run: scripts/gate.sh
 
   ui:
     name: ui
-    runs-on: [self-hosted, g14]
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: System libraries (GPUI, xvfb, lavapipe)
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev libxcb1-dev libx11-xcb-dev libasound2-dev libssl-dev pkg-config xvfb xauth mesa-vulkan-drivers fonts-dejavu-core
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ui
       - name: UI checks (screenshots + RSS budget)
         run: |
-          if [ -x scripts/ui-check.sh ]; then scripts/harness/serial.sh scripts/ui-check.sh
+          if [ -x scripts/ui-check.sh ]; then scripts/ui-check.sh
           else echo "no UI yet"; fi
       - uses: actions/upload-artifact@v4
         if: always()

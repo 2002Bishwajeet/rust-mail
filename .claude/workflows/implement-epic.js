@@ -99,7 +99,7 @@ const slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g
 const cdInto = (impl) => `\`cd ${impl.worktreePath}\` first (if it no longer exists: \`git -C ${repoRoot} worktree add ${impl.worktreePath} ${impl.branch}\`, then cd)`
 const CLOCK = `The run has a deadline: \`${repoRoot}/scripts/harness/clock.sh ${deadline || ''}\` prints the time left. Check it when you start and before any long step, and size your work to fit.`
 const HEAVY = `Run cargo builds, tests and clippy only through \`scripts/harness/serial.sh <cmd> > /tmp/rm-<issue>-<step>.log 2>&1; echo exit=$?\` (machine-wide lock; the box has 16 GB), in the foreground with a 600000 ms timeout. Read \`tail -40\` of the log, plus \`grep -nE '^error|warning: unused|FAIL|panicked' <log> | head -40\` when it failed.`
-const GATE = `\`scripts/harness/serial.sh scripts/gate.sh\` is the definition of done (fmt, clippy -D warnings, nextest, cargo-deny, diff guard); while iterating, \`scripts/gate.sh -p <crate>\` is faster.`
+const GATE = `\`scripts/harness/serial.sh scripts/gate.sh --changed\` is the local definition of done (fmt, clippy -D warnings, nextest and cargo-deny for the crates the branch touches, plus the diff guard); CI runs the full gate and UI checks on GitHub before merge. \`scripts/gate.sh -p <crate>\` is faster while iterating.`
 const UI = `UI work is verified headlessly: GPUI/GPUI Kit test contexts for interaction, and for flows the GPUI Kit driver under a virtual display (\`xvfb-run -a -s '-screen 0 1280x800x24' env GPUI_KIT_DRIVER=stdin cargo run -p app --features driver < <script>\`, script ends with \`screenshot <path>.png\`). Save screenshots under \`evidence/<issue>/\` and open every one with the Read tool: blank, clipped, overlapping or wrong-looking output is a failure.`
 
 // Skill routing: every issue gets the Rust and simplicity skills; UI issues add the design skills.
@@ -125,14 +125,14 @@ ${skillsFor(issue)}
 
 Write tests first for logic, then the code. ${HEAVY} ${GATE} ${UI_AREAS.test((issue.area || '').toLowerCase()) ? UI : ''}
 
-Work only inside this worktree, never in ${repoRoot} itself. Commit on the branch with conventional commits referencing #${issue.number}. ${NO_ATTRIBUTION} Don't push or open a PR; a later stage does. Before returning, run the full gate once and make sure it passes, or say exactly what still fails.`
+Work only inside this worktree, never in ${repoRoot} itself. Commit on the branch with conventional commits referencing #${issue.number}. ${NO_ATTRIBUTION} Don't push or open a PR; a later stage does. Before returning, run \`scripts/harness/serial.sh scripts/gate.sh --changed\` and make sure it passes, or say exactly what still fails.`
 }
 
 function checkPrompt(issue, impl) {
   return `Check issue #${issue.number} of ${REPO}, branch ${impl.branch}. ${cdInto(impl)} and work only there. Don't edit, commit or push.
 
-1. Run \`scripts/harness/serial.sh scripts/gate.sh > /tmp/rm-${issue.number}-gate.log 2>&1; echo exit=$?\` (600000 ms timeout, foreground). Copy \`.harness/gate.json\` verbatim into gateJson, and every FAIL block from the log verbatim into gateFailures.
-2. Run the issue's \`## Verification\` commands other than the gate, in order (\`gh issue view ${issue.number} -R ${REPO}\`). ${HEAVY}
+1. Run \`scripts/harness/serial.sh scripts/gate.sh --changed > /tmp/rm-${issue.number}-gate.log 2>&1; echo exit=$?\` (600000 ms timeout, foreground). Copy \`.harness/gate.json\` verbatim into gateJson, and every FAIL block from the log verbatim into gateFailures.
+2. Run the issue's \`## Verification\` commands other than \`scripts/gate.sh\` itself, in order (\`gh issue view ${issue.number} -R ${REPO}\`). ${HEAVY}
 3. Go through each \`## Acceptance criteria\` box and decide from commands, tests and code whether it is met. List unmet ones with the evidence. Boxes only the owner can judge (taste, real accounts, real devices) go in ownerOnly.
 ${UI_AREAS.test((issue.area || '').toLowerCase()) ? `4. ${UI} List the screenshots you looked at.` : ''}
 Implementer summary: ${impl.summary}`
@@ -164,7 +164,7 @@ ${(check?.unmetCriteria || []).map((p) => `- ${p}`).join('\n') || '(none)'}
 Review findings:
 ${findings.map((f) => `- [${f.severity}] ${f.file}${f.line ? `:${f.line}` : ''}: ${f.problem} → ${f.fix}`).join('\n') || '(none)'}
 
-${HEAVY} Re-run the full gate before returning. Commit (\`fix: address checks on #${issue.number}\`). ${NO_ATTRIBUTION} Don't push. Return status "stopped" only if a STOP condition now applies.`
+${HEAVY} Re-run \`scripts/harness/serial.sh scripts/gate.sh --changed\` before returning. Commit (\`fix: address checks on #${issue.number}\`). ${NO_ATTRIBUTION} Don't push. Return status "stopped" only if a STOP condition now applies.`
 }
 
 function publishPrompt(issue, impl, check, review) {
@@ -207,7 +207,7 @@ function landPrompt(issue, impl, prUrl) {
 function ciFixPrompt(issue, impl, prUrl, land) {
   return `CI or landing failed on PR ${prUrl} (issue #${issue.number} of ${REPO}, branch ${impl.branch}). ${cdInto(impl)}; \`git fetch origin && git checkout ${impl.branch} && git pull --ff-only\`. ${CLOCK}
 Problem: ${land.reason}
-Fix it within the issue's scope. For a merge conflict, \`git merge origin/main\` and keep both sides' intent. ${HEAVY} Run the full gate, commit (\`fix: CI for #${issue.number}\`), \`git push\`, and return. ${NO_ATTRIBUTION}`
+Fix it within the issue's scope. For a merge conflict, \`git merge origin/main\` and keep both sides' intent. ${HEAVY} Run \`scripts/harness/serial.sh scripts/gate.sh --changed\`, commit (\`fix: CI for #${issue.number}\`), \`git push\`, and return. ${NO_ATTRIBUTION}`
 }
 
 async function land(issue, impl, prUrl, model, effort) {

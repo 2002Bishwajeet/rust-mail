@@ -24,13 +24,13 @@ The engine never depends on GPUI. The app depends on the engine. The MCP server 
 - **Tests first** for logic. A bug fix comes with the test that would have caught it.
 - **No narrating comments.** Keep only licence headers, public API doc comments, protocol/vendor quirks we can't change (cite the RFC), and issue links. Otherwise rename, extract or type the code until it reads without one. Rules: `.claude/agents/comment-sicko.md`.
 - **Don't repeat yourself.** `rg` for an existing helper before writing one.
-- **Dependencies:** MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, MPL-2.0 only (`deny.toml`). No GPL/AGPL/LGPL crates, and never copy code from GPL projects such as meli. Copying from Apache/MIT projects (Aviary, Overlook, himalaya) is fine with attribution in `THIRD_PARTY_NOTICES.md`.
+- **Licensing:** rust-mail is AGPL-3.0-or-later, and the owner keeps the right to sell commercial licences (dual licensing). That only works if we own or may relicense every line, so dependencies stay permissive (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, MPL-2.0; `deny.toml`) and no code is copied from GPL/AGPL/LGPL projects such as meli. Copying from Apache/MIT projects (Aviary, Overlook, himalaya) is fine with attribution in `THIRD_PARTY_NOTICES.md`.
 - **Memory is a feature.** Stream bodies, lazy-load attachments, virtualise lists, no unbounded caches. A change that grows idle RSS needs a reason in the PR.
 - **Secrets:** never commit credentials. Tests use the local mail fixture (`scripts/fixture/`), never a real mailbox.
 
 ## Checks
 
-`scripts/gate.sh` is the definition of done. It runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo nextest run`, `cargo deny check` and the diff guard (no new `#[ignore]`, `todo!()`, `unimplemented!()`, `dbg!`, `allow(clippy::…)` or deleted tests without saying why in the PR). It writes its result to `.harness/gate.json`. CI runs the same script on the G14 runner, and a PR merges only through `scripts/harness/merge-guard.sh`.
+`scripts/gate.sh` is the definition of done. Locally, run `scripts/gate.sh --changed` (only the crates your branch touches); CI on GitHub runs the full gate and the UI checks, and its result is what merges. It runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo nextest run`, `cargo deny check` and the diff guard (no new `#[ignore]`, `todo!()`, `unimplemented!()`, `dbg!`, `allow(clippy::…)` or deleted tests without saying why in the PR). It writes its result to `.harness/gate.json`. CI runs the same script on GitHub-hosted runners, and a PR merges only through `scripts/harness/merge-guard.sh`.
 
 Run heavy commands (cargo build/test/clippy) through `scripts/harness/serial.sh <cmd>`: the G14 has 16 GB and parallel cargo builds will OOM it.
 

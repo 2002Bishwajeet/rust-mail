@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-license = "LicenseRef-Proprietary"
+license = "AGPL-3.0-or-later"
 publish = false
 
 [workspace.lints.rust]

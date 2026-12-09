@@ -3,10 +3,18 @@
 # prints a one-line verdict per check and the tail of each failure, and exits non-zero if any failed.
 #   scripts/gate.sh            all checks
 #   scripts/gate.sh -p <crate> clippy/tests for one crate only (fmt, deny and diff guard still run)
+#   scripts/gate.sh --changed  clippy/tests for the crates this branch touches (the local default; CI runs all)
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
 scope=(--workspace)
 [ "${1:-}" = -p ] && scope=(-p "$2")
+if [ "${1:-}" = --changed ]; then
+  base=$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD)
+  crates=$(git diff --name-only "$base" HEAD; git diff --name-only; git ls-files -o --exclude-standard)
+  crates=$(sed -nE 's#^crates/([^/]+)/.*#\1#p' <<<"$crates" | sort -u)
+  if grep -qE '^(Cargo\.(toml|lock)|rust-toolchain\.toml|deny\.toml)$' <<<"$(git diff --name-only "$base" HEAD)" || [ -z "$crates" ]; then scope=(--workspace)
+  else scope=(); for c in $crates; do scope+=(-p "$(sed -nE 's/^name = "(.*)"/\1/p' "crates/$c/Cargo.toml" | head -1)"); done; fi
+fi
 mkdir -p .harness/gate
 sha=$(git rev-parse --short HEAD)
 results=()
