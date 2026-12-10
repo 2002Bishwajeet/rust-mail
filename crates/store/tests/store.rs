@@ -391,3 +391,38 @@ fn first_opens_at_once_agree_on_the_key() {
     let stored = keys.0.lock().unwrap().clone().unwrap();
     assert!(Store::open(&path, &stored).is_ok());
 }
+
+#[test]
+fn agent_calls_are_logged_in_order() {
+    let mut fixture = open();
+    fixture
+        .store
+        .log_agent_call("search", r#"{"query":"x"}"#, "ok")
+        .unwrap();
+    fixture
+        .store
+        .log_agent_call("read_message", r#"{"id":1}"#, "not found")
+        .unwrap();
+    let log: Vec<(String, String, String)> = fixture
+        .store
+        .agent_log()
+        .unwrap()
+        .into_iter()
+        .map(|call| (call.tool, call.arguments, call.outcome))
+        .collect();
+    assert_eq!(
+        log,
+        [
+            ("search".into(), r#"{"query":"x"}"#.into(), "ok".into()),
+            ("read_message".into(), r#"{"id":1}"#.into(), "not found".into()),
+        ]
+    );
+}
+
+#[test]
+fn agent_call_records_when_it_happened() {
+    let mut fixture = open();
+    let before = std::time::SystemTime::now() - Duration::from_secs(1);
+    fixture.store.log_agent_call("search", "{}", "ok").unwrap();
+    assert!(fixture.store.agent_log().unwrap()[0].at >= before);
+}

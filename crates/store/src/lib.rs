@@ -1,5 +1,6 @@
 //! The local mail database: SQLCipher-encrypted SQLite with an FTS5 search index (ADR-0003).
 
+mod agent_log;
 mod key;
 mod messages;
 mod thread;
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 
+pub use agent_log::AgentCall;
 #[cfg(any(test, feature = "testing"))]
 pub use key::TestKey;
 pub use key::{Key, KeySource, KeyringKey};
