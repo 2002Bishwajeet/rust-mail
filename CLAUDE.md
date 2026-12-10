@@ -42,7 +42,9 @@ You may be running overnight with no human watching. The clock and budget are re
 
 Stops to avoid: asking whether to continue, stopping after the first passing test, stopping to write hand-off notes, stopping because a task is large. Keep going until the issue's acceptance criteria are met or a real STOP condition applies.
 
-Real STOP conditions (stop and report, don't improvise): a new dependency with a licence outside the allow-list, a change that contradicts an ADR, needing credentials or a real mailbox, scope that turns into a separate feature, or an environment problem you can't fix (missing system package, broken tool). For environment problems run `scripts/harness/report-problem.sh "<what is wrong>"` so the owner sees it in the morning.
+Licences and advisories are not a reason to stop when the answer is clear. A licence with no conditions beyond attribution (public domain, 0BSD, Unlicense, WTFPL, CC0 and the like) gets added to `deny.toml` in the same PR, scoped to the crate when only one crate needs it, with a one-line reason. An "unmaintained" advisory on a transitive crate with no fix gets an ignore entry with a reason. Say so in the PR body.
+
+Real STOP conditions (stop and report, don't improvise): a dependency under a copyleft (GPL, AGPL, LGPL, EUPL, SSPL), proprietary or unknown licence, an unfixed security advisory that our use actually reaches, a change that contradicts an ADR, needing credentials or a real mailbox, scope that turns into a separate feature, or an environment problem you can't fix (missing system package, broken tool). For environment problems run `scripts/harness/report-problem.sh "<what is wrong>"` so the owner sees it in the morning.
 
 ## Rules
 
