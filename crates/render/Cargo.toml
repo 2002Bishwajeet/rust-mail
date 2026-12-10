@@ -16,6 +16,7 @@ htmd = "0.7"
 # Blitz leaves the image formats to the embedder.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 mail-mime = { path = "../mime" }
+parley = { version = "0.14", default-features = false }
 peniko = "0.6"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 

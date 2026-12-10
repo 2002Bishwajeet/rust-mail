@@ -9,17 +9,18 @@ mod net;
 
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyrender::{AntiAliasing, PaintScene as _, render_to_buffer};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::util::Color;
-use blitz_dom::{DocumentConfig, UserAgentStylesheet, local_name};
+use blitz_dom::{DocumentConfig, FontContext, UserAgentStylesheet, local_name};
 use blitz_html::HtmlDocument;
 use blitz_paint::paint_scene;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use mail_mime::SanitizedHtml;
+use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
 use peniko::Fill;
 use peniko::kurbo::Rect as KurboRect;
 
@@ -37,9 +38,28 @@ const REMOTE_TIMEOUT: Duration = Duration::from_secs(10);
 const PAPER: Color = Color::WHITE;
 /// Defaults for email on top of the browser's, from Aviary's `MAIL_UA_CSS`: the sanitiser drops
 /// `<body>` and its style, the reader pane has its own margin, and 600 px newsletters must fit
-/// a narrower pane.
-const MAIL_CSS: &str = "body { margin: 0; font-family: sans-serif; } table { max-width: 100%; }";
+/// a narrower pane. Blitz lays tables out as grids, where a cell's minimum width would be its
+/// content's, so a 600 px table inside a padded cell would never shrink. Browsers centre
+/// `<table align="center">` (HTML Standard, Rendering, Tables); Blitz has no margins for it.
+const MAIL_CSS: &str = "body { margin: 0; font-family: sans-serif; } \
+    table { max-width: 100%; } td, th { min-width: 0; } \
+    table[align=\"center\" i] { margin-left: auto; margin-right: auto; }";
 static MAIL_SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| UserAgentStylesheet::parse(MAIL_CSS));
+/// Blitz scans the system fonts for every document unless given fonts; clones of one
+/// collection share the scan. Registers Blitz's bullet font as its own default does.
+static FONTS: LazyLock<Mutex<FontContext>> = LazyLock::new(|| {
+    let mut fonts = FontContext {
+        collection: Collection::new(CollectionOptions {
+            shared: true,
+            system_fonts: true,
+        }),
+        source_cache: SourceCache::new_shared(),
+    };
+    fonts
+        .collection
+        .register_fonts(Blob::new(Arc::new(blitz_dom::BULLET_FONT) as _), None);
+    Mutex::new(fonts)
+});
 
 /// Whether remote images, stylesheets and fonts are fetched (SPEC §3.3: blocked by default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +146,7 @@ fn render_page(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> 
                 ColorScheme::Light,
             )),
             net_provider: net.clone().map(|net| net as _),
+            font_ctx: Some(FONTS.lock().unwrap_or_else(PoisonError::into_inner).clone()),
             ua_stylesheets: vec![UserAgentStylesheet::default_sheet(), MAIL_SHEET.clone()],
             ..Default::default()
         },
@@ -298,6 +319,30 @@ mod tests {
         );
         let link = page.links[0].rects[0];
         assert!(link.x + link.width <= 300., "{link:?}");
+    }
+
+    #[test]
+    fn wide_tables_nested_in_padded_cells_shrink_to_the_page() {
+        let page = page(
+            r#"<table width="100%"><tr><td style="padding:24px 12px">
+            <table width="600"><tr><td style="padding:0 32px">
+            <a href="https://example.com/" style="display:block">x</a>
+            </td></tr></table></td></tr></table>"#,
+            300.,
+            1.,
+        );
+        let link = page.links[0].rects[0];
+        assert!(link.x + link.width <= 300. - 12. - 32., "{link:?}");
+    }
+
+    #[test]
+    fn centred_tables_sit_in_the_middle() {
+        let page = page(
+            r#"<table align="center" width="100"><tr><td><a href="https://example.com/" style="display:block">x</a></td></tr></table>"#,
+            300.,
+            1.,
+        );
+        assert!(page.links[0].rects[0].x > 90., "{:?}", page.links[0].rects[0]);
     }
 
     #[test]
