@@ -1,14 +1,41 @@
 use std::path::Path;
 
 /// Calls that build a colour from raw numbers.
-const COLOUR_CALLS: [&str; 6] = ["rgb(", "rgba(", "hsla(", "hsl(", "black()", "white()"];
+const COLOUR_CALLS: [&str; 13] = [
+    "rgb(",
+    "rgba(",
+    "hsla(",
+    "hsl(",
+    "black()",
+    "white()",
+    "red()",
+    "green()",
+    "blue()",
+    "yellow()",
+    "transparent_black()",
+    "transparent_white()",
+    "opaque_grey(",
+];
 /// Calls that turn a number into a length; a literal argument is a hard-coded gap or size.
 const LENGTH_CALLS: [&str; 2] = ["px(", "rems("];
-/// GPUI's fixed-scale gap, padding, margin and sizing helpers, as in `.gap_3()`, `.px_2()` or `.w_32()`.
-const SCALE_HELPERS: [&str; 24] = [
+/// GPUI's fixed-scale gap, padding, margin, sizing and position helpers, as in `.gap_3()`, `.px_2()`, `.w_32()` or `.top_4()`.
+const SCALE_HELPERS: [&str; 29] = [
     "gap", "gap_x", "gap_y", "p", "px", "py", "pt", "pb", "pl", "pr", "m", "mx", "my", "mt", "mb", "ml",
-    "mr", "w", "h", "size", "min_w", "max_w", "min_h", "max_h",
+    "mr", "w", "h", "size", "min_w", "max_w", "min_h", "max_h", "top", "bottom", "left", "right", "inset",
 ];
+/// GPUI's corner-radius helpers, as in `.rounded_md()` or `.rounded_t_lg()`; they bypass `theme.radius`.
+const RADIUS_HELPERS: [&str; 9] = [
+    "rounded",
+    "rounded_t",
+    "rounded_b",
+    "rounded_l",
+    "rounded_r",
+    "rounded_tl",
+    "rounded_tr",
+    "rounded_bl",
+    "rounded_br",
+];
+const RADIUS_SIZES: [&str; 7] = ["xs", "sm", "md", "lg", "xl", "2xl", "3xl"];
 /// GPUI's fixed-scale text sizes, which bypass the theme's type scale.
 const TEXT_HELPERS: [&str; 7] = [
     ".text_xs()",
@@ -39,6 +66,16 @@ fn has_literal(line: &str) -> bool {
         })
         || has_hex_colour(line)
         || has_scale_helper(line)
+        || has_radius_helper(line)
+}
+
+fn has_radius_helper(line: &str) -> bool {
+    line.contains(".rounded()")
+        || RADIUS_HELPERS.iter().any(|helper| {
+            RADIUS_SIZES
+                .iter()
+                .any(|size| line.contains(&format!(".{helper}_{size}()")))
+        })
 }
 
 /// A call such as `.gap_3()`, `.p_0p5()`, `.w_32()` or `.text_sm()`. Zero (`.min_w_0()`) and
@@ -132,6 +169,31 @@ fn spacing_and_text_scale_helpers_are_found() {
 fn sizing_scale_helpers_are_found() {
     let code = ".w_32()\n.h_40()\n.size_2()\n.min_w_8()\n.max_w_96()\n.min_h_0p5()\n.max_h_64()";
     assert_eq!(findings(code).len(), 7);
+}
+
+#[test]
+fn gpui_colour_constructors_are_found() {
+    let code =
+        "red()\nblue()\ngreen()\nyellow()\nopaque_grey(0.5, 1.)\ntransparent_white()\ntransparent_black()";
+    assert_eq!(findings(code).len(), 7);
+}
+
+#[test]
+fn position_scale_helpers_are_found() {
+    let code = ".top_2()\n.bottom_4()\n.left_1()\n.right_0p5()\n.inset_3()";
+    assert_eq!(findings(code).len(), 5);
+}
+
+#[test]
+fn fixed_radius_helpers_are_found() {
+    let code = ".rounded()\n.rounded_sm()\n.rounded_md()\n.rounded_lg()\n.rounded_xl()\n.rounded_t_md()\n.rounded_br_2xl()";
+    assert_eq!(findings(code).len(), 7);
+}
+
+#[test]
+fn zero_full_and_theme_positions_and_radii_pass() {
+    let code = ".top_0()\n.inset_0()\n.left_1_2()\n.top(space.md)\n.rounded(theme.radius)\n.rounded_full()\n.rounded_none()\n.rounded_t(theme.radius)";
+    assert_eq!(findings(code), Vec::new());
 }
 
 #[test]
