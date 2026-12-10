@@ -4,9 +4,10 @@ use std::path::Path;
 const COLOUR_CALLS: [&str; 6] = ["rgb(", "rgba(", "hsla(", "hsl(", "black()", "white()"];
 /// Calls that turn a number into a length; a literal argument is a hard-coded gap or size.
 const LENGTH_CALLS: [&str; 2] = ["px(", "rems("];
-/// GPUI's fixed-scale gap, padding and margin helpers, as in `.gap_3()` or `.px_2()`.
-const SPACING_HELPERS: [&str; 17] = [
-    "gap", "gap_x", "gap_y", "p", "px", "py", "pt", "pb", "pl", "pr", "m", "mx", "my", "mt", "mb", "ml", "mr",
+/// GPUI's fixed-scale gap, padding, margin and sizing helpers, as in `.gap_3()`, `.px_2()` or `.w_32()`.
+const SCALE_HELPERS: [&str; 24] = [
+    "gap", "gap_x", "gap_y", "p", "px", "py", "pt", "pb", "pl", "pr", "m", "mx", "my", "mt", "mb", "ml",
+    "mr", "w", "h", "size", "min_w", "max_w", "min_h", "max_h",
 ];
 /// GPUI's fixed-scale text sizes, which bypass the theme's type scale.
 const TEXT_HELPERS: [&str; 7] = [
@@ -40,14 +41,17 @@ fn has_literal(line: &str) -> bool {
         || has_scale_helper(line)
 }
 
-/// A call such as `.gap_3()`, `.p_0p5()` or `.text_sm()`.
+/// A call such as `.gap_3()`, `.p_0p5()`, `.w_32()` or `.text_sm()`. Zero (`.min_w_0()`) and
+/// fractions of the parent (`.max_w_2_3()`) are not pixel lengths.
 fn has_scale_helper(line: &str) -> bool {
     TEXT_HELPERS.iter().any(|helper| line.contains(helper))
-        || SPACING_HELPERS.iter().any(|helper| {
+        || SCALE_HELPERS.iter().any(|helper| {
             line.match_indices(&format!(".{helper}_")).any(|(start, call)| {
                 line[start + call.len()..]
                     .split_once("()")
-                    .is_some_and(|(step, _)| step.starts_with(|c: char| c.is_ascii_digit()))
+                    .is_some_and(|(step, _)| {
+                        step.starts_with(|c: char| c.is_ascii_digit()) && step != "0" && !step.contains('_')
+                    })
             })
         })
 }
@@ -122,6 +126,20 @@ fn raw_colours_are_found() {
 fn spacing_and_text_scale_helpers_are_found() {
     let code = ".px_2()\n.gap_3()\n.p_0p5()\n.mt_4()\n.gap_x_1()\n.text_sm()";
     assert_eq!(findings(code).len(), 6);
+}
+
+#[test]
+fn sizing_scale_helpers_are_found() {
+    let code = ".w_32()\n.h_40()\n.size_2()\n.min_w_8()\n.max_w_96()\n.min_h_0p5()\n.max_h_64()";
+    assert_eq!(findings(code).len(), 7);
+}
+
+#[test]
+fn zero_and_fractional_sizes_pass() {
+    assert_eq!(
+        findings(".min_w_0()\n.min_h_0()\n.max_w_2_3()\n.w_1_2()\n.size_full()\n.h_auto()"),
+        Vec::new()
+    );
 }
 
 #[test]

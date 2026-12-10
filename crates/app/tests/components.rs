@@ -3,17 +3,19 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use app::components::{EmptyState, ReaderHeader, ToolbarButton, Trust, undo_toast};
-use app::gallery::{self, Gallery};
+use app::gallery::Gallery;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, WindowExt as _, v_flex};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyContext, ParentElement as _, Render, TestAppContext, Window, WindowBounds, WindowOptions, actions,
+    AnyWindowHandle, AppContext as _, Background, Bounds, Context, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Render, ScaledPixels, TestAppContext, Window, WindowBounds,
+    WindowOptions, actions,
 };
 
-actions!(bench, [Archive, Delete]);
+actions!(bench, [Archive, Delete, Unbound]);
+
+const KEY_CONTEXT: &str = "Bench";
 
 #[derive(Default, Clone)]
 struct Counts {
@@ -33,6 +35,7 @@ impl Render for Bench {
         let (archived, deleted) = (self.counts.archived.clone(), self.counts.deleted.clone());
         let (checked, loaded) = (self.counts.checked.clone(), self.counts.loaded.clone());
         v_flex()
+            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(move |_: &Archive, _, _| archived.set(archived.get() + 1))
             .on_action(move |_: &Delete, _, _| deleted.set(deleted.get() + 1))
@@ -41,9 +44,18 @@ impl Render for Bench {
                 IconName::Archive,
                 "Archive",
                 &Archive,
-                "Bench",
+                KEY_CONTEXT,
             ))
-            .child(ToolbarButton::new("delete", IconName::Trash, "Delete", &Delete, "Bench").disabled(true))
+            .child(ToolbarButton::new(
+                "archive-unbound",
+                IconName::Archive,
+                "Archive",
+                &Unbound,
+                KEY_CONTEXT,
+            ))
+            .child(
+                ToolbarButton::new("delete", IconName::Trash, "Delete", &Delete, KEY_CONTEXT).disabled(true),
+            )
             .child(
                 ReaderHeader::new("Report", "Alice", "18:00")
                     .trust(Trust {
@@ -80,6 +92,7 @@ fn init(cx: &mut TestAppContext) {
 
 async fn open_bench(cx: &mut TestAppContext) -> (AnyWindowHandle, Counts) {
     init(cx);
+    cx.update(|cx| cx.bind_keys([KeyBinding::new("e", Archive, Some(KEY_CONTEXT))]));
     let counts = Counts::default();
     let bench_counts = counts.clone();
     let opening = cx.update(|cx| {
@@ -210,23 +223,45 @@ async fn the_gallery_shows_the_toolbar_buttons(cx: &mut TestAppContext) {
     assert!(found);
 }
 
-#[gpui_kit::test]
-async fn a_toolbar_key_resolves_only_through_the_named_key_context(cx: &mut TestAppContext) {
-    let window = open_gallery(cx).await;
-    cx.update_window(window, |_, window, cx| window.hover("archive", cx))
+fn popover_quads(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<Bounds<ScaledPixels>> {
+    cx.update_window(window, |_, window, cx| {
+        let popover = Background::from(cx.theme().popover);
+        window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| quad.background == popover)
+            .map(|quad| quad.bounds)
+            .collect()
+    })
+    .unwrap()
+}
+
+/// The width of the tooltip painted while the pointer rests on the element `id`: the one
+/// popover-coloured box that hovering adds, which GPUI Kit paints in several layered quads.
+fn tooltip_width(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> ScaledPixels {
+    render(cx, window);
+    let before = popover_quads(cx, window);
+    cx.update_window(window, |_, window, cx| window.hover(id, cx))
         .unwrap();
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
-    let (named, unnamed) = cx
-        .update_window(window, |_, window, _| {
-            let context = KeyContext::parse(gallery::KEY_CONTEXT).unwrap();
-            let named = window
-                .highest_precedence_binding_for_action_in_context(&gallery::Archive, context)
-                .map(|binding| Kbd::format(binding.keystrokes()[0].inner()));
-            let unnamed = window.highest_precedence_binding_for_action(&gallery::Archive);
-            (named, unnamed.is_some())
-        })
-        .unwrap();
-    assert_eq!(named.as_deref(), Some("E"));
-    assert!(!unnamed);
+    render(cx, window);
+    let mut added: Vec<_> = popover_quads(cx, window)
+        .into_iter()
+        .filter(|bounds| !before.contains(bounds))
+        .collect();
+    added.dedup();
+    assert_eq!(added.len(), 1, "one tooltip while hovering {id}");
+    added[0].size.width
+}
+
+#[gpui_kit::test]
+async fn a_toolbar_tooltip_shows_the_key_bound_in_its_context(cx: &mut TestAppContext) {
+    let (window, _) = open_bench(cx).await;
+    let unbound = tooltip_width(cx, window, "archive-unbound");
+    let bound = tooltip_width(cx, window, "archive");
+    assert!(
+        bound > unbound,
+        "a tooltip with a key ({bound:?}) is wider than one without ({unbound:?})"
+    );
 }

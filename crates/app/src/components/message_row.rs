@@ -5,7 +5,7 @@ use gpui_kit::{
     Window, div, prelude::FluentBuilder as _,
 };
 
-use crate::theme::{StyledText as _, TextRole};
+use crate::theme::{self, StyledText as _, TextRole};
 
 /// How much of each message the list shows (docs/DESIGN.md, "Quiet density").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,8 +98,9 @@ impl RenderOnce for MessageRow {
             .text_color(theme.muted_foreground)
             .child(self.date.clone());
         let summary = h_flex()
-            .flex_1()
-            .min_w_0()
+            .flex_wrap()
+            .h(TextRole::List.line_height())
+            .overflow_hidden()
             .gap(space.sm)
             .child(
                 div()
@@ -112,18 +113,23 @@ impl RenderOnce for MessageRow {
                 summary.child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(theme::snippet_min_width())
                         .truncate()
                         .text_color(theme.muted_foreground)
                         .child(self.snippet.clone()),
                 )
             });
         let unread_lane = h_flex()
-            .w_2()
+            .w(theme::unread_dot_size())
             .h(TextRole::List.line_height())
             .flex_shrink_0()
             .when(self.unread, |lane| {
-                lane.child(div().size_2().rounded(theme.radius_full()).bg(theme.primary))
+                lane.child(
+                    div()
+                        .size(theme::unread_dot_size())
+                        .rounded(theme.radius_full())
+                        .bg(theme.primary),
+                )
             });
 
         h_flex()
@@ -141,8 +147,8 @@ impl RenderOnce for MessageRow {
                     .flex_1()
                     .min_w_0()
                     .gap(space.md)
-                    .child(sender().w_32().flex_shrink_0())
-                    .child(summary)
+                    .child(sender().w(theme::sender_column_width()).flex_shrink_0())
+                    .child(summary.flex_1().min_w_0())
                     .child(date),
             })
     }

@@ -20,7 +20,7 @@ use crate::theme::{self, StyledText as _, TextRole};
 actions!(gallery, [Archive, Delete, Reply]);
 
 /// The key context the gallery binds its toolbar keys in.
-pub const KEY_CONTEXT: &str = "Gallery";
+const KEY_CONTEXT: &str = "Gallery";
 
 /// Binds the keys the gallery's toolbar buttons show in their tooltips.
 pub fn init(cx: &mut App) {
@@ -98,7 +98,7 @@ impl Gallery {
     fn mailboxes(&self, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
         div()
-            .h_40()
+            .h(theme::gallery_mailboxes_height())
             .border_1()
             .border_color(theme.border)
             .rounded(theme.radius)
@@ -174,13 +174,7 @@ impl Gallery {
     fn empty_states(&self, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
         let space = theme.spacing_tokens();
-        let frame = || {
-            div()
-                .h_32()
-                .border_1()
-                .border_color(theme.border)
-                .rounded(theme.radius)
-        };
+        let frame = || div().border_1().border_color(theme.border).rounded(theme.radius);
         v_flex()
             .gap(space.sm)
             .child(frame().child(EmptyState::new("No messages in Inbox.").action(

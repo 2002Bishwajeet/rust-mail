@@ -46,6 +46,33 @@ pub fn window_size() -> Size<Pixels> {
     size(px(1280.), px(800.))
 }
 
+/// The width of the message list column beside the reader.
+pub fn message_list_width() -> Rems {
+    rems(24.)
+}
+
+/// The width of the sender column in a compact message row.
+pub fn sender_column_width() -> Rems {
+    rems(8.)
+}
+
+/// The narrowest a message row's snippet draws. With less room beside the subject it wraps onto a
+/// hidden second line rather than drawing a lone ellipsis.
+pub fn snippet_min_width() -> Rems {
+    rems(6.)
+}
+
+/// The height of the gallery's mailbox frame. The sidebar lists its rows virtually, so it needs
+/// a definite height to draw them.
+pub fn gallery_mailboxes_height() -> Rems {
+    rems(10.)
+}
+
+/// The diameter of the unread dot in a message row.
+pub fn unread_dot_size() -> Rems {
+    rems(0.5)
+}
+
 /// A role in the type scale. Sizes are in rems of the theme's 16 px base font, so they follow
 /// interface zoom with the rest of GPUI Kit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

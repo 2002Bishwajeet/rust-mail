@@ -106,7 +106,7 @@ impl Render for Inbox {
             .child(
                 v_flex()
                     .key_context(KEY_CONTEXT)
-                    .w_96()
+                    .w(theme::message_list_width())
                     .flex_shrink_0()
                     .border_r_1()
                     .border_color(theme.border)
