@@ -1,4 +1,4 @@
-//! Test support for the local IMAP/SMTP fixture in `scripts/fixture/` (ADR-0007).
+//! Test support for the local IMAP/POP3/SMTP fixture in `scripts/fixture/` (ADR-0007).
 //!
 //! Tests that talk to the server live in test binaries named `fixture_*`, which nextest runs
 //! one at a time in the `fixture` group (`.config/nextest.toml`), because [`reset`] wipes the
@@ -24,6 +24,10 @@ pub const HOST: &str = "127.0.0.1";
 pub const IMAPS_PORT: u16 = 31993;
 /// SMTP submission with implicit TLS.
 pub const SMTPS_PORT: u16 = 31465;
+/// POP3 with implicit TLS.
+pub const POP3S_PORT: u16 = 31995;
+/// POP3 in plain text until STLS.
+pub const POP3_PORT: u16 = 31110;
 
 /// A fixture login. The username is the email address.
 #[derive(Debug, Clone, Copy)]

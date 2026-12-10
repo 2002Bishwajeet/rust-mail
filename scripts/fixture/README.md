@@ -1,6 +1,6 @@
 # Mail fixture
 
-A local [Stalwart](https://stalw.art) server (IMAP with IDLE, CONDSTORE and QRESYNC; SMTP) in rootless podman, so e2e tests never touch a real mailbox (ADR-0007).
+A local [Stalwart](https://stalw.art) server (IMAP with IDLE, CONDSTORE and QRESYNC; POP3; SMTP) in rootless podman, so e2e tests never touch a real mailbox (ADR-0007).
 
 Needs `podman` and `curl`. `python3` is only needed to regenerate the corpus.
 
@@ -17,6 +17,8 @@ scripts/fixture/down.sh   # stop and delete all data
 |---|---|
 | IMAP, implicit TLS | `127.0.0.1:31993` |
 | SMTP submission, implicit TLS | `127.0.0.1:31465` |
+| POP3, implicit TLS | `127.0.0.1:31995` |
+| POP3, STLS | `127.0.0.1:31110` |
 | Management API (JMAP) | `http://127.0.0.1:31080`, `admin` / `fixture-admin` |
 | Accounts | `alice@rust-mail.test` / `alice-fixture-pw`, `bob@rust-mail.test` / `bob-fixture-pw` |
 
@@ -34,7 +36,7 @@ python3 scripts/fixture/gen-corpus.py
 
 ## Tests
 
-Use the `fixture` crate (`crates/fixture`): `fixture::start()` runs `up.sh` and returns `false` with a `SKIP` message when podman isn't installed; `fixture::reset()` runs `seed.sh`; `fixture::stop()` runs `stop.sh`; `fixture::seeded("INBOX")` is the expected count; `HOST`, `IMAPS_PORT`, `SMTPS_PORT`, `ALICE` and `BOB` are the connection settings; `fixture::Imap` is a blocking IMAP client for checking what a mailbox holds.
+Use the `fixture` crate (`crates/fixture`): `fixture::start()` runs `up.sh` and returns `false` with a `SKIP` message when podman isn't installed; `fixture::reset()` runs `seed.sh`; `fixture::stop()` runs `stop.sh`; `fixture::seeded("INBOX")` is the expected count; `HOST`, `IMAPS_PORT`, `SMTPS_PORT`, `POP3S_PORT`, `POP3_PORT`, `ALICE` and `BOB` are the connection settings; `fixture::Imap` is a blocking IMAP client for checking what a mailbox holds.
 
 ```rust
 #[test]

@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use crate::messages::{
     flag_bits, flags_from, flags_of, move_copies, non_zero, remove_copies, remove_orphan, set_flags,
 };
+use crate::pop3::{is_local, move_local, save_draft_local};
 use crate::{Error, Result, Store};
 
 const MODES: [(StoreMode, &str); 3] = [
@@ -18,9 +19,11 @@ const ACTION_COLUMNS: &str = "o.id, o.action, o.mailbox, o.uid_validity, o.uids,
 impl Store {
     /// Applies `action` to the stored messages and queues it for the server, in one transaction,
     /// so the local change and the promise to make it on the server can't part. A draft save
-    /// takes the place of a save of the same draft still queued.
+    /// takes the place of a save of the same draft still queued. The mailboxes of a POP3 account
+    /// are local, so its actions are only applied (SPEC §3.2a).
     pub fn queue(&mut self, account: AccountId, action: &Action) -> Result<()> {
         let tx = self.write()?;
+        let local = is_local(&tx, account)?;
         match action {
             Action::Flag {
                 messages,
@@ -39,12 +42,21 @@ impl Store {
             Action::Move { messages, to } => {
                 let from = mailbox_id(&tx, account, &messages.mailbox)?;
                 let to = mailbox_id(&tx, account, to)?;
-                move_copies(&tx, from, to, &messages.uids)?;
+                if local {
+                    move_local(&tx, from, to, &messages.uids)?;
+                } else {
+                    move_copies(&tx, from, to, &messages.uids)?;
+                }
             }
             Action::Delete { messages } => {
                 let mailbox = mailbox_id(&tx, account, &messages.mailbox)?;
                 remove_copies(&tx, mailbox, &messages.uids)?;
             }
+            Action::AppendDraft {
+                draft,
+                message,
+                replaces,
+            } if local => save_draft_local(&tx, account, *draft, message, replaces)?,
             Action::AppendDraft { draft, replaces, .. } => {
                 tx.execute(
                     "DELETE FROM outbox WHERE account_id = ?1 AND action = 'draft' AND draft = ?2",
@@ -53,7 +65,9 @@ impl Store {
                 add_draft_versions(&tx, account, *draft, replaces)?;
             }
         }
-        insert(&tx, account, action)?;
+        if !local {
+            insert(&tx, account, action)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -136,7 +150,7 @@ pub(crate) fn queued_on(conn: &Connection, mailbox: MailboxId) -> Result<Vec<Act
     Ok(actions.collect::<rusqlite::Result<_>>()?)
 }
 
-fn add_draft_versions(
+pub(crate) fn add_draft_versions(
     tx: &Transaction,
     account: AccountId,
     draft: u64,
@@ -156,7 +170,7 @@ fn add_draft_versions(
     Ok(())
 }
 
-fn draft_versions(conn: &Connection, account: AccountId, draft: u64) -> Result<Vec<SavedDraft>> {
+pub(crate) fn draft_versions(conn: &Connection, account: AccountId, draft: u64) -> Result<Vec<SavedDraft>> {
     let mut stmt = conn.prepare_cached(
         "SELECT uid_validity, uid FROM draft_versions WHERE account_id = ?1 AND draft = ?2
          ORDER BY uid_validity, uid",

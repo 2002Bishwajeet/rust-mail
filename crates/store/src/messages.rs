@@ -2,13 +2,13 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use engine::{
     Account, AccountId, Action, Address, Envelope, FlagUpdate, Flags, Identities, Identity, Mailbox,
-    MailboxId, MailboxRole, MessageId, MessageSummary, ModSeq, SyncState, ThreadId, TlsMode, Uid,
-    UidValidity,
+    MailboxId, MailboxRole, MessageId, MessageSummary, ModSeq, Protocol, SyncState, ThreadId, TlsMode,
+    Uid, UidValidity,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::outbox::queued_on;
-use crate::{Error, Result, Store, contacts, thread};
+use crate::{Error, Result, Store, contacts, pop3, thread};
 
 /// A stored message with one of its mailbox copies: the first one stored. `uid`, `flags` and
 /// `modseq` are that copy's.
@@ -36,20 +36,32 @@ const MAILBOX_COLUMNS: &str =
     "b.id, b.name, b.delimiter, b.role, b.uid_validity, b.uid_next, b.message_count, b.highest_modseq";
 
 impl Store {
-    /// Inserts or replaces the account and its identities.
+    /// Inserts or replaces the account and its identities. A POP3 account gets its local
+    /// mailboxes.
     pub fn save_account(&mut self, account: &Account) -> Result<()> {
         let tx = self.write()?;
+        let (protocol, delete_after_days) = match account.protocol {
+            Protocol::Imap => ("imap", None),
+            Protocol::Pop3 { delete_after_days } => ("pop3", delete_after_days),
+        };
         tx.execute(
-            "INSERT INTO accounts (id, host, port, tls, username) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (id) DO UPDATE SET host = ?2, port = ?3, tls = ?4, username = ?5",
+            "INSERT INTO accounts (id, host, port, tls, username, protocol, pop3_delete_after_days)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (id) DO UPDATE SET host = ?2, port = ?3, tls = ?4, username = ?5,
+             protocol = ?6, pop3_delete_after_days = ?7",
             params![
                 account.id.0,
                 account.host,
                 account.port,
                 tls_name(account.tls),
-                account.username
+                account.username,
+                protocol,
+                delete_after_days,
             ],
         )?;
+        if protocol == "pop3" {
+            pop3::create_local_mailboxes(&tx, account.id)?;
+        }
         tx.execute("DELETE FROM identities WHERE account_id = ?1", [account.id.0])?;
         let default = account.identities.default_identity();
         for (position, identity) in account.identities.all().iter().enumerate() {
@@ -78,12 +90,20 @@ impl Store {
             "SELECT name, email, reply_to_name, reply_to_email, signature, is_default
              FROM identities WHERE account_id = ?1 ORDER BY position",
         )?;
-        let mut accounts = self
-            .conn
-            .prepare("SELECT id, host, port, tls, username FROM accounts ORDER BY id")?;
+        let mut accounts = self.conn.prepare(
+            "SELECT id, host, port, tls, username, protocol, pop3_delete_after_days FROM accounts
+             ORDER BY id",
+        )?;
         let rows = accounts.query_map([], |row| {
+            let protocol = match row.get_ref(5)?.as_str()? {
+                "pop3" => Protocol::Pop3 {
+                    delete_after_days: row.get(6)?,
+                },
+                _ => Protocol::Imap,
+            };
             Ok((
                 AccountId(row.get(0)?),
+                protocol,
                 row.get::<_, String>(1)?,
                 row.get(2)?,
                 row.get::<_, String>(3)?,
@@ -92,7 +112,7 @@ impl Store {
         })?;
         let mut result = Vec::new();
         for row in rows {
-            let (id, host, port, tls, username) = row?;
+            let (id, protocol, host, port, tls, username) = row?;
             let mut list = identities.query_map([id.0], |row| {
                 let reply_to = match row.get::<_, Option<String>>(3)? {
                     Some(email) => Some(Address {
@@ -126,6 +146,7 @@ impl Store {
             }
             result.push(Account {
                 id,
+                protocol,
                 host,
                 port,
                 tls: parse_tls(&tls)?,
@@ -272,42 +293,7 @@ impl Store {
         messages: &[MessageSummary],
     ) -> Result<Vec<MessageId>> {
         let tx = self.write()?;
-        let (account, role) = tx.query_row(
-            "SELECT account_id, role FROM mailboxes WHERE id = ?1",
-            [mailbox.0],
-            |row| {
-                let role: Option<String> = row.get(1)?;
-                Ok((AccountId(row.get(0)?), role.as_deref().and_then(parse_role)))
-            },
-        )?;
-        let mut ids = Vec::with_capacity(messages.len());
-        for message in messages {
-            let envelope = &message.envelope;
-            let id = match existing(&tx, account, envelope)? {
-                Some(id) => {
-                    tx.prepare_cached(
-                        "DELETE FROM mailbox_messages WHERE mailbox_id = ?1 AND message_id = ?2
-                         AND uid IS NULL",
-                    )?
-                    .execute(params![mailbox.0, id])?;
-                    id
-                }
-                None => {
-                    let id = insert_message(&tx, account, envelope)?;
-                    thread::assign(&tx, account, id, envelope)?;
-                    let mut add_ref =
-                        tx.prepare_cached("INSERT INTO message_refs (message_id, ref) VALUES (?1, ?2)")?;
-                    for reference in envelope.in_reply_to.iter().chain(&envelope.references) {
-                        add_ref.execute(params![id, reference])?;
-                    }
-                    index(&tx, id, envelope, "")?;
-                    id
-                }
-            };
-            contacts::record_envelope(&tx, role, envelope)?;
-            insert_copy(&tx, id, mailbox, message)?;
-            ids.push(MessageId(id));
-        }
+        let ids = add_messages(&tx, mailbox, messages)?;
         tx.commit()?;
         Ok(ids)
     }
@@ -347,13 +333,7 @@ impl Store {
     /// Stores the raw message compressed and indexes `text`, its readable body.
     pub fn set_body(&mut self, id: MessageId, raw: &[u8], text: &str) -> Result<()> {
         let tx = self.write()?;
-        let message = load(&tx, id)?.ok_or(Error::NoSuchMessage(id.0))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO bodies (message_id, raw) VALUES (?1, ?2)",
-            params![id.0, miniz_oxide::deflate::compress_to_vec(raw, 6)],
-        )?;
-        tx.execute("UPDATE messages SET body_fetched = 1 WHERE id = ?1", [id.0])?;
-        index(&tx, id.0, &message.envelope, text)?;
+        set_body(&tx, id, raw, text)?;
         tx.commit()?;
         Ok(())
     }
@@ -393,6 +373,60 @@ impl Store {
         let rows = stmt.query_map(params![expression, limit], stored_message)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+pub(crate) fn add_messages(
+    tx: &Transaction,
+    mailbox: MailboxId,
+    messages: &[MessageSummary],
+) -> Result<Vec<MessageId>> {
+    let (account, role) = tx.query_row(
+        "SELECT account_id, role FROM mailboxes WHERE id = ?1",
+        [mailbox.0],
+        |row| {
+            let role: Option<String> = row.get(1)?;
+            Ok((AccountId(row.get(0)?), role.as_deref().and_then(parse_role)))
+        },
+    )?;
+    let mut ids = Vec::with_capacity(messages.len());
+    for message in messages {
+        let envelope = &message.envelope;
+        let id = match existing(tx, account, envelope)? {
+            Some(id) => {
+                tx.prepare_cached(
+                    "DELETE FROM mailbox_messages WHERE mailbox_id = ?1 AND message_id = ?2
+                     AND uid IS NULL",
+                )?
+                .execute(params![mailbox.0, id])?;
+                id
+            }
+            None => {
+                let id = insert_message(tx, account, envelope)?;
+                thread::assign(tx, account, id, envelope)?;
+                let mut add_ref =
+                    tx.prepare_cached("INSERT INTO message_refs (message_id, ref) VALUES (?1, ?2)")?;
+                for reference in envelope.in_reply_to.iter().chain(&envelope.references) {
+                    add_ref.execute(params![id, reference])?;
+                }
+                index(tx, id, envelope, "")?;
+                id
+            }
+        };
+        contacts::record_envelope(tx, role, envelope)?;
+        insert_copy(tx, id, mailbox, message)?;
+        ids.push(MessageId(id));
+    }
+    Ok(ids)
+}
+
+pub(crate) fn set_body(tx: &Transaction, id: MessageId, raw: &[u8], text: &str) -> Result<()> {
+    let message = load(tx, id)?.ok_or(Error::NoSuchMessage(id.0))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO bodies (message_id, raw) VALUES (?1, ?2)",
+        params![id.0, miniz_oxide::deflate::compress_to_vec(raw, 6)],
+    )?;
+    tx.execute("UPDATE messages SET body_fetched = 1 WHERE id = ?1", [id.0])?;
+    index(tx, id.0, &message.envelope, text)
 }
 
 fn load(conn: &Connection, id: MessageId) -> Result<Option<StoredMessage>> {
@@ -704,7 +738,7 @@ fn parse_tls(name: &str) -> Result<TlsMode> {
         .ok_or_else(|| Error::Database(format!("unknown TLS mode {name:?}")))
 }
 
-fn role_name(role: MailboxRole) -> &'static str {
+pub(crate) fn role_name(role: MailboxRole) -> &'static str {
     ROLES
         .iter()
         .find(|(r, _)| *r == role)
@@ -734,6 +768,7 @@ mod tests {
         };
         let account = Account {
             id: AccountId(1),
+            protocol: Protocol::Imap,
             host: "localhost".into(),
             port: 993,
             tls: TlsMode::Implicit,

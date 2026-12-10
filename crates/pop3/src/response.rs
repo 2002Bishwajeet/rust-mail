@@ -1,0 +1,313 @@
+//! Reading POP3 responses (RFC 1939 §3) with every length bounded, since the server is not
+//! trusted.
+
+use std::time::Duration;
+
+use engine::{Error, Result};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::time::timeout;
+
+/// How long the server has to send the next part of an answer before the connection counts as
+/// dead.
+const ANSWER_TIME: Duration = Duration::from_secs(60);
+/// Longest status or listing line. RFC 2449 §4 allows 512 octets; some servers send more.
+const MAX_LINE: usize = 4096;
+
+/// A status line (RFC 1939 §3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Reply {
+    Ok(String),
+    /// `-ERR`, with the text after it, which may start with a response code (RFC 2449 §8).
+    Err(String),
+}
+
+impl Reply {
+    /// The text of `+OK`; a `-ERR` becomes the error its response code names.
+    pub(crate) fn ok(self) -> Result<String> {
+        match self {
+            Reply::Ok(text) => Ok(text),
+            Reply::Err(text) => Err(refusal(text)),
+        }
+    }
+}
+
+/// The error a `-ERR` with `text` stands for: `[IN-USE]`, `[LOGIN-DELAY]` and `[SYS/TEMP]` ask
+/// to come back later (RFC 2449 §8.1, RFC 3206 §4), `[AUTH]` refuses the credentials.
+pub(crate) fn refusal(text: String) -> Error {
+    match code(&text) {
+        Some("IN-USE" | "LOGIN-DELAY" | "SYS/TEMP") => Error::Deferred(text),
+        Some("AUTH") => Error::Auth(text),
+        _ => Error::Protocol(text),
+    }
+}
+
+fn code(text: &str) -> Option<&str> {
+    let (code, _) = text.strip_prefix('[')?.split_once(']')?;
+    Some(code)
+}
+
+pub(crate) fn status(line: &[u8]) -> Result<Reply> {
+    let line = String::from_utf8_lossy(trim_end(line));
+    let (word, text) = line.split_once(' ').unwrap_or((&line, ""));
+    match word {
+        "+OK" => Ok(Reply::Ok(text.to_owned())),
+        "-ERR" => Ok(Reply::Err(text.to_owned())),
+        _ => Err(Error::Protocol(format!("not a POP3 status line: {line:?}"))),
+    }
+}
+
+/// `n arg` from a UIDL or LIST listing (RFC 1939 §5, §7).
+pub(crate) fn listing_line(line: &[u8]) -> Result<(u32, String)> {
+    let text = std::str::from_utf8(trim_end(line)).ok();
+    text.and_then(|text| {
+        let (number, arg) = text.split_once(' ')?;
+        let arg = arg.trim();
+        let printable = !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_graphic());
+        let number: u32 = number.parse().ok()?;
+        (printable && number > 0).then(|| (number, arg.to_owned()))
+    })
+    .ok_or_else(|| Error::Protocol(format!("not a POP3 listing line: {:?}", String::from_utf8_lossy(line))))
+}
+
+/// The APOP timestamp in a greeting, `<...>` with its brackets (RFC 1939 §7).
+pub(crate) fn timestamp(greeting: &str) -> Option<&str> {
+    let start = greeting.find('<')?;
+    let end = start + greeting[start..].find('>')?;
+    Some(&greeting[start..=end]).filter(|t| t.contains('@'))
+}
+
+/// The LOGIN-DELAY in CAPA lines (RFC 2449 §6.5).
+pub(crate) fn login_delay(capabilities: &[u8]) -> Option<Duration> {
+    String::from_utf8_lossy(capabilities).lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        let name = words.next()?;
+        let seconds = words.next()?.parse().ok()?;
+        name.eq_ignore_ascii_case("LOGIN-DELAY")
+            .then_some(Duration::from_secs(seconds))
+    })
+}
+
+fn trim_end(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// One POP3 connection: commands out, bounded responses in.
+pub(crate) struct Connection<S> {
+    stream: BufReader<S>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
+    pub(crate) fn new(stream: S) -> Self {
+        Self {
+            stream: BufReader::new(stream),
+        }
+    }
+
+    /// The stream, to start TLS on: refused when the server sent more than was asked for, which
+    /// a man in the middle could have injected before the handshake (RFC 2595 §4).
+    pub(crate) fn into_inner(self) -> Result<S> {
+        if !self.stream.buffer().is_empty() {
+            return Err(Error::Protocol("data before the TLS handshake".into()));
+        }
+        Ok(self.stream.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_ref(&self) -> &S {
+        self.stream.get_ref()
+    }
+
+    /// Sends `command` and reads its status line.
+    pub(crate) async fn command(&mut self, command: &str) -> Result<Reply> {
+        if command.contains(['\r', '\n']) {
+            return Err(Error::Protocol("line break in a POP3 command".into()));
+        }
+        let line = format!("{command}\r\n");
+        self.stream.write_all(line.as_bytes()).await.map_err(network)?;
+        self.stream.flush().await.map_err(network)?;
+        self.reply().await
+    }
+
+    pub(crate) async fn reply(&mut self) -> Result<Reply> {
+        status(&self.line(MAX_LINE).await?)
+    }
+
+    /// The body of a multi-line response up to its terminating `.` line, unstuffed (RFC 1939
+    /// §3); an error if it is over `max` octets.
+    pub(crate) async fn multiline(&mut self, max: usize) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        loop {
+            let line = self.line(max.saturating_sub(body.len()).max(3)).await?;
+            match trim_end(&line) {
+                b"." => return Ok(body),
+                _ if line.starts_with(b".") => body.extend_from_slice(&line[1..]),
+                _ => body.extend_from_slice(&line),
+            }
+            if body.len() > max {
+                return Err(Error::Protocol(format!("POP3 response over {max} octets")));
+            }
+        }
+    }
+
+    /// One line, with its line end, of at most `max` octets.
+    async fn line(&mut self, max: usize) -> Result<Vec<u8>> {
+        let mut line = Vec::new();
+        loop {
+            let buffered = timeout(ANSWER_TIME, self.stream.fill_buf())
+                .await
+                .map_err(|_| Error::Network("the POP3 server stopped answering".into()))?
+                .map_err(network)?;
+            if buffered.is_empty() {
+                return Err(Error::Network("the POP3 server closed the connection".into()));
+            }
+            let end = buffered.iter().position(|&b| b == b'\n');
+            let taken = end.map_or(buffered.len(), |i| i + 1);
+            if line.len() + taken > max {
+                return Err(Error::Protocol(format!("POP3 line over {max} octets")));
+            }
+            line.extend_from_slice(&buffered[..taken]);
+            self.stream.consume(taken);
+            if end.is_some() {
+                return Ok(line);
+            }
+        }
+    }
+}
+
+pub(crate) fn network(error: std::io::Error) -> Error {
+    Error::Network(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ok_status_keeps_its_text() {
+        assert_eq!(status(b"+OK 2 320\r\n").unwrap(), Reply::Ok("2 320".into()));
+    }
+
+    #[test]
+    fn err_status_keeps_its_text() {
+        assert_eq!(status(b"-ERR no such message\r\n").unwrap(), Reply::Err("no such message".into()));
+    }
+
+    #[test]
+    fn a_bare_ok_has_empty_text() {
+        assert_eq!(status(b"+OK\r\n").unwrap(), Reply::Ok(String::new()));
+    }
+
+    #[test]
+    fn anything_else_is_not_a_status() {
+        assert!(matches!(status(b"* OK IMAP\r\n"), Err(Error::Protocol(_))));
+    }
+
+    #[test]
+    fn in_use_asks_to_come_back_later() {
+        assert!(matches!(refusal("[IN-USE] locked".into()), Error::Deferred(_)));
+    }
+
+    #[test]
+    fn login_delay_asks_to_come_back_later() {
+        assert!(matches!(refusal("[LOGIN-DELAY] wait".into()), Error::Deferred(_)));
+    }
+
+    #[test]
+    fn sys_temp_asks_to_come_back_later() {
+        assert!(matches!(refusal("[SYS/TEMP] disk".into()), Error::Deferred(_)));
+    }
+
+    #[test]
+    fn auth_refuses_the_credentials() {
+        assert!(matches!(refusal("[AUTH] bad".into()), Error::Auth(_)));
+    }
+
+    #[test]
+    fn an_uncoded_refusal_is_a_protocol_error() {
+        assert!(matches!(refusal("no".into()), Error::Protocol(_)));
+    }
+
+    #[test]
+    fn listing_lines_have_a_number_and_an_argument() {
+        assert_eq!(listing_line(b"3 QhdPYR:00WBw1Ph7x7\r\n").unwrap(), (3, "QhdPYR:00WBw1Ph7x7".into()));
+    }
+
+    #[test]
+    fn a_listing_line_without_argument_is_refused() {
+        assert!(listing_line(b"3\r\n").is_err());
+    }
+
+    #[test]
+    fn a_listing_argument_with_control_characters_is_refused() {
+        assert!(listing_line(b"3 a\x01b\r\n").is_err());
+    }
+
+    #[test]
+    fn message_number_zero_is_refused() {
+        assert!(listing_line(b"0 abc\r\n").is_err());
+    }
+
+    #[test]
+    fn a_negative_message_number_is_refused() {
+        assert!(listing_line(b"-1 abc\r\n").is_err());
+    }
+
+    #[test]
+    fn the_apop_timestamp_is_the_bracketed_part_of_the_greeting() {
+        let greeting = "POP3 server ready <1896.697170952@dbc.mtview.ca.us>";
+        assert_eq!(timestamp(greeting), Some("<1896.697170952@dbc.mtview.ca.us>"));
+    }
+
+    #[test]
+    fn a_greeting_without_timestamp_offers_no_apop() {
+        assert_eq!(timestamp("Stalwart POP3 at your service."), None);
+    }
+
+    #[test]
+    fn login_delay_is_read_from_capa() {
+        assert_eq!(login_delay(b"TOP\r\nLOGIN-DELAY 900\r\nUIDL\r\n"), Some(Duration::from_secs(900)));
+    }
+
+    #[test]
+    fn no_login_delay_without_the_capability() {
+        assert_eq!(login_delay(b"TOP\r\nUIDL\r\n"), None);
+    }
+
+    async fn read_multiline(input: &[u8], max: usize) -> Result<Vec<u8>> {
+        Connection::new(tokio::io::join(input, tokio::io::sink())).multiline(max).await
+    }
+
+    #[tokio::test]
+    async fn a_multiline_body_is_unstuffed_and_ends_before_the_dot() {
+        let body = read_multiline(b"a\r\n..b\r\n.\r\n+OK next\r\n", 100).await.unwrap();
+        assert_eq!(body, b"a\r\n.b\r\n");
+    }
+
+    #[tokio::test]
+    async fn a_multiline_body_over_the_limit_is_refused() {
+        let result = read_multiline(b"0123456789\r\n0123456789\r\n.\r\n", 15).await;
+        assert!(matches!(result, Err(Error::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_is_a_network_error() {
+        let result = read_multiline(b"a\r\n", 100).await;
+        assert!(matches!(result, Err(Error::Network(_))));
+    }
+
+    #[tokio::test]
+    async fn an_overlong_status_line_is_refused() {
+        let mut long = vec![b'+'; MAX_LINE + 1];
+        long.extend_from_slice(b"\r\n");
+        let mut connection = Connection::new(tokio::io::join(&long[..], tokio::io::sink()));
+        assert!(matches!(connection.reply().await, Err(Error::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn a_command_with_a_line_break_is_never_sent() {
+        let mut connection = Connection::new(tokio::io::join(&b"+OK\r\n"[..], Vec::new()));
+        let result = connection.command("USER a\r\nDELE 1").await;
+        assert_eq!((result.is_err(), connection.get_ref().writer().len()), (true, 0));
+    }
+}

@@ -10,7 +10,7 @@ use common::{call, connect, failed, text, unfenced};
 use engine::testing::{FakeServer, FakeSession};
 use engine::{
     Account, AccountId, Address, Envelope, Flags, Identities, Identity, ImapSession, Mailbox, MailboxRole,
-    MessageId, MessageSummary, TlsMode, Uid,
+    MessageId, MessageSummary, Protocol, TlsMode, Uid,
 };
 use mail_mcp::{Connect, MailServer};
 use mail_mime::{Draft, build_message};
@@ -105,6 +105,7 @@ fn raw(subject: &str, body: &str) -> Vec<u8> {
 fn account() -> Account {
     Account {
         id: AccountId(1),
+        protocol: Protocol::Imap,
         host: "imap.example.com".into(),
         port: 993,
         tls: TlsMode::Implicit,

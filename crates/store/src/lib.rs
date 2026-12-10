@@ -6,6 +6,7 @@ mod key;
 mod local;
 mod messages;
 mod outbox;
+mod pop3;
 mod thread;
 
 use std::fs::File;
@@ -47,6 +48,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_contacts.sql"),
     include_str!("../migrations/0003_outbox_actions.sql"),
+    include_str!("../migrations/0004_pop3.sql"),
 ];
 
 /// One profile's database. Not `Sync`: give each thread its own `Store`.
@@ -283,6 +285,7 @@ mod tests {
             "message_refs",
             "messages",
             "outbox",
+            "pop3_downloads",
             "search",
         ];
         assert!(

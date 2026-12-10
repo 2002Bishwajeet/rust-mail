@@ -5,7 +5,9 @@
 mod common;
 
 use common::{call, connect, failed, text, unfenced};
-use engine::{Account, AccountId, Identities, Identity, ImapSession, Mailbox, TlsMode, Uid, UidRange};
+use engine::{
+    Account, AccountId, Identities, Identity, ImapSession, Mailbox, Protocol, TlsMode, Uid, UidRange,
+};
 use mail_mcp::{Connect, MailServer};
 use mail_store::{Key, Store};
 use serde_json::{Value, json};
@@ -31,6 +33,7 @@ impl Connect for Alice {
 fn alice() -> Account {
     Account {
         id: AccountId(1),
+        protocol: Protocol::Imap,
         host: fixture::HOST.into(),
         port: fixture::IMAPS_PORT,
         tls: TlsMode::Implicit,

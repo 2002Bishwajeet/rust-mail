@@ -23,6 +23,7 @@ engine = { path = "../engine", features = ["testing"] }
 fixture = { path = "../fixture" }
 imap = { path = "../imap" }
 keyring-core = "1"
+mail-pop3 = { path = "../pop3" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 

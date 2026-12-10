@@ -5675,6 +5675,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mail-pop3"
+version = "0.1.0"
+dependencies = [
+ "engine",
+ "fixture",
+ "md-5",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "mail-render"
 version = "0.1.0"
 dependencies = [
@@ -5716,6 +5727,7 @@ dependencies = [
  "keyring",
  "keyring-core",
  "mail-mime",
+ "mail-pop3",
  "miniz_oxide 0.9.1",
  "rusqlite",
  "sha2 0.10.9",
