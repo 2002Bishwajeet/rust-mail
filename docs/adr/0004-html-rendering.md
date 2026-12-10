@@ -18,4 +18,4 @@ Sanitise first. Remote content (images, CSS, fonts, tracking pixels) blocked by 
 ## Consequences
 - The page is pixels: its text can't be selected or read by a screen reader yet. Links are exposed as `Role::Link` hotspots with their text as the label; bridging Blitz's own AccessKit tree and text selection are follow-ups. Simplified view is the accessible path until then.
 - The mime sanitiser strips `<style>`, `class` and body attributes, so senders' stylesheets never reach Blitz. Inline styles and table attributes carry most newsletters; loosening the sanitiser to keep scoped `<style>` is a follow-up.
-- All bands are painted up front and kept while the message is open (width × height × 4 bytes at the scale factor). Painting only the visible bands, as Aviary does, is the next memory step for long messages.
+- All bands are painted up front and kept while the message is open (width × height × 4 bytes at the scale factor), up to 64 MiB; longer pages are cut off. Painting only the visible bands, as Aviary does, is the next memory step for long messages.

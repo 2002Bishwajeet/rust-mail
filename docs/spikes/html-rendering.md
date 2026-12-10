@@ -10,8 +10,8 @@ Measured on the G14 (Ryzen, 12 threads, 16 GB), Rust 1.100.0, release builds, Me
 
 - **`crates/render` (`mail-render`)**: `render(html, width, scale, remote) -> Page`. It uses `blitz-dom`/`blitz-html`/`blitz-paint`/`blitz-traits` 0.3.0-beta.7 from crates.io, with `system-fonts` and `floats` and without SVG, WOFF or AccessKit. Painting goes through `anyrender_vello_cpu` 0.20.
   - The page is laid out at the reader's width and scale factor, then painted in bands of at most 2,048 physical rows. GPU textures have a maximum size and a long newsletter would exceed it as one image.
-  - A `Page` holds its logical size, the bands (RGBA) and the links. Each link has its href, its text and one rectangle per line, from Blitz's `getClientRects`. Only http, https and mailto links are kept.
-  - Pages are cut off at 30,000 logical px, so a hostile message can't allocate without bound. A panic inside Blitz or Stylo is caught and returned as an `Error`.
+  - A `Page` holds its logical size, the bands (RGBA) and the links. Each link has its href, its text and one rectangle per line, from Blitz's `getClientRects`. Only http, https and mailto links are kept (`opens_externally`); the simplified view draws links with other schemes as plain text.
+  - Pages are cut off at 64 MiB of pixels, so a hostile message can't allocate without bound at any width or scale factor. At 593 px that is about 28,000 px of page, or 7,000 px at scale factor 2. A panic inside Blitz or Stylo is caught and returned as an `Error`.
   - `to_markdown(html)` is the fallback. It uses `htmd` 0.7, drops images, turns layout tables into a run of blocks and keeps `<pre>` as a code block.
   - The approach (`render_page`, `paint_band`, the mail stylesheet, the width probe and the RGBA→BGRA image) follows Aviary's reader (Apache-2.0), with attribution in `THIRD_PARTY_NOTICES.md`.
 - **The reader in `crates/app`** (`src/reader.rs`) shows the selected message's header, the remote content bar and the body.
@@ -104,16 +104,17 @@ To check that switching messages frees the old page, the headless driver went th
   - `resolve_at_time_origin`;
   - `paint_scene` into an `anyrender` scene, with `set_viewport_scroll` to pick each band;
   - `query_selector_all("a[href]")` with `node_client_rects` for the links.
-- **Remote content.** Blocking is free: the sanitiser rewrites every remote URL to `remote:N`, and Blitz gets no net provider. With remote content allowed, `RemoteNet` maps `remote:N` back to the URL (`//host` becomes `https://host`) and fetches it with `ureq`, with an 8 s timeout and a 10 MB limit per resource. Four worker threads share the queue, and fetches still waiting when the page is painted are dropped. Blitz is re-resolved until nothing is in flight or 10 s have passed. Unit tests serve a PNG from a local socket: the pixel is painted, nothing is requested while blocked, no more than four requests are open at once, and waiting fetches are dropped with the page.
+- **Remote content.** Blocking is free: the sanitiser rewrites every remote URL to `remote:N`, and Blitz gets no net provider. With remote content allowed, `RemoteNet` maps `remote:N` back to the URL (`//host` becomes `https://host`) and fetches it with `ureq`, with an 8 s timeout and a 10 MB limit per resource. A small file can declare a huge image, so each image's header is read before Blitz decodes it, and a page's images may decode to 128 MiB together; past that they are refused. Four worker threads share the queue, and fetches still waiting when the page is painted are dropped. Blitz is re-resolved until nothing is in flight or 10 s have passed. Unit tests serve a PNG from a local socket: the pixel is painted, nothing is requested while blocked, no more than four requests are open at once, waiting fetches are dropped with the page, and PNGs whose headers declare more pixels than the budget are refused.
 - **Fonts.** Blitz uses system fonts through fontique and renders real bold and italic. GPUI's chrome doesn't, because of the variable-font issue from #11.
 - **Links, scroll and the fallback are tested in the real view.** GPUI UI tests cover:
+  - the page is as wide as the body's content box, and is rendered again when the window is resized;
   - clicking a link opens its URL;
   - scrolling moves the links with the page;
   - `v` switches to the simplified text and back;
   - `i` toggles remote content;
   - the next message is blocked again.
 
-  Reader unit tests check that a failed render falls back to the Markdown, that `i` in the original view renders the page again and fetches its images, that the next message's render doesn't wait for the last one's, and that a page with remote content isn't shown once it is blocked again.
+  Reader unit tests check that a failed render falls back to the Markdown, that `i` in the original view renders the page again and fetches its images, that the next message's render doesn't wait for the last one's, that a page with remote content isn't shown once it is blocked again, and that a click in the simplified text opens an https link but not an `ssh:` one.
 
 ## What didn't, and the workarounds
 
@@ -131,7 +132,7 @@ To check that switching messages frees the old page, the headless driver went th
 ## Limitations and follow-ups
 
 - **Accessibility.** The page is pixels. Links are exposed as `Role::Link` with their text, but the rest of the text can't be read by a screen reader or selected. Blitz builds its own AccessKit tree (the `accessibility` feature); bridging it into GPUI's is the follow-up. Until then "Simplified" is the accessible view. Links can't be reached with Tab yet.
-- **Memory for long messages.** Every band is painted up front and kept while the message is open. Aviary paints only the bands near the viewport; that is the next step if long newsletters matter. Pages are capped at 30,000 px.
+- **Memory for long messages.** Every band is painted up front and kept while the message is open. Aviary paints only the bands near the viewport; that is the next step if long newsletters matter. Until then pages are cut off at 64 MiB of pixels, which a long newsletter on a HiDPI screen can reach.
 - **Dark theme.** Messages are shown on white paper. A message without its own background sits flush against the paper's edge. Adapting colours, as Aviary does, is a design decision for later.
 - **Narrow windows.** DESIGN.md says the reader replaces the list below ~1000 px. That isn't built yet (#11), which is why the 900×700 shots have a 213 px pane.
 - **Fetched resources aren't kept.** Every render with remote content allowed fetches them again, including the one after a resize. They should be cached per message while it is open.

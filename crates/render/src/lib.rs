@@ -28,8 +28,9 @@ pub use markdown::to_markdown;
 
 /// Physical pixel rows per band. GPU textures are bounded (often to 8192 rows); 2048 fits all.
 pub const BAND_ROWS: u32 = 2048;
-/// Logical height a page is cut off at, so a hostile message can't allocate without bound.
-const MAX_HEIGHT: f32 = 30_000.;
+/// Bytes of pixels a page may hold. Longer pages are cut off, so a hostile message can't
+/// allocate without bound at any width or scale factor.
+const MAX_PAGE_BYTES: u64 = 64 << 20;
 /// Height of the viewport CSS `vh` units and `height: 100%` resolve against.
 const VIEWPORT_HEIGHT: f32 = 800.;
 /// How long remote resources may take, all together, before the page is painted without them.
@@ -168,12 +169,14 @@ fn render_page(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> 
     }
 
     let root = doc.root_element();
+    let max_rows = (MAX_PAGE_BYTES / (u64::from(width_px) * 4)) as u32;
     // Newsletters often set `html, body { height: 100% }`, which keeps the root one viewport
     // tall while the content runs on below; the overflow (physical pixels) has the real extent.
     let height = (root.final_layout().size.height)
         .max((root.scrollable_overflow().y1 / f64::from(scale)) as f32)
-        .clamp(1., MAX_HEIGHT);
-    let height_px = (height * scale).ceil() as u32;
+        .min(max_rows as f32 / scale)
+        .max(1.);
+    let height_px = ((height * scale).ceil() as u32).min(max_rows);
     let links = links(&doc);
     let bands = (0..height_px)
         .step_by(BAND_ROWS as usize)
@@ -216,6 +219,16 @@ fn paint_band(doc: &mut HtmlDocument, scale: f32, width: u32, top: u32, rows: u3
     }
 }
 
+/// Whether a link in a message may be opened: http, https and mailto go to the system's
+/// browser and mail composer, anything else (`ssh:`, `tel:`, `magnet:`, …) stays text (ADR-0004).
+pub fn opens_externally(href: &str) -> bool {
+    href.split_once(':').is_some_and(|(scheme, _)| {
+        ["http", "https", "mailto"]
+            .iter()
+            .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+    })
+}
+
 fn links(doc: &HtmlDocument) -> Vec<Link> {
     let Ok(anchors) = doc.query_selector_all("a[href]") else {
         return Vec::new();
@@ -225,8 +238,7 @@ fn links(doc: &HtmlDocument) -> Vec<Link> {
         .filter_map(|id| {
             let node = doc.get_node(id)?;
             let href = node.attr(local_name!("href"))?;
-            let scheme = href.split_once(':')?.0.to_ascii_lowercase();
-            if !matches!(scheme.as_str(), "http" | "https" | "mailto") {
+            if !opens_externally(href) {
                 return None;
             }
             let rects: Vec<_> = doc
@@ -394,9 +406,18 @@ mod tests {
     }
 
     #[test]
-    fn huge_pages_are_cut_off() {
-        let page = page(r#"<div style="height:90000px"></div>"#, 10., 1.);
-        assert_eq!(page.height, MAX_HEIGHT);
+    fn huge_pages_are_cut_off_at_the_same_number_of_bytes_at_any_scale() {
+        let cut = |scale: f32| {
+            let page = page(r#"<div style="height:90000px"></div>"#, 300., scale);
+            let rows: u32 = page.bands.iter().map(|band| band.height).sum();
+            let bytes: u64 = page.bands.iter().map(|band| band.rgba.len() as u64).sum();
+            let row_bytes = u64::from(page.bands[0].width) * 4;
+            (
+                bytes <= MAX_PAGE_BYTES && bytes + row_bytes > MAX_PAGE_BYTES,
+                rows == (page.height * scale).ceil() as u32,
+            )
+        };
+        assert_eq!((cut(1.), cut(2.)), ((true, true), (true, true)));
     }
 
     #[test]
@@ -448,6 +469,22 @@ mod tests {
         );
         let hrefs: Vec<_> = page.links.iter().map(|link| link.href.as_str()).collect();
         assert_eq!(hrefs, ["mailto:a@example.org"]);
+    }
+
+    #[test]
+    fn only_web_and_mail_links_open() {
+        let opens: Vec<_> = [
+            "https://example.org/",
+            "HTTP://example.org/",
+            "mailto:a@example.org",
+            "ssh://attacker.example",
+            "tel:123",
+            "magnet:?xt=urn:btih:0",
+            "relative/path",
+        ]
+        .map(opens_externally)
+        .into();
+        assert_eq!(opens, [true, true, true, false, false, false, false]);
     }
 
     #[test]

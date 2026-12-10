@@ -76,6 +76,9 @@ fn settle(cx: &mut TestAppContext, window: AnyWindowHandle) {
     }
 }
 
+/// The first corpus newsletter, which the inbox opens with.
+const NEWEST_UID: u64 = 10_001;
+
 fn reader(cx: &mut TestAppContext, inbox: &Entity<Inbox>) -> Entity<Reader> {
     cx.update(|cx| inbox.read(cx).reader().clone())
 }
@@ -86,6 +89,31 @@ async fn the_selected_newsletter_is_laid_out_by_blitz(cx: &mut TestAppContext) {
     settle(cx, window);
     let reader = reader(cx, &inbox);
     assert!(cx.update(|cx| reader.read(cx).shows_page()));
+}
+
+/// The width of the newest message's page and of the box it is laid out in, rounded down to a
+/// whole logical pixel as the reader rounds it.
+fn page_and_body_widths(cx: &mut TestAppContext, window: AnyWindowHandle) -> (f32, f32) {
+    cx.update_window(window, |_, window, _| {
+        let page = window.find(("page", NEWEST_UID)).bounds().size.width;
+        let body = window.find(("message-content", NEWEST_UID)).bounds().size.width;
+        (f32::from(page), f32::from(body).floor())
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+async fn the_page_is_rendered_at_the_reader_width_and_again_when_it_changes(cx: &mut TestAppContext) {
+    let (window, _) = open_inbox(cx).await;
+    settle(cx, window);
+    let (wide_page, wide_body) = page_and_body_widths(cx, window);
+    cx.simulate_window_resize(window, size(px(1000.), px(800.)));
+    settle(cx, window);
+    let (narrow_page, narrow_body) = page_and_body_widths(cx, window);
+    assert_eq!(
+        (wide_page, narrow_page, narrow_page < wide_page),
+        (wide_body, narrow_body, true)
+    );
 }
 
 #[gpui_kit::test]
@@ -147,7 +175,7 @@ async fn the_simplified_text_is_shown_as_markdown(cx: &mut TestAppContext) {
     settle(cx, window);
     let markdown = cx
         .update_window(window, |_, window, _| {
-            window.try_find(("simplified-text", 10_001u64))
+            window.try_find(("simplified-text", NEWEST_UID))
         })
         .unwrap();
     assert!(markdown.is_some());

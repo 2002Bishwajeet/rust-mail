@@ -309,7 +309,13 @@ impl Reader {
                 .child(
                     div()
                         .id(("simplified-text", message.uid))
-                        .child(TextView::markdown(("markdown", message.uid), markdown).selectable(true))
+                        .child(
+                            TextView::markdown(("markdown", message.uid), markdown)
+                                .selectable(true)
+                                .link(|link, _| {
+                                    mail_render::opens_externally(&link.url).then(|| link.clone())
+                                }),
+                        )
                         .test_support(),
                 )
                 .into_any_element();
@@ -375,10 +381,12 @@ impl Render for Reader {
                     .pb_6()
                     .child(
                         div()
+                            .id(("message-content", message.uid))
                             .relative()
                             .w_full()
                             .child(width_probe)
-                            .child(self.render_body(&message, cx)),
+                            .child(self.render_body(&message, cx))
+                            .test_support(),
                     )
                     .overflow_y_scrollbar()
                     .id(("message-body", message.uid))
@@ -417,6 +425,7 @@ fn render_page_element(page: &Page, cx: &App) -> impl IntoElement {
                 .test_support()
         });
     div()
+        .id(("page", page.target.uid))
         .relative()
         .w(px(page.width))
         .h(px(page.height))
@@ -432,6 +441,7 @@ fn render_page_element(page: &Page, cx: &App) -> impl IntoElement {
                 .object_fit(ObjectFit::Fill)
         }))
         .children(hotspots)
+        .test_support()
 }
 
 fn render_page(html: &SanitizedHtml, target: Target) -> Result<Page, mail_render::Error> {
@@ -475,7 +485,8 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowOptions, point};
 
     use super::*;
     use crate::messages::newsletters;
@@ -500,6 +511,45 @@ mod tests {
             }
         });
         (url, requests)
+    }
+
+    /// Shows a message whose body is one link to `href` as simplified text, clicks the link and
+    /// returns the URL opened so far.
+    async fn click_simplified_link(cx: &mut TestAppContext, href: &str) -> Option<String> {
+        let mut message = newsletters(1).into_iter().next().unwrap();
+        message.html = Some(Arc::new(SanitizedHtml {
+            html: format!(r#"<p><a href="{href}">Verify your account</a></p>"#),
+            remote_resources: Vec::new(),
+        }));
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| {
+                    let mut reader = Reader::new();
+                    reader.show(Some(message), cx);
+                    reader.toggle_simplified(cx);
+                    reader
+                })
+            })
+        });
+        let (window, _) = opening.await.expect("open the reader window");
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        cx.update_window(window, |_, window, cx| {
+            window.click_at(("simplified-text", 1u64), point(px(4.), px(8.)), cx)
+        })
+        .unwrap();
+        cx.opened_url()
+    }
+
+    #[gpui_kit::test]
+    async fn the_simplified_text_opens_only_web_and_mail_links(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let ssh = click_simplified_link(cx, "ssh://attacker.example").await;
+        let https = click_simplified_link(cx, "https://example.com/").await;
+        assert_eq!((ssh, https.as_deref()), (None, Some("https://example.com/")));
     }
 
     fn shown(cx: &mut TestAppContext, reader: &Entity<Reader>) -> Option<Target> {

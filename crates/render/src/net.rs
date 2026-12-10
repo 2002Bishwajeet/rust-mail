@@ -1,10 +1,15 @@
 use std::collections::VecDeque;
+use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use blitz_traits::net::{NetHandler, NetProvider, Request, Url};
 
 const MAX_RESOURCE_BYTES: u64 = 10 * 1024 * 1024;
+/// RGBA bytes a page's remote images may decode to, together. A small file can declare a huge
+/// image, and Blitz decodes whatever it is given.
+const MAX_IMAGE_BYTES: u64 = 128 << 20;
 const WORKERS: usize = 4;
 
 /// Fetches remote content once the user has allowed it. The sanitiser replaced every remote URL
@@ -18,6 +23,7 @@ pub(crate) struct RemoteNet {
 struct Fetcher {
     agent: ureq::Agent,
     queue: Mutex<Queue>,
+    image_bytes_left: AtomicU64,
 }
 
 #[derive(Default)]
@@ -43,6 +49,7 @@ impl RemoteNet {
             fetcher: Arc::new(Fetcher {
                 agent,
                 queue: Mutex::default(),
+                image_bytes_left: AtomicU64::new(MAX_IMAGE_BYTES),
             }),
         }
     }
@@ -90,10 +97,31 @@ impl Fetcher {
                     .read_to_vec()
             });
             match body {
+                Ok(bytes) if !self.take_image_bytes(&bytes) => fetch
+                    .handler
+                    .error(fetch.requested, "the image is too large".to_owned()),
                 Ok(bytes) => fetch.handler.bytes(fetch.requested, bytes.into()),
                 Err(error) => fetch.handler.error(fetch.requested, error.to_string()),
             }
         }
+    }
+
+    /// Takes what `bytes` decode to out of the page's image budget, from the image's header;
+    /// false when the budget doesn't cover it. Anything that isn't an image costs nothing.
+    fn take_image_bytes(&self, bytes: &[u8]) -> bool {
+        let dimensions = image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()
+            .and_then(|reader| reader.into_dimensions().ok());
+        let Some((width, height)) = dimensions else {
+            return true;
+        };
+        let decoded = u64::from(width) * u64::from(height) * 4;
+        self.image_bytes_left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(decoded)
+            })
+            .is_ok()
     }
 
     fn next_fetch(&self) -> Option<Fetch> {
@@ -160,8 +188,9 @@ mod tests {
         peak: AtomicUsize,
     }
 
-    /// Serves `GREEN_PNG` on a local port, each request after `delay`; returns its URL.
-    fn image_server(delay: Duration) -> (String, Arc<Requests>) {
+    /// Serves `png` on a local port, each request after `delay`; returns its URL.
+    fn image_server(png: &[u8], delay: Duration) -> (String, Arc<Requests>) {
+        let png = png.to_vec();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/pixel.png", listener.local_addr().unwrap());
         let requests = Arc::new(Requests::default());
@@ -169,6 +198,7 @@ mod tests {
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let counts = Arc::clone(&counts);
+                let png = png.clone();
                 std::thread::spawn(move || {
                     let open = counts.open.fetch_add(1, Ordering::SeqCst) + 1;
                     counts.peak.fetch_max(open, Ordering::SeqCst);
@@ -182,10 +212,10 @@ mod tests {
                     counts.open.fetch_sub(1, Ordering::SeqCst);
                     let head = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        GREEN_PNG.len()
+                        png.len()
                     );
                     let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(&GREEN_PNG);
+                    let _ = stream.write_all(&png);
                 });
             }
         });
@@ -204,15 +234,65 @@ mod tests {
         }
     }
 
+    /// `GREEN_PNG` with a header that declares `width` × `height` pixels.
+    fn png_declaring(width: u32, height: u32) -> Vec<u8> {
+        let mut png = GREEN_PNG.to_vec();
+        png[16..20].copy_from_slice(&width.to_be_bytes());
+        png[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc = crc32(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        png
+    }
+
+    /// The CRC that closes each PNG chunk (ISO 3309, as in the PNG spec's annex D).
+    fn crc32(bytes: &[u8]) -> u32 {
+        !bytes.iter().fold(!0, |crc, &byte| {
+            (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+                (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
+            })
+        })
+    }
+
     struct Ignored;
 
     impl NetHandler for Ignored {
         fn bytes(self: Box<Self>, _: String, _: Bytes) {}
     }
 
+    /// Records whether each fetch was answered with bytes (`true`) or an error.
+    struct Answers(Arc<Mutex<Vec<bool>>>);
+
+    impl NetHandler for Answers {
+        fn bytes(self: Box<Self>, _: String, _: Bytes) {
+            self.0.lock().unwrap().push(true);
+        }
+
+        fn error(self: Box<Self>, _: String, _: String) {
+            self.0.lock().unwrap().push(false);
+        }
+    }
+
+    /// Fetches `remote:0..count` from a server answering with `png`; the answers, bytes first.
+    fn answers(png: &[u8], count: usize) -> Vec<bool> {
+        let (url, _) = image_server(png, Duration::ZERO);
+        let net = RemoteNet::new(&remote_images(count, &url).remote_resources);
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        for index in 0..count {
+            let request = Request::get(Url::parse(&format!("remote:{index}")).unwrap());
+            net.fetch(0, request, Box::new(Answers(Arc::clone(&answers))));
+        }
+        let started = Instant::now();
+        while net.in_flight() > 0 && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut answers = answers.lock().unwrap().clone();
+        answers.sort_unstable_by(|a, b| b.cmp(a));
+        answers
+    }
+
     #[test]
     fn blocked_remote_content_is_not_fetched() {
-        let (url, requests) = image_server(Duration::ZERO);
+        let (url, requests) = image_server(&GREEN_PNG, Duration::ZERO);
         let page = render(&remote_images(1, &url), 100., 1., Remote::Blocked).unwrap();
         assert_eq!(
             (requests.served.load(Ordering::SeqCst), pixel(&page, 20, 20)),
@@ -222,7 +302,7 @@ mod tests {
 
     #[test]
     fn allowed_remote_images_are_fetched_and_painted() {
-        let (url, requests) = image_server(Duration::ZERO);
+        let (url, requests) = image_server(&GREEN_PNG, Duration::ZERO);
         let page = render(&remote_images(1, &url), 100., 1., Remote::Allowed).unwrap();
         assert_eq!(
             (requests.served.load(Ordering::SeqCst), pixel(&page, 20, 20)),
@@ -232,7 +312,7 @@ mod tests {
 
     #[test]
     fn fetches_run_a_few_at_a_time() {
-        let (url, requests) = image_server(Duration::from_millis(50));
+        let (url, requests) = image_server(&GREEN_PNG, Duration::from_millis(50));
         render(&remote_images(12, &url), 100., 1., Remote::Allowed).unwrap();
         let peak = requests.peak.load(Ordering::SeqCst);
         assert_eq!(
@@ -244,7 +324,7 @@ mod tests {
 
     #[test]
     fn waiting_fetches_are_dropped_with_the_provider() {
-        let (url, requests) = image_server(Duration::from_millis(100));
+        let (url, requests) = image_server(&GREEN_PNG, Duration::from_millis(100));
         let fetches = 3 * WORKERS;
         let net = RemoteNet::new(&remote_images(fetches, &url).remote_resources);
         for index in 0..fetches {
@@ -258,6 +338,24 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(requests.served.load(Ordering::SeqCst) <= WORKERS);
+    }
+
+    #[test]
+    fn an_image_that_decodes_past_the_budget_is_refused() {
+        assert_eq!(answers(&png_declaring(20_000, 20_000), 1), [false]);
+    }
+
+    #[test]
+    fn images_are_refused_once_the_budget_is_spent() {
+        let half_the_budget = png_declaring(4096, 4096);
+        assert_eq!(answers(&half_the_budget, 3), [true, true, false]);
+    }
+
+    #[test]
+    fn a_page_with_an_image_past_the_budget_is_painted_without_it() {
+        let (url, _) = image_server(&png_declaring(20_000, 20_000), Duration::ZERO);
+        let page = render(&remote_images(1, &url), 100., 1., Remote::Allowed).unwrap();
+        assert_eq!(pixel(&page, 20, 20), [255, 255, 255]);
     }
 
     #[test]
