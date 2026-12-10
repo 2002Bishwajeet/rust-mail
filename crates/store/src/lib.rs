@@ -4,6 +4,7 @@ mod key;
 mod messages;
 mod thread;
 
+use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,18 @@ impl Store {
         Ok(store)
     }
 
+    /// Opens the database at `path` with the key from `keys`, holding an exclusive lock on
+    /// `<path>.lock` throughout. A key source that creates its key on first use (`KeyringKey`)
+    /// is check-then-act: two processes or threads opening a new profile at once would each
+    /// create a key, and the database would end up encrypted with the one that was overwritten.
+    pub fn open_with(path: &Path, keys: &dyn KeySource) -> Result<Store> {
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock = File::create(&lock_path).map_err(lock_error)?;
+        lock.lock().map_err(lock_error)?;
+        Store::open(path, &keys.key()?)
+    }
+
     fn migrate(&mut self) -> Result<()> {
         let tx = self.write()?;
         let applied: usize = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -82,6 +95,10 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
+}
+
+fn lock_error(error: std::io::Error) -> Error {
+    Error::Database(format!("cannot lock the database: {error}"))
 }
 
 /// SQLite does not call the busy handler for the switch to WAL, which upgrades a read lock: a

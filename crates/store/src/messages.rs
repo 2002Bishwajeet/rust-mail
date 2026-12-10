@@ -131,10 +131,32 @@ impl Store {
         Ok(result)
     }
 
-    /// Inserts the mailbox, or updates the one with the same name in `account`.
+    /// Inserts the mailbox, or updates the one with the same name in `account`. A new
+    /// UIDVALIDITY drops every stored copy in the mailbox, since its old UIDs no longer name the
+    /// same messages (RFC 9051 §2.3.1.1), and every message left with no copy.
     pub fn save_mailbox(&mut self, account: AccountId, mailbox: &Mailbox) -> Result<MailboxId> {
         let sync = mailbox.sync.as_ref();
-        let id = self.conn.query_row(
+        let tx = self.write()?;
+        let stored: Option<(u64, Option<u32>)> = tx
+            .query_row(
+                "SELECT id, uid_validity FROM mailboxes WHERE account_id = ?1 AND name = ?2",
+                params![account.0, mailbox.name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let (Some((id, Some(old))), Some(new)) = (stored, sync)
+            && old != new.uid_validity.get()
+        {
+            tx.execute(
+                "DELETE FROM messages WHERE id IN
+                 (SELECT message_id FROM mailbox_messages WHERE mailbox_id = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM mailbox_messages c
+                     WHERE c.message_id = messages.id AND c.mailbox_id != ?1)",
+                [id],
+            )?;
+            tx.execute("DELETE FROM mailbox_messages WHERE mailbox_id = ?1", [id])?;
+        }
+        let id = tx.query_row(
             "INSERT INTO mailboxes (account_id, name, delimiter, role, uid_validity, uid_next,
              message_count, highest_modseq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (account_id, name) DO UPDATE SET delimiter = ?3, role = ?4,
@@ -152,6 +174,7 @@ impl Store {
             ],
             |row| row.get(0),
         )?;
+        tx.commit()?;
         Ok(MailboxId(id))
     }
 

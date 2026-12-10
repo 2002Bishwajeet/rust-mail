@@ -36,7 +36,8 @@ pub trait KeySource {
     fn key(&self) -> Result<Key>;
 }
 
-/// The key of one profile's database in the OS keyring; created on first use.
+/// The key of one profile's database in the OS keyring; created on first use. Open the store
+/// with [`Store::open_with`](crate::Store::open_with) so first use is serialised.
 #[derive(Debug, Clone)]
 pub struct KeyringKey {
     profile: String,

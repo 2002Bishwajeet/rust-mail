@@ -1,13 +1,13 @@
 mod common;
 
 use std::fs;
-use std::sync::Barrier;
+use std::sync::{Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 use common::{account, address, mailbox, message, open};
 use engine::{AccountId, Address, Flags, Identity, MessageId, ModSeq, SyncState, ThreadId, Uid, UidValidity};
-use mail_store::{Error, Store};
+use mail_store::{Error, Key, KeySource, Store};
 use tempfile::TempDir;
 
 #[test]
@@ -69,6 +69,69 @@ fn saving_a_mailbox_again_updates_it_in_place() {
         [(fixture.inbox, inbox)]
     );
     assert_eq!(id, fixture.inbox);
+}
+
+fn inbox_at(validity: u32) -> engine::Mailbox {
+    let mut inbox = mailbox("INBOX");
+    inbox.sync = Some(SyncState {
+        uid_validity: UidValidity::new(validity).unwrap(),
+        uid_next: Uid::new(10).unwrap(),
+        message_count: 1,
+        highest_modseq: None,
+    });
+    inbox
+}
+
+#[test]
+fn new_uid_validity_drops_the_old_copies() {
+    let mut fixture = open();
+    fixture.store.save_mailbox(AccountId(1), &inbox_at(1)).unwrap();
+    fixture
+        .store
+        .add_messages(fixture.inbox, &[message(5, "Old")])
+        .unwrap();
+    fixture.store.save_mailbox(AccountId(1), &inbox_at(2)).unwrap();
+    let mut replacement = message(5, "New");
+    replacement.envelope.message_id = Some("new@example.com".into());
+    let new = fixture
+        .store
+        .add_messages(fixture.inbox, &[replacement.clone()])
+        .unwrap()[0];
+    assert!(fixture.store.search("old", 10).unwrap().is_empty());
+    assert_eq!(fixture.store.message(new).unwrap().unwrap().summary, replacement);
+}
+
+#[test]
+fn new_uid_validity_keeps_copies_in_other_mailboxes() {
+    let mut fixture = open();
+    let archive = fixture
+        .store
+        .save_mailbox(AccountId(1), &mailbox("Archive"))
+        .unwrap();
+    fixture.store.save_mailbox(AccountId(1), &inbox_at(1)).unwrap();
+    let id = fixture
+        .store
+        .add_messages(fixture.inbox, &[message(5, "Kept")])
+        .unwrap()[0];
+    fixture
+        .store
+        .add_messages(archive, &[message(5, "Kept")])
+        .unwrap();
+    fixture.store.save_mailbox(AccountId(1), &inbox_at(2)).unwrap();
+    let stored = fixture.store.message(id).unwrap().unwrap();
+    assert_eq!(stored.mailbox, archive);
+}
+
+#[test]
+fn same_uid_validity_keeps_the_copies() {
+    let mut fixture = open();
+    fixture.store.save_mailbox(AccountId(1), &inbox_at(1)).unwrap();
+    let id = fixture
+        .store
+        .add_messages(fixture.inbox, &[message(5, "Kept")])
+        .unwrap()[0];
+    fixture.store.save_mailbox(AccountId(1), &inbox_at(1)).unwrap();
+    assert_eq!(fixture.store.message(id).unwrap().unwrap().mailbox, fixture.inbox);
 }
 
 #[test]
@@ -273,4 +336,38 @@ fn two_stores_on_one_new_file_write_at_once() {
     });
     let store = Store::open(&path, &common::key()).unwrap();
     assert_eq!(store.search("shared", 100).unwrap().len(), 50);
+}
+
+/// Creates its key on first use with a gap between the check and the write, as the keyring does.
+struct CreatedOnFirstUse(Mutex<Option<Key>>);
+
+impl KeySource for CreatedOnFirstUse {
+    fn key(&self) -> mail_store::Result<Key> {
+        if let Some(key) = self.0.lock().unwrap().clone() {
+            return Ok(key);
+        }
+        thread::sleep(Duration::from_millis(50));
+        let key = Key::generate()?;
+        *self.0.lock().unwrap() = Some(key.clone());
+        Ok(key)
+    }
+}
+
+#[test]
+fn first_opens_at_once_agree_on_the_key() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("mail.db");
+    let keys = CreatedOnFirstUse(Mutex::new(None));
+    let start = Barrier::new(2);
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            let (path, keys, start) = (&path, &keys, &start);
+            scope.spawn(move || {
+                start.wait();
+                Store::open_with(path, keys).unwrap();
+            });
+        }
+    });
+    let stored = keys.0.lock().unwrap().clone().unwrap();
+    assert!(Store::open(&path, &stored).is_ok());
 }
