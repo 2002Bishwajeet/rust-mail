@@ -85,7 +85,9 @@ impl Store {
             "SELECT c.uid FROM mailbox_messages c JOIN messages m ON m.id = c.message_id
              WHERE c.mailbox_id = ?1 AND m.thread_id = ?2 AND c.uid IS NOT NULL ORDER BY c.uid",
         )?;
-        let rows = stmt.query_map(params![mailbox.0, thread.0], |row| non_zero(Uid::new(row.get(0)?)))?;
+        let rows = stmt.query_map(params![mailbox.0, thread.0], |row| {
+            non_zero(Uid::new(row.get(0)?))
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

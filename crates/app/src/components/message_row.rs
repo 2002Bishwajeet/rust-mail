@@ -1,5 +1,6 @@
+use gpui_kit::assets::IconName;
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, ElementId, FontWeight, IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _,
     Window, div, prelude::FluentBuilder as _,
@@ -17,7 +18,8 @@ pub enum Density {
     Compact,
 }
 
-/// A message in a list. Unread is shown by weight and a dot in the accent colour.
+/// A message in a list. Unread is shown by weight and a dot in the accent colour, flagged by a
+/// flag beside the date.
 #[derive(IntoElement)]
 pub struct MessageRow {
     sender: SharedString,
@@ -25,6 +27,7 @@ pub struct MessageRow {
     snippet: SharedString,
     date: SharedString,
     unread: bool,
+    flagged: bool,
     density: Density,
 }
 
@@ -40,6 +43,7 @@ impl MessageRow {
             snippet: SharedString::default(),
             date: date.into(),
             unread: false,
+            flagged: false,
             density: Density::default(),
         }
     }
@@ -54,15 +58,26 @@ impl MessageRow {
         self
     }
 
+    pub fn flagged(mut self, flagged: bool) -> Self {
+        self.flagged = flagged;
+        self
+    }
+
     pub fn density(mut self, density: Density) -> Self {
         self.density = density;
         self
     }
 
-    /// What assistive technology reads for the row: "Unread, Ada Lovelace, Invoice 7, 18:00".
+    /// What assistive technology reads for the row: "Unread, Flagged, Ada Lovelace, Invoice 7,
+    /// 18:00".
     pub fn accessibility_label(&self) -> SharedString {
-        let state = if self.unread { "Unread, " } else { "" };
-        format!("{state}{}, {}, {}", self.sender, self.subject, self.date).into()
+        let unread = if self.unread { "Unread, " } else { "" };
+        let flagged = if self.flagged { "Flagged, " } else { "" };
+        format!(
+            "{unread}{flagged}{}, {}, {}",
+            self.sender, self.subject, self.date
+        )
+        .into()
     }
 
     /// The row inside a list item under `id`, which draws hover and selection.
@@ -92,10 +107,14 @@ impl RenderOnce for MessageRow {
                 .font_weight(weight)
                 .child(self.sender.clone())
         };
-        let date = div()
+        let date = h_flex()
             .flex_shrink_0()
+            .gap(space.xs)
             .text_role(TextRole::Meta)
             .text_color(theme.muted_foreground)
+            .when(self.flagged, |date| {
+                date.child(Icon::new(IconName::Flag).xsmall().text_color(theme.primary))
+            })
             .child(self.date.clone());
         let summary = h_flex()
             .flex_wrap()
@@ -164,6 +183,15 @@ mod tests {
         assert_eq!(
             row.accessibility_label(),
             "Unread, Ada Lovelace, Invoice 7, 18:00"
+        );
+    }
+
+    #[test]
+    fn flagged_rows_say_so() {
+        let row = MessageRow::new("Ada Lovelace", "Invoice 7", "18:00").flagged(true);
+        assert_eq!(
+            row.accessibility_label(),
+            "Flagged, Ada Lovelace, Invoice 7, 18:00"
         );
     }
 

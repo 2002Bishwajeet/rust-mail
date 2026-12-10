@@ -72,11 +72,7 @@ fn a_row_shows_the_newest_messages_sender_subject_and_date() {
     add(&mut fixture, &[at(1, "Lunch", 100), answer]);
     let row = rows(&fixture).remove(0);
     assert_eq!(
-        (
-            row.from[0].email.as_str(),
-            row.subject.as_deref(),
-            row.date
-        ),
+        (row.from[0].email.as_str(), row.subject.as_deref(), row.date),
         (
             "carol@example.com",
             Some("Re: Lunch"),
@@ -173,7 +169,10 @@ fn unread_counts_count_unseen_messages_per_mailbox() {
         seen: true,
         ..Flags::default()
     };
-    add(&mut fixture, &[at(1, "Unseen", 100), seen, at(3, "Also unseen", 300)]);
+    add(
+        &mut fixture,
+        &[at(1, "Unseen", 100), seen, at(3, "Also unseen", 300)],
+    );
     let sent = fixture
         .store
         .save_mailbox(AccountId(1), &mailbox("Sent"))
@@ -186,10 +185,7 @@ fn unread_counts_count_unseen_messages_per_mailbox() {
 #[test]
 fn lists_and_pages_ten_thousand_messages_quickly() {
     let mut fixture = open();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let messages: Vec<MessageSummary> = (1..=10_000)
         .map(|n| at(n, &format!("Subject {n}"), now - u64::from(n) * 60))
         .collect();
@@ -206,7 +202,12 @@ fn lists_and_pages_ten_thousand_messages_quickly() {
     let paged = start.elapsed();
     let frame = Duration::from_millis(16);
     assert_eq!(
-        (threads.len(), page.len(), listed < Duration::from_millis(50), paged < frame),
+        (
+            threads.len(),
+            page.len(),
+            listed < Duration::from_millis(50),
+            paged < frame
+        ),
         (10_000, 64, true, true),
         "listing took {listed:?}, a page {paged:?}"
     );

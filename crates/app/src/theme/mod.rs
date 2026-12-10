@@ -51,6 +51,16 @@ pub fn message_list_width() -> Rems {
     rems(24.)
 }
 
+/// Below this window width the sidebar shrinks to its icons, leaving the reader room.
+pub fn compact_sidebar_below() -> Rems {
+    rems(70.)
+}
+
+/// The width of the account setup form.
+pub fn setup_form_width() -> Rems {
+    rems(28.)
+}
+
 /// The width of the sender column in a compact message row.
 pub fn sender_column_width() -> Rems {
     rems(8.)

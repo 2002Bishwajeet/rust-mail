@@ -6,20 +6,33 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# Scripted headless runs that end in screenshots: GPUI_KIT_DRIVER=stdin (src/driver.rs).
-driver = ["gpui-kit/test-support"]
+# Scripted headless runs that end in screenshots: GPUI_KIT_DRIVER=stdin (src/driver.rs). Driver
+# builds keep their profile in $RUST_MAIL_HOME or a temporary directory, and trust the local
+# fixture's self-signed certificate.
+driver = ["gpui-kit/test-support", "dep:fixture", "dep:tempfile"]
 
 [dependencies]
 # Tray and notification threads hand their events to the UI thread.
 async-channel = "2"
+dirs = "6"
 engine = { path = "../engine" }
+fixture = { path = "../fixture", optional = true }
 # Default features: GPUI (gpui-pre), components, icons, X11; Wayland is always on for Linux.
 gpui-kit = "=0.13.0"
 # GPUI's `RenderImage` is built from `image` frames; GPUI itself already depends on it.
 image = { version = "0.25", default-features = false }
+imap = { path = "../imap" }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+keyring = "4"
+keyring-core = "1"
 log = "0.4"
 mail-mime = { path = "../mime" }
 mail-render = { path = "../render" }
+mail-store = { path = "../store" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tempfile = { version = "3", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+webpki-roots = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # `async-io`, not ksni's default `tokio`: that would switch zbus to tokio for GPUI's accesskit and
@@ -31,6 +44,7 @@ zbus = { version = "6", default-features = false, features = ["default-rt"] }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", features = ["test-support"] }
+tempfile = "3"
 
 [lints]
 workspace = true

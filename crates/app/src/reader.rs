@@ -1,10 +1,11 @@
 //! The reader pane. HTML bodies are laid out by Blitz (`mail-render`) at the pane's width and
 //! shown as images with a hotspot over each link, or as simplified Markdown when the user asks
-//! for it or Blitz fails (ADR-0004).
+//! for it or Blitz fails (ADR-0004). Plain-text bodies are shown as they are.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use engine::{AccountId, MailboxId, MessageId, Uid};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -13,16 +14,16 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render,
-    RenderImage, Role, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task,
-    TestSupportExt as _, Window, actions, canvas, div, img, prelude::FluentBuilder as _, px,
+    AnyElement, App, Context, EventEmitter, InteractiveElement as _, IntoElement, ObjectFit,
+    ParentElement as _, Render, RenderImage, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Task, TestSupportExt as _, Window, actions, canvas, div, img,
+    prelude::FluentBuilder as _, px,
 };
 use image::{Frame, RgbaImage};
 use mail_mime::SanitizedHtml;
 use mail_render::{Link, Remote};
 
 use crate::components::{EmptyState, ReaderHeader};
-use crate::messages::Message;
 use crate::theme::{self, StyledText as _, TextRole};
 
 actions!(reader, [ToggleRemoteContent, ToggleSimplified]);
@@ -36,6 +37,73 @@ pub enum BodyView {
     Simplified,
 }
 
+/// The message the reader shows: its copy under `uid` in one mailbox of one account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MessageKey {
+    pub account: AccountId,
+    pub mailbox: MailboxId,
+    pub uid: Uid,
+}
+
+impl MessageKey {
+    /// Names the reader's elements, so tests and scripts can find them.
+    fn element(self) -> u64 {
+        u64::from(self.uid.get())
+    }
+}
+
+/// A message's body, or why it isn't shown yet.
+#[derive(Debug, Clone)]
+pub enum Body {
+    Fetching,
+    /// Not downloaded, and there's no connection to download it on.
+    Offline,
+    Failed(SharedString),
+    /// Downloaded, and being read.
+    Preparing,
+    Html(Arc<SanitizedHtml>),
+    Text(SharedString),
+    Empty,
+}
+
+impl Body {
+    /// The readable part of a raw message: its HTML, sanitised, or else its plain text.
+    pub fn parse(raw: &[u8]) -> Body {
+        let message = mail_mime::parse(raw);
+        if let Some(html) = message.html.as_deref() {
+            return Body::Html(Arc::new(mail_mime::sanitize_html(html, &message.attachments)));
+        }
+        match message.text {
+            Some(text) if !text.trim().is_empty() => Body::Text(text.into()),
+            _ => Body::Empty,
+        }
+    }
+
+    fn waiting(&self) -> bool {
+        matches!(
+            self,
+            Body::Fetching | Body::Offline | Body::Failed(_) | Body::Preparing
+        )
+    }
+}
+
+/// What the reader shows for one message.
+#[derive(Debug, Clone)]
+pub struct OpenMessage {
+    pub key: MessageKey,
+    pub message: MessageId,
+    pub subject: SharedString,
+    pub sender: SharedString,
+    pub date: SharedString,
+    pub body: Body,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderEvent {
+    /// The user asked to download the shown message again after it failed.
+    Retry(MessageKey),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Viewport {
     width: f32,
@@ -44,7 +112,7 @@ struct Viewport {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Target {
-    uid: u64,
+    key: MessageKey,
     viewport: Viewport,
     remote: Remote,
 }
@@ -74,7 +142,8 @@ enum RemoteState {
 
 /// The selected message: its header, the remote content bar and its body.
 pub struct Reader {
-    message: Option<Message>,
+    message: Option<OpenMessage>,
+    placeholder: SharedString,
     view: BodyView,
     remote: Remote,
     viewport: Option<Viewport>,
@@ -85,10 +154,13 @@ pub struct Reader {
     _render: Option<Task<()>>,
 }
 
+impl EventEmitter<ReaderEvent> for Reader {}
+
 impl Reader {
     pub fn new() -> Self {
         Self {
             message: None,
+            placeholder: "No message selected.".into(),
             view: BodyView::Original,
             remote: Remote::Blocked,
             viewport: None,
@@ -100,17 +172,49 @@ impl Reader {
         }
     }
 
-    /// Shows `message`, with its remote content blocked.
-    pub fn show(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
-        if message.as_ref().map(|m| m.uid) == self.uid() {
+    /// Shows `message`, with its remote content blocked. Shown again under the same key, only a
+    /// body that was still on its way is replaced.
+    pub fn show(&mut self, message: OpenMessage, cx: &mut Context<Self>) {
+        if let Some(current) = self.message.as_mut().filter(|current| current.key == message.key) {
+            if current.body.waiting() {
+                current.body = message.body;
+                self.update_body(cx);
+            }
             return;
         }
-        self.message = message;
+        self.message = Some(message);
         self.remote = Remote::Blocked;
         self.failure = None;
         self.markdown = None;
         self.drop_page(cx);
         self.update_body(cx);
+    }
+
+    /// Shows no message, just `placeholder`.
+    pub fn clear(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.message = None;
+        self.placeholder = placeholder.into();
+        self.drop_page(cx);
+        self._render = None;
+        self.render_in_flight = None;
+        cx.notify();
+    }
+
+    /// The message on screen.
+    pub fn key(&self) -> Option<MessageKey> {
+        self.message.as_ref().map(|message| message.key)
+    }
+
+    /// Whether the shown message's body is still on its way.
+    pub fn waits_for_body(&self) -> bool {
+        self.message
+            .as_ref()
+            .is_some_and(|message| message.body.waiting())
+    }
+
+    /// Whether a Blitz layout is under way.
+    pub fn rendering(&self) -> bool {
+        self.render_in_flight.is_some()
     }
 
     /// Flips remote content, but only while the remote content bar is on screen to show it.
@@ -134,11 +238,7 @@ impl Reader {
     fn remote_bar_shown(&self) -> bool {
         self.view == BodyView::Original
             && self.failure.is_none()
-            && self
-                .message
-                .as_ref()
-                .and_then(|message| message.html.as_ref())
-                .is_some_and(|html| !html.remote_resources.is_empty())
+            && self.html().is_some_and(|html| !html.remote_resources.is_empty())
     }
 
     fn remote_content_state(&self) -> RemoteState {
@@ -180,17 +280,37 @@ impl Reader {
         self.page.is_some() && self.view == BodyView::Original && self.failure.is_none()
     }
 
-    fn uid(&self) -> Option<u64> {
-        self.message.as_ref().map(|message| message.uid)
+    /// The sentence shown in place of the body, while there is no body to show.
+    pub fn notice(&self) -> Option<SharedString> {
+        let Some(message) = &self.message else {
+            return Some(self.placeholder.clone());
+        };
+        let notice = match &message.body {
+            Body::Fetching => "Downloading the message…".into(),
+            Body::Offline => "Not downloaded – you're offline.".into(),
+            Body::Failed(error) => format!("The message didn't download: {error}").into(),
+            Body::Empty => "This message has no text.".into(),
+            Body::Preparing => "Rendering the message…".into(),
+            Body::Html(_)
+                if self.page.is_none() && self.view == BodyView::Original && self.failure.is_none() =>
+            {
+                "Rendering the message…".into()
+            }
+            Body::Html(_) | Body::Text(_) => return None,
+        };
+        Some(notice)
     }
 
     fn html(&self) -> Option<Arc<SanitizedHtml>> {
-        self.message.as_ref()?.html.clone()
+        match &self.message.as_ref()?.body {
+            Body::Html(html) => Some(html.clone()),
+            _ => None,
+        }
     }
 
     fn target(&self) -> Option<Target> {
         Some(Target {
-            uid: self.uid()?,
+            key: self.key()?,
             viewport: self.viewport?,
             remote: self.remote,
         })
@@ -224,7 +344,7 @@ impl Reader {
         let page_is_current = self.page.as_ref().is_some_and(|page| page.target == target);
         let rendering_this_message = self
             .render_in_flight
-            .is_some_and(|rendering| rendering.uid == target.uid);
+            .is_some_and(|rendering| rendering.key == target.key);
         if (page_is_current && !force) || rendering_this_message {
             return;
         }
@@ -242,7 +362,7 @@ impl Reader {
         self.render_in_flight = None;
         let shows_this_content = self
             .target()
-            .is_some_and(|now| (now.uid, now.remote) == (target.uid, target.remote));
+            .is_some_and(|now| (now.key, now.remote) == (target.key, target.remote));
         if shows_this_content {
             match page {
                 Ok(page) => {
@@ -262,7 +382,7 @@ impl Reader {
         }
     }
 
-    fn render_header(&self, message: &Message, cx: &Context<Self>) -> impl IntoElement {
+    fn render_header(&self, message: &OpenMessage, cx: &Context<Self>) -> impl IntoElement {
         let simplified = self.view == BodyView::Simplified;
         let space = cx.theme().spacing_tokens();
         h_flex()
@@ -279,10 +399,10 @@ impl Reader {
                     .child(ReaderHeader::new(
                         message.subject.clone(),
                         message.sender.clone(),
-                        message.date_label(),
+                        message.date.clone(),
                     )),
             )
-            .when(message.html.is_some(), |row| {
+            .when(matches!(message.body, Body::Html(_)), |row| {
                 row.child(
                     Button::new("toggle-simplified")
                         .ghost()
@@ -358,12 +478,41 @@ impl Reader {
         )
     }
 
-    fn render_body(&self, message: &Message, cx: &Context<Self>) -> AnyElement {
+    fn render_body(&self, message: &OpenMessage, cx: &Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        if message.html.is_none() {
+        let space = cx.theme().spacing_tokens();
+        let id = message.key.element();
+        if let Some(notice) = self.notice() {
+            let key = message.key;
+            return v_flex()
+                .items_start()
+                .gap(space.md)
+                .child(
+                    div()
+                        .id(("body-notice", id))
+                        .text_role(TextRole::Chrome)
+                        .text_color(muted)
+                        .child(notice)
+                        .test_support(),
+                )
+                .when(matches!(message.body, Body::Failed(_)), |body| {
+                    body.child(
+                        Button::new("retry-download")
+                            .small()
+                            .label("Retry")
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(ReaderEvent::Retry(key)))),
+                    )
+                })
+                .into_any_element();
+        }
+        if let Body::Text(text) = &message.body {
             return div()
-                .text_color(muted)
-                .child("This sample message has no body.")
+                .id(("plain-text", id))
+                .w_full()
+                .max_w(theme::reader_text_width())
+                .text_role(TextRole::Reader)
+                .child(text.clone())
+                .test_support()
                 .into_any_element();
         }
         if let (BodyView::Simplified, _) | (_, Some(_)) = (self.view, &self.failure) {
@@ -371,7 +520,7 @@ impl Reader {
             return v_flex()
                 .w_full()
                 .max_w(theme::reader_text_width())
-                .gap(cx.theme().spacing_tokens().md)
+                .gap(space.md)
                 .when(self.failure.is_some(), |body| {
                     body.child(
                         div()
@@ -382,9 +531,9 @@ impl Reader {
                 })
                 .child(
                     div()
-                        .id(("simplified-text", message.uid))
+                        .id(("simplified-text", id))
                         .child(
-                            TextView::markdown(("markdown", message.uid), markdown)
+                            TextView::markdown(("markdown", id), markdown)
                                 .selectable(true)
                                 .link(|link, _| {
                                     mail_render::opens_externally(&link.url).then(|| link.clone())
@@ -396,12 +545,12 @@ impl Reader {
         }
         match &self.page {
             Some(page) => v_flex()
-                .gap(cx.theme().spacing_tokens().md)
+                .gap(space.md)
                 .child(render_page_element(page, cx))
                 .when(page.truncated, |body| {
                     body.child(
                         div()
-                            .id(("truncated-notice", message.uid))
+                            .id(("truncated-notice", id))
                             .text_role(TextRole::Chrome)
                             .text_color(muted)
                             .child("This message is too long to show in full. Switch to the simplified text (V) to read all of it.")
@@ -426,7 +575,7 @@ impl Render for Reader {
             return v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(EmptyState::new("No message selected."));
+                .child(EmptyState::new(self.placeholder.clone()));
         };
         let space = cx.theme().spacing_tokens();
         let reader = cx.entity().downgrade();
@@ -449,6 +598,7 @@ impl Render for Reader {
         )
         .absolute()
         .size_full();
+        let id = message.key.element();
         v_flex()
             .flex_1()
             .min_w_0()
@@ -461,7 +611,7 @@ impl Render for Reader {
                     .pb(space.xl)
                     .child(
                         div()
-                            .id(("message-content", message.uid))
+                            .id(("message-content", id))
                             .relative()
                             .w_full()
                             .child(width_probe)
@@ -469,7 +619,7 @@ impl Render for Reader {
                             .test_support(),
                     )
                     .overflow_y_scrollbar()
-                    .id(("message-body", message.uid))
+                    .id(("message-body", id))
                     .flex_1()
                     .min_h_0(),
             )
@@ -505,7 +655,7 @@ fn render_page_element(page: &Page, cx: &App) -> impl IntoElement {
                 .test_support()
         });
     div()
-        .id(("page", page.target.uid))
+        .id(("page", page.target.key.element()))
         .relative()
         .w(px(page.width))
         .h(px(page.height))
@@ -563,20 +713,53 @@ fn render_image(band: mail_render::Band) -> Option<Arc<RenderImage>> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowOptions, point};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions, point};
 
     use super::*;
-    use crate::messages::newsletters;
 
     const VIEWPORT: Viewport = Viewport {
         width: 600.,
         scale: 1.,
     };
+
+    fn key(uid: u32) -> MessageKey {
+        MessageKey {
+            account: AccountId(1),
+            mailbox: MailboxId(1),
+            uid: Uid::new(uid).unwrap(),
+        }
+    }
+
+    fn message(uid: u32, body: Body) -> OpenMessage {
+        OpenMessage {
+            key: key(uid),
+            message: MessageId(uid.into()),
+            subject: "Weekly Digest".into(),
+            sender: "Example News".into(),
+            date: "18:00".into(),
+            body,
+        }
+    }
+
+    /// Corpus newsletter `index` (0 to 4) as message `index + 1`.
+    fn newsletter(index: usize) -> OpenMessage {
+        message(index as u32 + 1, Body::parse(crate::demo::NEWSLETTERS[index]))
+    }
+
+    fn html(uid: u32, html: &str, remote_resources: Vec<String>) -> OpenMessage {
+        let html = SanitizedHtml {
+            html: html.to_owned(),
+            remote_resources,
+        };
+        message(uid, Body::Html(Arc::new(html)))
+    }
 
     fn missing_image_server() -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -594,17 +777,81 @@ mod tests {
         (url, requests)
     }
 
-    async fn click_simplified_link(cx: &mut TestAppContext, href: &str) -> Option<String> {
-        let mut message = newsletters(1).into_iter().next().unwrap();
-        message.html = Some(Arc::new(SanitizedHtml {
-            html: format!(r#"<p><a href="{href}">Verify your account</a></p>"#),
-            remote_resources: Vec::new(),
-        }));
+    async fn open_reader(cx: &mut TestAppContext, message: OpenMessage) -> (AnyWindowHandle, Entity<Reader>) {
         let opening = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
                 cx.new(|cx| {
                     let mut reader = Reader::new();
-                    reader.show(Some(message), cx);
+                    reader.show(message, cx);
+                    reader
+                })
+            })
+        });
+        let (window, reader) = opening.await.expect("open the reader window");
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        (window, reader)
+    }
+
+    #[gpui_kit::test]
+    async fn pressing_i_toggles_remote_content_when_the_bar_is_shown(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::scratch(directory.path());
+        let mut store = mail_store::Store::open(&profile.database, &profile.key).unwrap();
+        crate::demo::seed(&mut store, 0).unwrap();
+        drop(store);
+        let mail = cx.update(|cx| crate::Mail::open(profile, cx)).unwrap();
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| crate::Inbox::new(mail, window, cx))
+            })
+        });
+        let (window, inbox) = opening.await.expect("open the inbox window");
+        cx.run_until_parked();
+        let (url, _) = missing_image_server();
+        let reader = cx.update(|cx| inbox.read(cx).reader().clone());
+        reader.update(cx, |reader, cx| {
+            reader.show(
+                html(
+                    999_999,
+                    r#"<img src="remote:0" width="40" height="40">"#,
+                    vec![url],
+                ),
+                cx,
+            )
+        });
+        let press_i = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press("i", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| reader.read(cx).remote())
+        };
+        let allowed = press_i(cx);
+        let blocked = press_i(cx);
+        assert_eq!((allowed, blocked), (Remote::Allowed, Remote::Blocked));
+    }
+
+    async fn click_simplified_link(cx: &mut TestAppContext, href: &str) -> Option<String> {
+        let opening = cx.update(|cx| {
+            let message = html(
+                1,
+                &format!(r#"<p><a href="{href}">Verify your account</a></p>"#),
+                Vec::new(),
+            );
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| {
+                    let mut reader = Reader::new();
+                    reader.show(message, cx);
                     reader.toggle_simplified(cx);
                     reader
                 })
@@ -644,7 +891,7 @@ mod tests {
         };
         let truncated = |scale| {
             let target = Target {
-                uid: 1,
+                key: key(1),
                 viewport: Viewport { width: 300., scale },
                 remote: Remote::Blocked,
             };
@@ -656,26 +903,7 @@ mod tests {
     #[gpui_kit::test]
     async fn a_truncated_page_shows_a_notice(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let mut message = newsletters(1).into_iter().next().unwrap();
-        message.html = Some(Arc::new(SanitizedHtml {
-            html: r#"<div style="height:90000px"></div>"#.to_owned(),
-            remote_resources: Vec::new(),
-        }));
-        let opening = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|cx| {
-                    let mut reader = Reader::new();
-                    reader.show(Some(message), cx);
-                    reader
-                })
-            })
-        });
-        let (window, _) = opening.await.expect("open the reader window");
-        for _ in 0..4 {
-            cx.run_until_parked();
-            cx.update_window(window, |_, window, cx| window.render_frame(cx))
-                .unwrap();
-        }
+        let (window, _) = open_reader(cx, html(1, r#"<div style="height:90000px"></div>"#, Vec::new())).await;
         let notice = cx
             .update_window(window, |_, window, _| {
                 window.try_find(("truncated-notice", 1u64)).is_some()
@@ -685,15 +913,104 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn plain_text_messages_show_their_text(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let raw = b"Content-Type: text/plain; charset=utf-8\r\n\r\nSee you on Thursday.\r\n";
+        let (window, _) = open_reader(cx, message(7, Body::parse(raw))).await;
+        let text = cx
+            .update_window(window, |_, window, _| {
+                window.try_find(("plain-text", 7u64)).is_some()
+            })
+            .unwrap();
+        assert!(text);
+    }
+
+    #[test]
+    fn a_message_with_html_is_read_as_html() {
+        assert!(matches!(Body::parse(crate::demo::NEWSLETTERS[0]), Body::Html(_)));
+    }
+
+    #[test]
+    fn a_message_without_text_is_empty() {
+        let raw = b"Content-Type: text/plain\r\n\r\n  \r\n";
+        assert!(matches!(Body::parse(raw), Body::Empty));
+    }
+
+    #[gpui_kit::test]
+    async fn each_waiting_body_says_why(cx: &mut TestAppContext) {
+        let reader = cx.new(|_| Reader::new());
+        let mut notices = Vec::new();
+        let bodies = [
+            Body::Fetching,
+            Body::Offline,
+            Body::Failed("timed out".into()),
+            Body::Preparing,
+            Body::Empty,
+        ];
+        for (uid, body) in (1..).zip(bodies) {
+            reader.update(cx, |reader, cx| reader.show(message(uid, body), cx));
+            notices.push(cx.update(|cx| reader.read(cx).notice().unwrap()));
+        }
+        assert_eq!(
+            notices,
+            [
+                "Downloading the message…",
+                "Not downloaded – you're offline.",
+                "The message didn't download: timed out",
+                "Rendering the message…",
+                "This message has no text.",
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn a_body_that_arrives_replaces_the_waiting_state(cx: &mut TestAppContext) {
+        let reader = cx.new(|_| Reader::new());
+        reader.update(cx, |reader, cx| {
+            reader.show(message(1, Body::Fetching), cx);
+            reader.show(message(1, Body::Text("Hello".into())), cx);
+        });
+        assert_eq!(cx.update(|cx| reader.read(cx).notice()), None);
+    }
+
+    #[gpui_kit::test]
+    async fn a_shown_body_is_kept_when_the_same_message_is_shown_again(cx: &mut TestAppContext) {
+        let reader = cx.new(|_| Reader::new());
+        reader.update(cx, |reader, cx| {
+            reader.show(message(1, Body::Text("Hello".into())), cx);
+            reader.show(message(1, Body::Fetching), cx);
+        });
+        assert!(!cx.update(|cx| reader.read(cx).waits_for_body()));
+    }
+
+    #[gpui_kit::test]
+    async fn retry_asks_for_the_shown_message_again(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, reader) = open_reader(cx, message(3, Body::Failed("timed out".into()))).await;
+        let retried = Rc::new(Cell::new(None));
+        cx.update(|cx| {
+            let retried = retried.clone();
+            cx.subscribe(&reader, move |_, event: &ReaderEvent, _| {
+                retried.set(Some(*event))
+            })
+            .detach();
+        });
+        cx.update_window(window, |_, window, cx| window.click("retry-download", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(retried.get(), Some(ReaderEvent::Retry(key(3))));
+    }
+
+    #[gpui_kit::test]
     async fn a_failed_render_falls_back_to_the_simplified_text(cx: &mut TestAppContext) {
         let reader = cx.new(|cx| {
             let mut reader = Reader::new();
-            reader.show(newsletters(1).into_iter().next(), cx);
+            reader.show(newsletter(0), cx);
             reader.viewport = Some(VIEWPORT);
             reader
         });
         let target = Target {
-            uid: 1,
+            key: key(1),
             viewport: VIEWPORT,
             remote: Remote::Blocked,
         };
@@ -710,31 +1027,42 @@ mod tests {
 
     #[gpui_kit::test]
     async fn the_next_message_renders_without_waiting_for_the_last(cx: &mut TestAppContext) {
-        let mut messages = newsletters(1).into_iter();
         let reader = cx.new(|_| Reader::new());
         reader.update(cx, |reader, cx| {
-            reader.show(messages.next(), cx);
+            reader.show(newsletter(0), cx);
             reader.set_viewport(VIEWPORT, cx);
-            reader.show(messages.next(), cx);
+            reader.show(newsletter(1), cx);
         });
-        let rendering = cx.update(|cx| reader.read(cx).render_in_flight.map(|target| target.uid));
+        let rendering = cx.update(|cx| reader.read(cx).render_in_flight.map(|target| target.key));
         cx.run_until_parked();
         assert_eq!(
-            (rendering, shown(cx, &reader).map(|target| target.uid)),
-            (Some(2), Some(2))
+            (rendering, shown(cx, &reader).map(|target| target.key)),
+            (Some(key(2)), Some(key(2)))
         );
+    }
+
+    #[gpui_kit::test]
+    async fn the_same_uid_in_another_mailbox_is_another_message(cx: &mut TestAppContext) {
+        let reader = cx.new(|_| Reader::new());
+        let mut archived = message(1, Body::Fetching);
+        archived.key.mailbox = MailboxId(2);
+        reader.update(cx, |reader, cx| {
+            reader.show(message(1, Body::Text("Hello".into())), cx);
+            reader.show(archived, cx);
+        });
+        assert!(cx.update(|cx| reader.read(cx).waits_for_body()));
     }
 
     #[gpui_kit::test]
     async fn a_page_with_remote_content_is_not_shown_once_it_is_blocked(cx: &mut TestAppContext) {
         let reader = cx.new(|cx| {
             let mut reader = Reader::new();
-            reader.show(newsletters(1).into_iter().next(), cx);
+            reader.show(newsletter(0), cx);
             reader.viewport = Some(VIEWPORT);
             reader
         });
         let target = Target {
-            uid: 1,
+            key: key(1),
             viewport: VIEWPORT,
             remote: Remote::Allowed,
         };
@@ -751,20 +1079,21 @@ mod tests {
         assert_eq!(shown(cx, &reader), None);
     }
 
-    #[gpui_kit::test]
-    async fn loading_remote_content_renders_the_page_again_with_it(cx: &mut TestAppContext) {
+    fn reader_with_remote_image(cx: &mut TestAppContext) -> (Entity<Reader>, Arc<AtomicUsize>) {
         let (url, requests) = missing_image_server();
-        let mut message = newsletters(1).into_iter().next().unwrap();
-        message.html = Some(Arc::new(SanitizedHtml {
-            html: r#"<img src="remote:0" width="40" height="40">"#.to_owned(),
-            remote_resources: vec![url],
-        }));
+        let message = html(1, r#"<img src="remote:0" width="40" height="40">"#, vec![url]);
         let reader = cx.new(|_| Reader::new());
         reader.update(cx, |reader, cx| {
-            reader.show(Some(message), cx);
+            reader.show(message, cx);
             reader.set_viewport(VIEWPORT, cx);
         });
         cx.run_until_parked();
+        (reader, requests)
+    }
+
+    #[gpui_kit::test]
+    async fn loading_remote_content_renders_the_page_again_with_it(cx: &mut TestAppContext) {
+        let (reader, requests) = reader_with_remote_image(cx);
         let blocked = (
             shown(cx, &reader).map(|target| target.remote),
             requests.load(Ordering::SeqCst),
@@ -779,22 +1108,6 @@ mod tests {
             (blocked, allowed),
             ((Some(Remote::Blocked), 0), (Some(Remote::Allowed), 1))
         );
-    }
-
-    fn reader_with_remote_image(cx: &mut TestAppContext) -> (Entity<Reader>, Arc<AtomicUsize>) {
-        let (url, requests) = missing_image_server();
-        let mut message = newsletters(1).into_iter().next().unwrap();
-        message.html = Some(Arc::new(SanitizedHtml {
-            html: r#"<img src="remote:0" width="40" height="40">"#.to_owned(),
-            remote_resources: vec![url],
-        }));
-        let reader = cx.new(|_| Reader::new());
-        reader.update(cx, |reader, cx| {
-            reader.show(Some(message), cx);
-            reader.set_viewport(VIEWPORT, cx);
-        });
-        cx.run_until_parked();
-        (reader, requests)
     }
 
     #[gpui_kit::test]
@@ -815,14 +1128,9 @@ mod tests {
 
     #[gpui_kit::test]
     async fn a_message_without_remote_content_ignores_the_toggle(cx: &mut TestAppContext) {
-        let mut message = newsletters(1).into_iter().next().unwrap();
-        message.html = Some(Arc::new(SanitizedHtml {
-            html: "<p>Hello</p>".to_owned(),
-            remote_resources: Vec::new(),
-        }));
         let reader = cx.new(|_| Reader::new());
         reader.update(cx, |reader, cx| {
-            reader.show(Some(message), cx);
+            reader.show(html(1, "<p>Hello</p>", Vec::new()), cx);
             reader.toggle_remote_content(cx);
         });
         assert_eq!(cx.update(|cx| reader.read(cx).remote()), Remote::Blocked);
@@ -872,47 +1180,10 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn pressing_i_toggles_remote_content_when_the_bar_is_shown(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::init(cx);
-        });
-        let opening = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| crate::Inbox::new(window, cx))
-            })
-        });
-        let (window, inbox) = opening.await.expect("open the inbox window");
-        let (url, _) = missing_image_server();
-        let mut message = newsletters(1).into_iter().next().unwrap();
-        message.uid = 999_999;
-        message.html = Some(Arc::new(SanitizedHtml {
-            html: r#"<img src="remote:0" width="40" height="40">"#.to_owned(),
-            remote_resources: vec![url],
-        }));
-        let reader = cx.update(|cx| inbox.read(cx).reader().clone());
-        reader.update(cx, |reader, cx| reader.show(Some(message), cx));
-        let press_i = |cx: &mut TestAppContext| {
-            cx.update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                window.press("i", cx);
-            })
-            .unwrap();
-            cx.run_until_parked();
-            cx.update(|cx| reader.read(cx).remote())
-        };
-        let allowed = press_i(cx);
-        let blocked = press_i(cx);
-        assert_eq!((allowed, blocked), (Remote::Allowed, Remote::Blocked));
-    }
-
-    #[gpui_kit::test]
     async fn remote_content_is_blocked_again_for_the_next_message(cx: &mut TestAppContext) {
         let (reader, _) = reader_with_remote_image(cx);
         reader.update(cx, |reader, cx| reader.toggle_remote_content(cx));
-        reader.update(cx, |reader, cx| {
-            reader.show(newsletters(2).into_iter().nth(1), cx)
-        });
+        reader.update(cx, |reader, cx| reader.show(newsletter(1), cx));
         assert_eq!(cx.update(|cx| reader.read(cx).remote()), Remote::Blocked);
     }
 }

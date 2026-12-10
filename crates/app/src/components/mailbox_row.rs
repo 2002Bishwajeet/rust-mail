@@ -1,12 +1,13 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::sidebar::SidebarMenuItem;
 use gpui_kit::component::{ActiveTheme as _, Icon};
-use gpui_kit::{ParentElement as _, SharedString, Styled as _, div, prelude::FluentBuilder as _};
+use gpui_kit::{ElementId, ParentElement as _, SharedString, Styled as _, div, prelude::FluentBuilder as _};
 
 use crate::theme::{StyledText as _, TextRole};
 
 /// A mailbox in the sidebar with its unread count. Add it to a `SidebarMenu` with `.child(row)`.
 pub struct MailboxRow {
+    id: ElementId,
     name: SharedString,
     icon: IconName,
     unread: usize,
@@ -14,13 +15,22 @@ pub struct MailboxRow {
 }
 
 impl MailboxRow {
+    /// A row whose element id is its name.
     pub fn new(name: impl Into<SharedString>, icon: IconName) -> Self {
+        let name = name.into();
         Self {
-            name: name.into(),
+            id: name.clone().into(),
+            name,
             icon,
             unread: 0,
             active: false,
         }
+    }
+
+    /// Names the row's element, for mailboxes of the same name in different accounts.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = id.into();
+        self
     }
 
     pub fn unread(mut self, unread: usize) -> Self {
@@ -46,7 +56,7 @@ impl From<MailboxRow> for SidebarMenuItem {
     fn from(row: MailboxRow) -> Self {
         let count: Option<SharedString> = (row.unread > 0).then(|| row.unread.to_string().into());
         SidebarMenuItem::new(row.name.clone())
-            .id(row.name.clone())
+            .id(row.id.clone())
             .accessibility_label(row.accessibility_label())
             .icon(Icon::new(row.icon))
             .active(row.active)
