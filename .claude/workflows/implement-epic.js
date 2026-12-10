@@ -4,7 +4,7 @@ export const meta = {
   whenToUse: 'Run via /implement; args = { issues: [{number,title,size,area?,model?,effort?,dependsOn?,pr?,branch?}], repoRoot, deadline }',
   phases: [
     { title: 'Implement', detail: 'one worktree per issue, 2 at a time; model/effort follow Size' },
-    { title: 'Simplify', detail: 'M/L or large diffs: a fresh agent removes duplication, over-engineering and comment noise' },
+    { title: 'Simplify', detail: 'every change: the simplify skill plus comment-sicko and Rust rules, before checks and review' },
     { title: 'Check', detail: 'scripts/gate.sh decides; a fresh reviewer reads every diff; blockers and should-fix both fixed; 2 fix rounds' },
     { title: 'Publish', detail: 'PR on pass, STOP comment + blocked label otherwise', model: 'haiku' },
     { title: 'CI fix', detail: 'PRs the lander labelled ci-failed come back as fix items; CI itself is waited on by scripts/harness/lander.sh, never by an agent' },
@@ -122,11 +122,13 @@ Work only inside this worktree, never in ${repoRoot} itself. Commit on the branc
 }
 
 function simplifyPrompt(issue, impl) {
-  return `Simplify the change for issue #${issue.number} of ${REPO}, branch ${impl.branch}. ${cdInto(impl)} and work only there. Don't invoke skills or spawn subagents.
+  return `Simplify the change for issue #${issue.number} of ${REPO}, branch ${impl.branch}. ${cdInto(impl)} and work only there.
 
-Read \`git diff origin/main...HEAD\`, \`.claude/agents/comment-sicko.md\` and \`${repoRoot}/.claude/skills/rust-best-practices/SKILL.md\`. In the lines this branch added: delete comments that narrate code (keep only comment-sicko's exceptions; where a comment explained our own code, rename or extract instead), reuse existing helpers and types instead of near-copies (\`rg\` the repo), and cut what wasn't asked for: unused options and parameters, single-use traits or wrappers, needless clones and allocations, \`Box<dyn>\` where a generic or concrete type is enough, defensive code for impossible cases, dead code. Keep behaviour, tests, and anything the spec or ADRs require.
-If you changed anything: ${HEAVY} run \`scripts/harness/serial.sh scripts/gate.sh --changed\`; if it fails and you can't fix it quickly, \`git checkout -- .\` to drop your edits. Commit passing edits as \`refactor: simplify #${issue.number}\`. ${NO_ATTRIBUTION} Don't push.
-Return the implementer fields (status "done") with summary = what you removed, or "nothing to simplify".`
+1. Run the simplify skill (Skill tool, skill "simplify") on this branch's diff against origin/main (\`git diff origin/main...HEAD\`) and let it apply its fixes. If the Skill tool isn't available, do its job by hand: reuse, simplification, efficiency and altitude cleanups in the lines this branch added.
+2. Then apply the project rules it may not know: \`.claude/agents/comment-sicko.md\` (delete narrating comments; rename or extract instead) and \`${repoRoot}/.claude/skills/rust-best-practices/SKILL.md\` (needless clones and allocations, \`Box<dyn>\` where a concrete type works, single-use traits or wrappers, dead code). \`rg\` for existing helpers before keeping a near-copy.
+Keep behaviour, tests, and anything the spec or ADRs require.
+If anything changed: ${HEAVY} run \`scripts/harness/serial.sh scripts/gate.sh --changed\`; if it fails and you can't fix it quickly, \`git checkout -- .\` to drop the edits. Commit passing edits as \`refactor: simplify #${issue.number}\`. ${NO_ATTRIBUTION} Don't push.
+Return the implementer fields (status "done") with summary = what was removed or changed, or "nothing to simplify".`
 }
 
 function checkPrompt(issue, impl) {
@@ -221,9 +223,8 @@ async function runIssue(issue) {
   if (!impl) return { issue: issue.number, result: 'stopped: implementer died' }
   if (impl.status === 'stopped' && impl.condition === 'deadline') return { issue: issue.number, deadline: true, result: 'not started: deadline' }
 
-  // Every change gets a fresh reviewer; small ones skip only the simplifier.
-  const wantsSimplify = size !== 'S' || (impl.linesChanged || 0) > 150
-  if (wantsSimplify && impl.status === 'done') {
+  // Every change gets the simplify pass and then a fresh reviewer.
+  if (impl.status === 'done') {
     const simp = await agent(simplifyPrompt(issue, impl), {
       label: `simplify ${tag}`, phase: 'Simplify', schema: IMPL_SCHEMA, model: 'sonnet', effort: 'medium',
     })

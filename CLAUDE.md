@@ -28,6 +28,7 @@ The engine never depends on GPUI. The app and the MCP server depend on the engin
 - **Simplest thing that meets the spec.** Add no options or layers the issue didn't ask for.
 - **Surgical.** Touch the issue's Scope and whatever the change forces.
 - **Tests first** for logic. A bug fix comes with the test that would have caught it.
+- **Simplify every change** with the simplify skill before review (the harness does this per PR).
 - **No narrating comments** (`.claude/agents/comment-sicko.md`). `rg` for an existing helper before writing one.
 - **Memory is a feature.** Stream bodies, virtualise lists, no unbounded caches. Growing idle RSS needs a reason in the PR.
 - **Secrets:** never commit credentials. Tests use the fixture, never a real mailbox.
