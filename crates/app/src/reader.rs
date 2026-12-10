@@ -37,7 +37,6 @@ actions!(
     ]
 );
 
-/// The key context of the message body, where the scroll keys apply.
 pub(crate) const KEY_CONTEXT: &str = "Reader";
 
 /// How an HTML body is shown.
@@ -90,7 +89,6 @@ pub struct Reader {
     _render: Option<Task<()>>,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
-    /// One Tab stop per link of the page, in document order.
     link_focus: Vec<FocusHandle>,
     revealed_link: Option<usize>,
 }
@@ -238,13 +236,10 @@ impl Reader {
         cx.notify();
     }
 
-    /// A page down keeps the last line of the page above in view.
     fn page_height(&self, window: &Window) -> Pixels {
         (self.scroll.bounds().size.height - window.line_height()).max(window.line_height())
     }
 
-    /// Scrolls a link that just took focus into view, with a line of room for its focus ring. The
-    /// page is the scroll content's first child, so a link's rectangle is in scroll content coordinates.
     fn reveal_focused_link(&mut self, window: &Window) {
         let focused = self.link_focus.iter().position(|focus| focus.is_focused(window));
         if focused == self.revealed_link {
@@ -496,7 +491,6 @@ impl Render for Reader {
                                 ),
                             ),
                     )
-                    // The pane meets the window's edges, where an outer focus ring would be cut off.
                     .when(body_focus_visible, |frame| {
                         frame.child(
                             div()
@@ -511,8 +505,6 @@ impl Render for Reader {
     }
 }
 
-/// Where a viewport `height` tall, now scrolled to `scroll_top`, scrolls to show `top..bottom`,
-/// moving as little as it can and showing the top of anything taller than itself.
 fn revealed_scroll_top(scroll_top: Pixels, height: Pixels, top: Pixels, bottom: Pixels) -> Pixels {
     if top < scroll_top {
         top
@@ -563,7 +555,6 @@ fn render_page_element(
                 .when(focus_visible, |hotspot| hotspot.focus_ring_style(window, cx))
                 .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                 .on_click(move |event, _, cx| {
-                    // Space scrolls the reader, as in a browser; Enter and the pointer open the link.
                     if !matches!(event, ClickEvent::Keyboard(click) if click.button == KeyboardButton::Space)
                     {
                         cx.open_url(&href);
@@ -735,7 +726,6 @@ mod tests {
         <div style="height:3000px"></div>
         <p><a href="https://example.com/far">Far</a></p>"#;
 
-    /// A reader window showing `html`, with the keyboard focus in its body.
     async fn focused_reader(cx: &mut TestAppContext, html: &str) -> AnyWindowHandle {
         cx.update(|cx| {
             gpui_kit::init(cx);
