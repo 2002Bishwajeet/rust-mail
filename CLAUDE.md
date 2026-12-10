@@ -19,6 +19,7 @@ The engine never depends on GPUI. The app depends on the engine. The MCP server 
 
 ## How to work
 
+- **Copy first, never reinvent.** Before writing anything a mail client already needs (IMAP sync, store schema, threading, account autoconfig, compose, MCP tools, tray, notifications), read how Overlook (MIT), Aviary (Apache-2.0) and Spool (MIT) do it. Local clones are in `~/agent-work/prior-art/` on the G14 (`git -C <dir> pull` first). Copy the code that fits and port it to **our** versions: always the latest GPUI Kit and crates. Never take their pinned or vendored versions (Overlook vendors its own GPUI; Aviary uses GPUI Kit 0.7). Credit each source in `THIRD_PARTY_NOTICES.md`. Never copy from meli (GPL).
 - **Simplest thing that meets the spec.** No options, layers or abstractions an issue didn't ask for. If 200 lines could be 50, write 50.
 - **Surgical.** Touch what the issue's Scope names, plus whatever the change forces (callers, tests, docs describing the changed behaviour).
 - **Tests first** for logic. A bug fix comes with the test that would have caught it.
