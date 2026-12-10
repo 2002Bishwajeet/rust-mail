@@ -10,7 +10,7 @@ Status: accepted (2026-12-10), decided by the spike in #12 (`docs/spikes/html-re
 ## Evidence
 Five corpus newsletters were rendered with both renderers in the reader, and the screenshots were compared (`scripts/ui/reader.txt`). The five are a tables digest, an essay, a receipt with nested tables, release notes with a code block, and a promo with columns and a dark hero. Blitz kept the senders' layouts, colours, tables, buttons and typography. The Markdown fallback kept the text, headings, links and code blocks, and lost the layout.
 
-At 593 px a render takes 6–17 ms in release (one font scan of 30–55 ms per process). A message holds 2–4 MB while open, or 4–11 MB at scale factor 2, which is mostly its pixels. Idle RSS of the real window with a newsletter open went from 214–217 MB to 240–247 MB, mostly Blitz and Stylo code pages. Details and limits: `docs/spikes/html-rendering.md`.
+At 593 px a render takes 6–13 ms in release, up to ~20 ms at scale factor 2, after one font scan of 30–55 ms per process. A message holds 1.5–3.5 MB while open, or 4.5–11 MB at scale factor 2, which is mostly its pixels. Idle RSS of the real window with a newsletter open went from 214–217 MB to 240–247 MB, mostly Blitz and Stylo code pages. Details and limits: `docs/spikes/html-rendering.md`.
 
 ## Rules regardless of option
 Sanitise first. Remote content (images, CSS, fonts, tracking pixels) blocked by default; "load remote content" per message (`i`), reset when another message is opened. No JavaScript, ever.

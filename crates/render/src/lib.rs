@@ -46,11 +46,12 @@ const MAIL_CSS: &str = "body { margin: 0; font-family: sans-serif; } \
     table[align=\"center\" i] { margin-left: auto; margin-right: auto; }";
 static MAIL_SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| UserAgentStylesheet::parse(MAIL_CSS));
 /// Blitz scans the system fonts for every document unless given fonts; clones of one
-/// collection share the scan. Registers Blitz's bullet font as its own default does.
+/// collection share the scan. Unshared, so web fonts a message loads stay in its own clone.
+/// Registers Blitz's bullet font as its own default does.
 static FONTS: LazyLock<Mutex<FontContext>> = LazyLock::new(|| {
     let mut fonts = FontContext {
         collection: Collection::new(CollectionOptions {
-            shared: true,
+            shared: false,
             system_fonts: true,
         }),
         source_cache: SourceCache::new_shared(),

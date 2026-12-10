@@ -2,7 +2,7 @@
 
 Question: can real HTML email be shown well inside GPUI without a webview (ADR-0004)?
 
-Answer: yes. Blitz lays out the sanitised HTML, vello_cpu paints it into images, and the reader shows them with a clickable hotspot over each link. All five corpus newsletters keep their layout, colours, tables, buttons and fonts. A message takes 6–17 ms to render on the G14 and holds 2–4 MB while it is open (4–11 MB at scale factor 2). No Blitz patches were needed. The Markdown fallback is readable but drops the layout, so it stays the fallback, used for "Simplified" and when Blitz fails. ADR-0004 is now accepted on this basis.
+Answer: yes. Blitz lays out the sanitised HTML, vello_cpu paints it into images, and the reader shows them with a clickable hotspot over each link. All five corpus newsletters keep their layout, colours, tables, buttons and fonts. A message takes 6–13 ms to render on the G14 (up to ~20 ms at scale factor 2) and holds 1.5–3.5 MB while it is open (4.5–11 MB at scale factor 2). No Blitz patches were needed. The Markdown fallback is readable but drops the layout, so it stays the fallback, used for "Simplified" and when Blitz fails. ADR-0004 is now accepted on this basis.
 
 Measured on the G14 (Ryzen, 12 threads, 16 GB), Rust 1.100.0, release builds, Mesa lavapipe under Xvfb, as in the #11 spike.
 
@@ -60,19 +60,21 @@ cargo run --release -p mail-render --example measure -- 30-newsletter-receipt.em
 
 | Message | Page (CSS px) | First render | Median | Pixels | RSS held | RSS peak | Markdown |
 |---|---|---|---|---|---|---|---|
-| 01 tables | 593×426 | 6 ms | 6 ms | 1.0 MB | 1.7 MB | 2.1 MB | 0.14 ms |
-| 29 essay | 593×1019 | 33 ms | 13 ms | 2.3 MB | 3.6 MB | 5.1 MB | 0.15 ms |
-| 30 receipt | 593×783 | 13 ms | 13 ms | 1.8 MB | 3.4 MB | 3.9 MB | 0.22 ms |
-| 31 release notes | 593×641 | 32 ms | 12 ms | 1.4 MB | 3.0 MB | 3.7 MB | 0.20 ms |
-| 32 promo | 593×739 | 12 ms | 10 ms | 1.7 MB | 3.2 MB | 3.9 MB | 0.23 ms |
-| 01, scale 2 | 593×423 | 8 ms | 7 ms | 3.8 MB | 4.6 MB | 5.0 MB | |
-| 29, scale 2 | 593×1018 | 20 ms | 17 ms | 9.2 MB | 11.0 MB | 12.7 MB | |
-| 30, scale 2 | 593×782 | 17 ms | 15 ms | 7.1 MB | 8.7 MB | 9.2 MB | |
-| 31, scale 2 | 593×641 | 16 ms | 15 ms | 5.8 MB | 7.5 MB | 8.4 MB | |
-| 32, scale 2 | 593×740 | 14 ms | 12 ms | 6.7 MB | 8.6 MB | 9.4 MB | |
+| 01 tables | 593×426 | 7 ms | 6 ms | 1.0 MB | 1.5 MB | 1.6 MB | 0.16 ms |
+| 29 essay | 593×1019 | 29 ms | 13 ms | 2.3 MB | 3.5 MB | 5.0 MB | 0.16 ms |
+| 30 receipt | 593×783 | 13 ms | 12 ms | 1.8 MB | 3.4 MB | 3.9 MB | 0.24 ms |
+| 31 release notes | 593×641 | 21 ms | 11 ms | 1.4 MB | 2.9 MB | 3.5 MB | 0.19 ms |
+| 32 promo | 593×739 | 12 ms | 10 ms | 1.7 MB | 3.1 MB | 3.9 MB | 0.22 ms |
+| 01, scale 2 | 593×423 | 8 ms | 7 ms | 3.8 MB | 4.5 MB | 5.0 MB | |
+| 29, scale 2 | 593×1018 | 20 ms | 17 ms | 9.2 MB | 10.7 MB | 12.3 MB | |
+| 30, scale 2 | 593×782 | 18 ms | 16–23 ms | 7.1 MB | 8.7 MB | 9.1 MB | |
+| 31, scale 2 | 593×641 | 16 ms | 14 ms | 5.8 MB | 7.6 MB | 8.4 MB | |
+| 32, scale 2 | 593×740 | 18 ms | 13 ms | 6.7 MB | 8.4 MB | 9.2 MB | |
+
+Other agents' builds were running on the machine at the same time, so allow a few milliseconds of noise; three more runs of `30` at scale 2 gave medians of 16–19 ms.
 
 - The first render in a process also scans the system fonts, which takes 30–55 ms once. "First render" above is a message's first render after that. It is higher for `29` and `31` because they are the first to use serif and monospace faces.
-- Before the documents shared one font collection, every render rescanned the fonts and took 40–70 ms (`blitz-dom` builds a new `fontique::Collection` per document unless it is given one). Sharing it cut renders to the times above; Aviary does the same.
+- Before the documents shared one font collection, every render rescanned the fonts and took 40–70 ms (`blitz-dom` builds a new `fontique::Collection` per document unless it is given one). Sharing it cut renders to the times above; Aviary does the same. Each document gets an unshared clone: it shares the scan but not the fonts registered later, so web fonts one message loads don't stay around for the next.
 - What a message holds is its pixels plus about 1.5 MB. The pixels are width × height × 4 × scale². In the app GPUI also keeps a copy in its texture atlas: system memory on lavapipe, VRAM on a real GPU.
 - The Markdown conversion is 100× cheaper than a render, which is why previews and search text should use it.
 
