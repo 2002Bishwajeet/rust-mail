@@ -35,7 +35,20 @@ check() {
 check fmt cargo fmt --all -- --check
 if [ ${#scope[@]} = 0 ]; then echo "SKIP clippy, test (no crate affected)"; else
   check clippy cargo clippy "${scope[@]}" --all-targets --locked -- -D warnings
-  check test cargo nextest run "${scope[@]}" --locked --no-tests=warn
+  # Off CI, skip the GUI crates' tests: linking their debug test binaries swaps a 16 GB machine
+  # until the OOM killer takes the desktop. The PR's CI runs them; clippy still checks them here.
+  tests=("${scope[@]}")
+  if [ -z "${CI:-}" ]; then
+    gui=(app mail-render)
+    if [ "${tests[0]}" = --workspace ]; then for g in "${gui[@]}"; do tests+=(--exclude "$g"); done
+    else
+      kept=(); for ((i = 0; i < ${#tests[@]}; i += 2)); do
+        [[ " ${gui[*]} " = *" ${tests[i+1]} "* ]] || kept+=(-p "${tests[i+1]}")
+      done; tests=("${kept[@]}")
+    fi
+  fi
+  if [ ${#tests[@]} = 0 ]; then echo "SKIP test (GUI crates only; CI runs them)"
+  else check test cargo nextest run "${tests[@]}" --locked --no-tests=warn; fi
 fi
 check deny cargo deny --log-level error check
 check diff-guard scripts/harness/diff-guard.sh
