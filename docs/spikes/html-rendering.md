@@ -36,7 +36,7 @@ Measured on the G14 (Ryzen, 12 threads, 16 GB), Rust 1.100.0, release builds, Me
 | Newsletter | Blitz | Markdown fallback |
 |---|---|---|
 | 01 tables | The grey outer strips, the heading, the two stories side by side, the orange "Read more" button and the small grey footer are all there. The blocked logo leaves an empty box at its `width`/`height`. | The heading, paragraphs and links are kept. The two stories become two paragraphs. |
-| 29 essay | Close to a browser: Georgia falls back to Noto Serif with real bold and italic, the coloured blockquote rule and the `hr` are drawn, and the measure is set by the sender. | All the text, the blockquote and the links. The serif typography and colours are lost. |
+| 29 essay | Close to a browser: Georgia falls back to Noto Serif here, with real bold and italic, the coloured blockquote rule and the `hr` are drawn, and the measure is set by the sender. | All the text, the blockquote and the links. The serif typography and colours are lost. |
 | 30 receipt | The grey frame, the white card with rounded corners, the right-aligned order number, the blue "Track your package" button with its padding, the item table's columns and the totals. Grey squares stand where the product images are blocked. | Readable but long: each table cell becomes its own paragraph ("Item", "Qty", "Price", "Mechanical keyboard", "1", "€129.00", …). |
 | 31 release notes | Looks like the forge's own page: inline code, the grey code block with its indentation, bullets, and the bordered asset table with rounded corners. | Headings, the list and links. The code block is a fenced code block. The asset table becomes one paragraph per cell. |
 | 32 promo | The dark hero with the centred serif headline and the pill-shaped button, then the three product columns. They wrap 2 + 1 at this width because the sanitiser drops the MJML `<style>` media query. | The text and links in order. The hero and columns are gone. |
@@ -132,6 +132,7 @@ To check that switching messages frees the old page, the headless driver went th
 - **Memory for long messages.** Every band is painted up front and kept while the message is open. Aviary paints only the bands near the viewport; that is the next step if long newsletters matter. Pages are capped at 30,000 px.
 - **Dark theme.** Messages are shown on white paper. A message without its own background sits flush against the paper's edge. Adapting colours, as Aviary does, is a design decision for later.
 - **Narrow windows.** DESIGN.md says the reader replaces the list below ~1000 px. That isn't built yet (#11), which is why the 900×700 shots have a 213 px pane.
+- **Remote fetches use a thread per resource.** That is fine for a handful of images. A newsletter with hundreds would want a small pool. Fetched resources aren't kept either: every render with remote content allowed fetches them again, including the one after a resize. They should be cached per message while it is open.
 - **The Markdown fallback flattens data tables** into a paragraph per cell. Joining a row's cells into one line, or emitting GFM tables for small non-layout tables, would read better.
 - Previews and search text should come from `to_markdown` (or `mail_mime::html_to_text`), never from Blitz.
 

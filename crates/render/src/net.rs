@@ -54,7 +54,6 @@ impl NetProvider for RemoteNet {
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         let agent = self.agent.clone();
         let in_flight = Arc::clone(&self.in_flight);
-        // ponytail: a thread per resource; a pool if newsletters with hundreds of images matter.
         std::thread::spawn(move || {
             let body = agent.get(&url).call().and_then(|mut response| {
                 response
