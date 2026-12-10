@@ -611,9 +611,9 @@ fn stored_message(row: &Row) -> rusqlite::Result<StoredMessage> {
     })
 }
 
-const SEEN: u8 = 1;
+pub(crate) const SEEN: u8 = 1;
 const ANSWERED: u8 = 2;
-const FLAGGED: u8 = 4;
+pub(crate) const FLAGGED: u8 = 4;
 const DELETED: u8 = 8;
 const DRAFT: u8 = 16;
 
@@ -652,7 +652,7 @@ fn encode_addresses(list: &[Address]) -> String {
     records.join(&RECORD.to_string())
 }
 
-fn decode_addresses(text: &str) -> Vec<Address> {
+pub(crate) fn decode_addresses(text: &str) -> Vec<Address> {
     text.split(RECORD)
         .filter_map(|record| record.split_once(FIELD))
         .map(|(name, email)| Address {
