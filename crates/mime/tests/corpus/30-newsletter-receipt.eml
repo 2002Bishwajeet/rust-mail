@@ -1,0 +1,102 @@
+Return-Path: <orders@shop.example>
+From: "Northwind Supply" <orders@shop.example>
+To: "Ada Lovelace" <ada@example.org>
+Subject: Your order NW-48213 has shipped
+Date: Mon, 08 Dec 2025 14:12:09 +0100
+Message-ID: <ship-48213.9c1d@shop.example>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="nw-48213"
+
+--nw-48213
+Content-Type: text/plain; charset="us-ascii"
+Content-Transfer-Encoding: 7bit
+
+Your order NW-48213 has shipped.
+
+Track your package: https://shop.example/track/NW-48213
+
+Mechanical keyboard (brown switches)  1  EUR 129.00
+USB-C cable, braided, 2 m             2  EUR  19.80
+Total                                    EUR 148.80
+
+--nw-48213
+Content-Type: text/html; charset="us-ascii"
+Content-Transfer-Encoding: quoted-printable
+
+<html><head><meta http-equiv=3D"Content-Type" content=3D"text/html; charset=
+=3Dus-ascii"></head>
+<body style=3D"margin:0;padding:0;background-color:#eef2f6">
+<table role=3D"presentation" width=3D"100%" bgcolor=3D"#eef2f6" cellpadding=
+=3D"0" cellspacing=3D"0" border=3D"0"><tr><td align=3D"center" style=3D"pad=
+ding:24px 12px">
+<table role=3D"presentation" width=3D"600" cellpadding=3D"0" cellspacing=3D=
+"0" border=3D"0" bgcolor=3D"#ffffff" style=3D"border-radius:8px;font-family=
+:Arial,Helvetica,sans-serif;color:#1a202c">
+<tr><td style=3D"padding:24px 32px;border-bottom:1px solid #e2e8f0">
+<table width=3D"100%" cellpadding=3D"0" cellspacing=3D"0"><tr>
+<td><img src=3D"https://img.shop.example/northwind-logo.png" width=3D"140" =
+height=3D"32" alt=3D"Northwind Supply"></td>
+<td align=3D"right" style=3D"font-size:13px;color:#718096">Order <b>NW-4821=
+3</b></td>
+</tr></table>
+</td></tr>
+<tr><td style=3D"padding:32px 32px 8px">
+<h1 style=3D"margin:0 0 8px;font-size:24px">Your order is on its way</h1>
+<p style=3D"margin:0;font-size:15px;line-height:22px;color:#4a5568">Hi Ada, =
+good news: your parcel left our warehouse today and should arrive <b>Wednes=
+day, 10 December</b>.</p>
+</td></tr>
+<tr><td align=3D"center" style=3D"padding:24px 32px">
+<a href=3D"https://shop.example/track/NW-48213?src=3Demail" style=3D"backgr=
+ound-color:#2b6cb0;border-radius:6px;color:#ffffff;display:inline-block;fo=
+nt-size:15px;font-weight:bold;padding:12px 24px;text-decoration:none">Track=
+ your package</a>
+</td></tr>
+<tr><td style=3D"padding:8px 32px 24px">
+<table width=3D"100%" cellpadding=3D"0" cellspacing=3D"0" style=3D"font-siz=
+e:14px">
+<tr style=3D"color:#718096;font-size:12px;text-transform:uppercase"><td sty=
+le=3D"padding:8px 0;border-bottom:1px solid #e2e8f0" colspan=3D"2">Item</td=
+><td align=3D"center" style=3D"padding:8px 0;border-bottom:1px solid #e2e8f=
+0">Qty</td><td align=3D"right" style=3D"padding:8px 0;border-bottom:1px sol=
+id #e2e8f0">Price</td></tr>
+<tr><td width=3D"64" style=3D"padding:12px 0"><img src=3D"https://img.shop.=
+example/p/kb-brown.jpg" width=3D"48" height=3D"48" alt=3D"" style=3D"border=
+-radius:4px;background:#edf2f7"></td><td style=3D"padding:12px 0">Mechanica=
+l keyboard<br><span style=3D"color:#718096;font-size:12px">Brown switches, =
+ISO layout</span></td><td align=3D"center">1</td><td align=3D"right">&euro;=
+129.00</td></tr>
+<tr><td width=3D"64" style=3D"padding:12px 0;border-bottom:1px solid #e2e8f=
+0"><img src=3D"https://img.shop.example/p/cable-usbc.jpg" width=3D"48" heig=
+ht=3D"48" alt=3D"" style=3D"border-radius:4px;background:#edf2f7"></td><td =
+style=3D"padding:12px 0;border-bottom:1px solid #e2e8f0">USB-C cable, braid=
+ed<br><span style=3D"color:#718096;font-size:12px">2 m, black</span></td><t=
+d align=3D"center" style=3D"border-bottom:1px solid #e2e8f0">2</td><td alig=
+n=3D"right" style=3D"border-bottom:1px solid #e2e8f0">&euro;19.80</td></tr>
+<tr><td colspan=3D"3" align=3D"right" style=3D"padding:12px 16px 4px 0;colo=
+r:#718096">Shipping</td><td align=3D"right" style=3D"padding:12px 0 4px">Fr=
+ee</td></tr>
+<tr><td colspan=3D"3" align=3D"right" style=3D"padding:4px 16px 0 0;font-we=
+ight:bold">Total</td><td align=3D"right" style=3D"padding:4px 0 0;font-weig=
+ht:bold">&euro;148.80</td></tr>
+</table>
+</td></tr>
+<tr><td style=3D"padding:24px 32px;background:#f7fafc;border-radius:0 0 8px=
+ 8px">
+<table width=3D"100%" cellpadding=3D"0" cellspacing=3D"0" style=3D"font-siz=
+e:13px;line-height:19px;color:#4a5568"><tr>
+<td width=3D"50%" valign=3D"top"><b style=3D"color:#1a202c">Shipping to</b>=
+<br>Ada Lovelace<br>Marylebone Road 12<br>London NW1 5LR</td>
+<td width=3D"50%" valign=3D"top"><b style=3D"color:#1a202c">Questions?</b><=
+br>Reply to this email or visit <a href=3D"https://shop.example/help" style=
+=3D"color:#2b6cb0">our help centre</a>.</td>
+</tr></table>
+</td></tr>
+</table>
+<p style=3D"font-family:Arial,sans-serif;font-size:11px;color:#a0aec0;margi=
+n:16px 0 0">Northwind Supply GmbH &middot; Hafenstra&szlig;e 4 &middot; 2045=
+7 Hamburg</p>
+</td></tr></table>
+</body></html>
+
+--nw-48213--

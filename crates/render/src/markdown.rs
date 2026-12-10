@@ -1,0 +1,60 @@
+use htmd::HtmlToMarkdown;
+use htmd::element_handler::{Context, Element, HandlerResult, Handlers};
+
+/// Markdown for the simplified reader: text, headings, lists and links. Images are left out
+/// (remote ones stay blocked), and layout tables become a run of blocks instead of a grid.
+pub fn to_markdown(html: &str) -> String {
+    HtmlToMarkdown::builder()
+        .skip_tags(vec!["img", "head", "style", "script", "title"])
+        .add_handler(
+            vec!["table", "thead", "tbody", "tfoot", "tr", "td", "th", "center"],
+            as_blocks,
+        )
+        .build()
+        .convert(html)
+        .unwrap_or_default()
+}
+
+fn as_blocks(handlers: &dyn Handlers, element: &Element) -> Option<HandlerResult> {
+    let content = handlers.walk_children_content(element.node, Context::BLOCK);
+    let content = content.trim_matches('\n');
+    Some(if content.trim().is_empty() {
+        String::new().into()
+    } else {
+        format!("\n\n{content}\n\n").into()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_headings_and_links() {
+        assert_eq!(
+            to_markdown(r#"<h1>Digest</h1><p>Read <a href="https://example.com/">more</a></p>"#),
+            "# Digest\n\nRead [more](https://example.com/)"
+        );
+    }
+
+    #[test]
+    fn leaves_images_out() {
+        assert_eq!(to_markdown(r#"<p>a<img src="remote:0" alt="logo">b</p>"#), "ab");
+    }
+
+    #[test]
+    fn layout_tables_become_blocks() {
+        assert_eq!(
+            to_markdown("<table><tr><td>Story one</td><td>Story two</td></tr></table>"),
+            "Story one\n\nStory two"
+        );
+    }
+
+    #[test]
+    fn empty_cells_leave_no_blank_lines() {
+        assert_eq!(
+            to_markdown("<table><tr><td></td><td> </td><td>Text</td></tr></table>"),
+            "Text"
+        );
+    }
+}

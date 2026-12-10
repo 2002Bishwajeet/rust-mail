@@ -1,0 +1,88 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/29-newsletter-essay.eml
+---
+from: Slow Reading <slowreading@mail.slow-reading.example>
+to: reader@example.org
+cc: 
+reply-to: 
+subject: On inboxes that don’t shout
+date: 1765092600
+message-id: essay-118.7f3a@mail.slow-reading.example
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- text ---
+On inboxes that don’t shout
+Issue 118 · A 6 minute read
+
+Most mail clients are built like a trading floor: counters, badges, colours.
+This week: what a quiet inbox looks like, and why it reads faster.
+
+Read in the browser: https://slow-reading.example/p/118
+
+--- sanitized html ---
+
+
+
+
+
+
+<div style="max-width:560px;margin:0 auto;padding:32px 20px;font-family:Georgia,'Times New Roman',serif;color:#1f2933">
+<div style="text-align:center;padding-bottom:24px;border-bottom:1px solid #e5e7eb">
+<a href="https://slow-reading.example/?utm_source=email" rel="noopener noreferrer"><img src="remote:0" width="160" height="40" alt="Slow Reading" style="border:0"></a>
+</div>
+<h1 style="font-size:32px;line-height:1.2;margin:28px 0 8px;font-weight:700">On inboxes that don’t shout</h1>
+<h3 style="font-size:18px;font-weight:400;color:#52606d;margin:0 0 20px">Counters, badges and colour floods make mail feel urgent. Most of it isn’t.</h3>
+<p style="font-family:-apple-system,Helvetica,Arial,sans-serif;font-size:13px;color:#7b8794;margin:0 0 28px">Issue 118 · Mara Lindqvist · 6 minute read</p>
+<div style="font-size:18px;line-height:1.6">
+<p>Most mail clients are built like a trading floor. Every pane has a counter, every row has a badge, and the one message that matters arrives looking exactly like the forty that don’t.</p>
+<p>A quiet inbox does three things differently. It shows <strong>weight instead of colour</strong> for what’s unread. It keeps the reading column to about seventy characters. And it never moves a row while you’re looking at it.</p>
+<blockquote style="margin:24px 0;padding:4px 0 4px 20px;border-left:3px solid #c2410c;color:#3e4c59;font-style:italic">“The fastest interface is the one that doesn’t ask you to look at it twice.”</blockquote>
+<p>None of this is new. Print designers settled most of it a century ago: generous margins, one typeface for reading, one accent. What’s new is that we stopped doing it on screens.</p>
+<p>Next week: <a href="https://slow-reading.example/p/119?utm_source=email" rel="noopener noreferrer">why keyboard shortcuts should be visible</a>, and a reader question about threading.</p>
+</div>
+<table cellpadding="0" cellspacing="0" border="0" style="margin:32px auto"><tbody><tr><td style="background:#c2410c;border-radius:6px">
+<a href="https://slow-reading.example/subscribe?utm_source=email" style="display:inline-block;padding:12px 28px;font-family:Helvetica,Arial,sans-serif;font-size:16px;font-weight:600;color:#ffffff;text-decoration:none" rel="noopener noreferrer">Subscribe for free</a>
+</td></tr></tbody></table>
+<p style="font-family:Helvetica,Arial,sans-serif;font-size:12px;line-height:1.5;color:#9aa5b1;text-align:center;border-top:1px solid #e5e7eb;padding-top:20px">Slow Reading · 12 Quiet Lane · Uppsala, Sweden<br>
+You signed up at slow-reading.example. <a href="https://slow-reading.example/unsubscribe?t=a1b2" style="color:#9aa5b1" rel="noopener noreferrer">Unsubscribe</a> · <a href="https://slow-reading.example/p/118" style="color:#9aa5b1" rel="noopener noreferrer">View in browser</a></p>
+</div>
+<img src="remote:1" width="1" height="1" alt="">
+
+
+--- remote resources ---
+  remote:0 = https://cdn.slow-reading.example/logo-wordmark.png
+  remote:1 = https://open.slow-reading.example/o.gif?t=a1b2&p=118
+--- html as text ---
+[[Slow Reading]]
+
+# On inboxes that don’t shout
+
+### Counters, badges and colour floods make mail feel urgent. Most of it isn’t.
+
+Issue 118 · Mara Lindqvist · 6 minute read
+
+Most mail clients are built like a trading floor. Every pane has a counter,
+every row has a badge, and the one message that matters arrives looking exactly
+like the forty that don’t.
+
+A quiet inbox does three things differently. It shows weight instead of colour
+for what’s unread. It keeps the reading column to about seventy characters. And
+it never moves a row while you’re looking at it.
+
+> “The fastest interface is the one that doesn’t ask you to look at it twice.”
+
+None of this is new. Print designers settled most of it a century ago: generous
+margins, one typeface for reading, one accent. What’s new is that we stopped
+doing it on screens.
+
+Next week: [why keyboard shortcuts should be visible], and a reader question
+about threading.
+
+[Subscribe for free]
+
+Slow Reading · 12 Quiet Lane · Uppsala, Sweden
+You signed up at slow-reading.example. [Unsubscribe] · [View in browser]
