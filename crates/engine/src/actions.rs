@@ -57,9 +57,9 @@ pub struct Replay {
 }
 
 /// Makes the actions queued for `account` on the server, oldest first, dequeuing each once
-/// made. Stops at the first `Network` or `Auth` error, or store error. An action the server
-/// refuses is dropped and reported, and its mailbox is fully compared on the next sync, since
-/// the store already shows the action as made.
+/// made. Stops at the first `Network`, `Auth`, `Busy` or `TooManyConnections` error, or store
+/// error. An action the server refuses is dropped and reported, and its mailbox is fully
+/// compared on the next sync, since the store already shows the action as made.
 ///
 /// Two replays of one account at once would both make its oldest action, so only one task may
 /// call this. [`watch_inbox`](crate::watch_inbox) replays whenever it is woken: an app running
@@ -79,7 +79,7 @@ async fn replay_into(
     while let Some((id, action)) = store.next_action(account)? {
         let saved = match perform(imap, &action).await {
             Ok(saved) => saved,
-            Err(error @ (Error::Network(_) | Error::Auth(_))) => return Err(error),
+            Err(error) if error.ends_session() => return Err(error),
             Err(error) => {
                 if let Action::Flag { messages, .. }
                 | Action::Move { messages, .. }

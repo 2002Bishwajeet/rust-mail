@@ -2,19 +2,17 @@ use std::convert::Infallible;
 use std::future::poll_fn;
 use std::pin::pin;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{
-    AccountId, Action, Error, FlagUpdate, ImapSession, Mailbox, MailboxId, MailboxRole, MessageId,
-    MessageSummary, Result, SavedDraft, SyncState, Uid, UidRange, replay,
+    AccountId, Action, Check, Error, FlagUpdate, ImapSession, Mailbox, MailboxId, MailboxRole, MessageId,
+    MessageSummary, Pacing, Result, SavedDraft, SyncState, Uid, UidRange, replay,
 };
 
 const UIDS_PER_FETCH: usize = 200;
 const BODY_CHUNK: u32 = 1024 * 1024;
 /// Under the 29 minutes after which RFC 2177 lets a server log out an idle client.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(25 * 60);
-const FIRST_RETRY: Duration = Duration::from_secs(1);
-const LAST_RETRY: Duration = Duration::from_secs(5 * 60);
 const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const INBOX: &str = "INBOX";
 
@@ -92,7 +90,7 @@ pub enum SyncEvent {
 /// lists. After the first sync only changes are fetched: with CONDSTORE/QRESYNC (RFC 7162) when
 /// the server has them, else by comparing UIDs and flags. A mailbox that can't be selected,
 /// such as a `\Noselect` parent, is skipped; one that fails otherwise is reported as
-/// [`SyncEvent::Failed`]. Only a lost connection or a refused login stops the sync.
+/// [`SyncEvent::Failed`]. Only a lost connection, a refused login or a busy server stops the sync.
 pub async fn sync_account(
     imap: &mut impl ImapSession,
     store: &mut impl LocalStore,
@@ -124,7 +122,7 @@ pub async fn sync_account(
 
 fn report_failure(result: Result<()>, mailbox: String, on_event: &mut impl FnMut(SyncEvent)) -> Result<()> {
     match result {
-        Err(error @ (Error::Network(_) | Error::Auth(_))) => Err(error),
+        Err(error) if error.ends_session() => Err(error),
         Ok(()) | Err(Error::NotFound(_)) => Ok(()),
         Err(error) => {
             on_event(SyncEvent::Failed { mailbox, error });
@@ -303,13 +301,15 @@ pub async fn fetch_body(
 /// changes or the future from `wake` completes. Queue an action, then wake the watcher, e.g. with
 /// a `tokio::sync::Notify` and `|| notify.notified()`.
 ///
-/// A failed connection is retried after a pause that doubles from 1 s to 5 min, and starts
-/// again from 1 s once IDLE or a poll has run. Returns only when the server refuses the login:
-/// retrying a refused password risks a lockout.
+/// A failed connection is retried after the pause `pacing` sets for the failure, and pauses
+/// start over once IDLE or a poll has run. Returns only when the server refuses the login, with
+/// [`Pacing::needs_password`] on: retrying a refused password risks a lockout. Called again, it
+/// first waits out the pause `pacing` still holds.
 pub async fn watch_inbox<S, C, Z, W>(
     mut connect: impl FnMut() -> C,
     mut sleep: impl FnMut(Duration) -> Z,
     mut wake: impl FnMut() -> W,
+    pacing: &mut Pacing,
     store: &mut impl LocalStore,
     account: AccountId,
     mut on_event: impl FnMut(SyncEvent),
@@ -320,7 +320,9 @@ where
     Z: Future<Output = ()>,
     W: Future<Output = ()> + Send,
 {
-    let mut retry = None;
+    if let Some(pause) = pacing.wait(Instant::now(), Check::Background) {
+        sleep(pause).await;
+    }
     loop {
         let error = match connect().await {
             Ok(mut imap) => {
@@ -328,21 +330,20 @@ where
                     &mut imap,
                     &mut sleep,
                     &mut wake,
+                    pacing,
                     store,
                     account,
                     &mut on_event,
-                    &mut retry,
                 )
                 .await;
                 error
             }
             Err(error) => error,
         };
+        let after = pacing.failed(&error, Instant::now());
         if matches!(error, Error::Auth(_)) {
             return error;
         }
-        let after = retry.map_or(FIRST_RETRY, |last: Duration| (last * 2).min(LAST_RETRY));
-        retry = Some(after);
         on_event(SyncEvent::Retrying { after, error });
         sleep(after).await;
     }
@@ -352,10 +353,10 @@ async fn watch<Z, W>(
     imap: &mut impl ImapSession,
     sleep: &mut impl FnMut(Duration) -> Z,
     wake: &mut impl FnMut() -> W,
+    pacing: &mut Pacing,
     store: &mut impl LocalStore,
     account: AccountId,
     on_event: &mut impl FnMut(SyncEvent),
-    retry: &mut Option<Duration>,
 ) -> Result<Infallible>
 where
     Z: Future<Output = ()>,
@@ -375,7 +376,7 @@ where
         } else {
             first_of(sleep(POLL_INTERVAL), wake()).await;
         }
-        *retry = None;
+        pacing.succeeded();
     }
 }
 

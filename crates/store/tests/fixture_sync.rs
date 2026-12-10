@@ -9,8 +9,8 @@ use std::time::Duration;
 use common::{key, open};
 use engine::{
     AccountId, Action, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxId, MailboxRole,
-    MessageSummary, Messages, ModSeq, Result, StoreMode, SyncEvent, SyncState, Uid, UidRange, UidValidity,
-    fetch_body, sync_account, watch_inbox,
+    MessageSummary, Messages, ModSeq, Pacing, Result, StoreMode, SyncEvent, SyncState, Uid, UidRange,
+    UidValidity, fetch_body, sync_account, watch_inbox,
 };
 use fixture::{ALICE, Account, BOB};
 use imap::Session;
@@ -122,10 +122,12 @@ async fn watching(
 ) {
     let (sender, mut events) = unbounded_channel();
     let wake = Notify::new();
+    let mut pacing = Pacing::default();
     let watcher = watch_inbox(
         || login(account),
         tokio::time::sleep,
         || wake.notified(),
+        &mut pacing,
         store,
         ACCOUNT,
         move |event| drop(sender.send(event)),
@@ -494,9 +496,14 @@ async fn watcher_reconnects_with_backoff_when_the_server_comes_back() {
         .await;
     })
     .await;
+    let jittered = |pause: Duration, base: u128| (base * 1000..=base * 1250).contains(&pause.as_millis());
     assert_eq!(
-        (pauses, uids(&store, "INBOX")),
-        (vec![Duration::from_secs(1), Duration::from_secs(2)], vec![1])
+        (
+            jittered(pauses[0], 1) && jittered(pauses[1], 2),
+            uids(&store, "INBOX")
+        ),
+        (true, vec![1]),
+        "{pauses:?}"
     );
 }
 

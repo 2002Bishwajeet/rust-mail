@@ -9,14 +9,16 @@ use std::time::Duration;
 use common::{key, open};
 use engine::testing::{FakeServer, FakeSession};
 use engine::{
-    AccountId, Action, Error, Flags, ImapSession, MailboxId, MailboxRole, MessageId, Messages, Replay,
-    SavedDraft, StoreMode, SyncEvent, Uid, UidRange, UidValidity, fetch_body, replay, save_draft,
+    AccountId, Action, Error, Flags, ImapSession, MailboxId, MailboxRole, MessageId, Messages, Pacing,
+    Replay, SavedDraft, StoreMode, SyncEvent, Uid, UidRange, UidValidity, fetch_body, replay, save_draft,
     sync_account, watch_inbox,
 };
 use mail_store::{Store, StoredMessage};
 use tokio::sync::Notify;
 
 const ACCOUNT: AccountId = AccountId(1);
+const SECOND: Duration = Duration::from_secs(1);
+const MINUTE: Duration = Duration::from_secs(60);
 
 fn uid(n: u32) -> Uid {
     Uid::new(n).unwrap()
@@ -647,32 +649,111 @@ async fn message_of_a_refused_move_returns_with_its_body_on_the_next_sync() {
     );
 }
 
-#[tokio::test]
-async fn watcher_retries_after_pauses_that_double_up_to_five_minutes() {
+/// Each pause lies between its base and the quarter more that pacing may add.
+fn jittered(pauses: &[Duration], bases: &[Duration]) -> bool {
+    pauses.len() == bases.len()
+        && pauses
+            .iter()
+            .zip(bases)
+            .all(|(pause, base)| pause >= base && *pause <= base.mul_f64(1.25))
+}
+
+/// Runs a watcher whose sign-ins the fake server refuses with `failures` in turn, then with a
+/// wrong password, which stops it. Returns that error and the pauses it made.
+async fn watch_refused(failures: &[Error], pacing: &mut Pacing) -> (Error, Vec<Duration>) {
+    let server = server();
     let mut store = open().store;
     let mut attempts = 0;
     let connect = || {
+        if let Some(error) = failures.get(attempts) {
+            server.fail_next("login", error.clone());
+        }
         attempts += 1;
-        let error = match attempts {
-            1..=11 => Error::Network("connection refused".into()),
-            _ => Error::Auth("invalid credentials".into()),
-        };
-        ready(Err::<FakeSession, _>(error))
+        connection(server.clone(), attempts, failures.len())
     };
     let mut pauses = Vec::new();
     let sleep = |pause| {
         pauses.push(pause);
         ready(())
     };
-    let stopped = watch_inbox(connect, sleep, pending, &mut store, ACCOUNT, drop).await;
-    let seconds: Vec<u64> = pauses.iter().map(Duration::as_secs).collect();
-    assert_eq!(
-        (stopped, seconds),
-        (
-            Error::Auth("invalid credentials".into()),
-            vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]
-        )
+    let stopped = watch_inbox(connect, sleep, pending, pacing, &mut store, ACCOUNT, drop).await;
+    (stopped, pauses)
+}
+
+#[tokio::test]
+async fn watcher_retries_a_lost_network_after_pauses_that_double_up_to_five_minutes() {
+    let failures = vec![Error::Network("connection refused".into()); 11];
+    let (_, pauses) = watch_refused(&failures, &mut Pacing::default()).await;
+    let bases = [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300].map(|s| s * SECOND);
+    assert!(jittered(&pauses, &bases), "{pauses:?}");
+}
+
+#[tokio::test]
+async fn watcher_leaves_a_busy_server_alone_from_one_minute_to_one_hour() {
+    let busy = Error::Busy {
+        reason: "NO [UNAVAILABLE] try later".into(),
+        wait: None,
+    };
+    let (_, pauses) = watch_refused(&vec![busy; 8], &mut Pacing::default()).await;
+    let bases = [1, 2, 4, 8, 16, 32, 60, 60].map(|m| m * MINUTE);
+    assert!(jittered(&pauses, &bases), "{pauses:?}");
+}
+
+#[tokio::test]
+async fn watcher_waits_as_long_as_the_server_says() {
+    let throttled = Error::Busy {
+        reason: "NO Request is throttled. Suggested Backoff Time: 1800000 milliseconds".into(),
+        wait: Some(30 * MINUTE),
+    };
+    let (_, pauses) = watch_refused(&[throttled], &mut Pacing::default()).await;
+    assert!(
+        pauses.len() == 1 && (30 * MINUTE..=33 * MINUTE).contains(&pauses[0]),
+        "{pauses:?}"
     );
+}
+
+#[tokio::test]
+async fn watcher_turned_away_for_too_many_connections_waits_and_opens_fewer() {
+    let mut pacing = Pacing::default();
+    let too_many = Error::TooManyConnections("NO Too many simultaneous connections".into());
+    let (_, pauses) = watch_refused(&[too_many.clone(), too_many], &mut pacing).await;
+    assert!(jittered(&pauses, &[MINUTE, 2 * MINUTE]), "{pauses:?}");
+    assert_eq!(pacing.connections(), 3);
+}
+
+#[tokio::test]
+async fn watcher_stops_on_a_refused_password_and_asks_for_it() {
+    let mut pacing = Pacing::default();
+    let (stopped, pauses) = watch_refused(&[], &mut pacing).await;
+    assert_eq!(
+        (stopped, pauses, pacing.needs_password()),
+        (Error::Auth("stop the test".into()), vec![], true)
+    );
+}
+
+#[tokio::test]
+async fn refused_password_is_tried_again_after_five_minutes_then_ten() {
+    let mut pacing = Pacing::default();
+    let mut pauses = Vec::new();
+    for _ in 0..3 {
+        pauses.extend(watch_refused(&[], &mut pacing).await.1);
+    }
+    let bases = [5 * MINUTE, 10 * MINUTE];
+    let started_late_by_at_most_a_second = pauses.len() == 2
+        && pauses
+            .iter()
+            .zip(bases)
+            .all(|(pause, base)| (base - SECOND..=base.mul_f64(1.25)).contains(pause));
+    assert!(started_late_by_at_most_a_second, "{pauses:?}");
+}
+
+#[tokio::test]
+async fn new_password_is_tried_at_once() {
+    let mut pacing = Pacing::default();
+    watch_refused(&[], &mut pacing).await;
+    pacing.password_changed();
+    let (_, pauses) = watch_refused(&[], &mut pacing).await;
+    assert_eq!(pauses, []);
 }
 
 #[tokio::test]
@@ -695,7 +776,16 @@ async fn watcher_syncs_the_inbox_when_idle_reports_a_change() {
             }
         }
     };
-    watch_inbox(connect, |_| ready(()), pending, &mut store, ACCOUNT, on_event).await;
+    watch_inbox(
+        connect,
+        |_| ready(()),
+        pending,
+        &mut Pacing::default(),
+        &mut store,
+        ACCOUNT,
+        on_event,
+    )
+    .await;
     assert_eq!((watching, uids(&store, "INBOX")), (2, vec![1, 2]));
 }
 
@@ -722,8 +812,17 @@ async fn watcher_backoff_grows_until_idle_has_run() {
         pauses.push(pause);
         ready(())
     };
-    watch_inbox(connect, sleep, pending, &mut store, ACCOUNT, on_event).await;
-    assert_eq!(pauses, [1, 2, 1].map(Duration::from_secs));
+    watch_inbox(
+        connect,
+        sleep,
+        pending,
+        &mut Pacing::default(),
+        &mut store,
+        ACCOUNT,
+        on_event,
+    )
+    .await;
+    assert!(jittered(&pauses, &[SECOND, 2 * SECOND, SECOND]), "{pauses:?}");
 }
 
 #[tokio::test]
@@ -747,11 +846,24 @@ async fn watcher_polls_the_inbox_on_a_server_without_idle() {
         }
         ready(())
     };
-    watch_inbox(connect, sleep, pending, &mut store, ACCOUNT, drop).await;
+    watch_inbox(
+        connect,
+        sleep,
+        pending,
+        &mut Pacing::default(),
+        &mut store,
+        ACCOUNT,
+        drop,
+    )
+    .await;
     let poll = Duration::from_secs(5 * 60);
     assert_eq!(
-        (pauses, uids(&store, "INBOX")),
-        (vec![poll, poll, Duration::from_secs(1)], vec![1, 2])
+        (
+            &pauses[..2],
+            jittered(&pauses[2..], &[SECOND]),
+            uids(&store, "INBOX")
+        ),
+        (&[poll, poll][..], true, vec![1, 2])
     );
 }
 
@@ -773,7 +885,16 @@ async fn watcher_keeps_watching_when_one_mailbox_fails() {
         }
         events.push(event);
     };
-    watch_inbox(connect, |_| ready(()), pending, &mut store, ACCOUNT, on_event).await;
+    watch_inbox(
+        connect,
+        |_| ready(()),
+        pending,
+        &mut Pacing::default(),
+        &mut store,
+        ACCOUNT,
+        on_event,
+    )
+    .await;
     let failed = SyncEvent::Failed {
         mailbox: "Archive".into(),
         error: broken,
@@ -812,7 +933,16 @@ async fn watcher_replays_the_queue_once_back_online() {
         SyncEvent::Progress { mailbox, .. } => progress.push(mailbox),
         _ => {}
     };
-    watch_inbox(connect, |_| ready(()), pending, &mut store, ACCOUNT, on_event).await;
+    watch_inbox(
+        connect,
+        |_| ready(()),
+        pending,
+        &mut Pacing::default(),
+        &mut store,
+        ACCOUNT,
+        on_event,
+    )
+    .await;
     assert_eq!(
         (
             on_server(&server, "INBOX").await,
@@ -851,7 +981,16 @@ async fn watcher_reports_refused_actions() {
         }
         events.push(event);
     };
-    watch_inbox(connect, |_| ready(()), pending, &mut store, ACCOUNT, on_event).await;
+    watch_inbox(
+        connect,
+        |_| ready(()),
+        pending,
+        &mut Pacing::default(),
+        &mut store,
+        ACCOUNT,
+        on_event,
+    )
+    .await;
     let refused = SyncEvent::Refused {
         action: archive(&[1]),
         error: refusal(),
@@ -935,7 +1074,16 @@ async fn watcher_replays_a_move_queued_while_it_watches() {
             }
         }
     };
-    watch_inbox(connect, |_| ready(()), pending, &mut store, ACCOUNT, on_event).await;
+    watch_inbox(
+        connect,
+        |_| ready(()),
+        pending,
+        &mut Pacing::default(),
+        &mut store,
+        ACCOUNT,
+        on_event,
+    )
+    .await;
     assert_eq!(
         (
             on_server(&server, "Archive").await.len(),
@@ -981,6 +1129,7 @@ async fn woken_watcher_replays_without_waiting_for_the_next_poll() {
         connect,
         sleep,
         || queued.notified(),
+        &mut Pacing::default(),
         &mut store,
         ACCOUNT,
         on_event,

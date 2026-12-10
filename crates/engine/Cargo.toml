@@ -9,6 +9,7 @@ publish.workspace = true
 testing = []
 
 [dependencies]
+fastrand = "2"
 thiserror = "2"
 
 [dev-dependencies]

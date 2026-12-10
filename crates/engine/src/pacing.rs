@@ -1,0 +1,447 @@
+use std::time::{Duration, Instant};
+
+use crate::Error;
+
+const NETWORK: Backoff = Backoff::new(1, 5 * 60);
+const BUSY: Backoff = Backoff::new(60, 60 * 60);
+const AUTH: Backoff = Backoff::new(5 * 60, 5 * 60 * 60);
+/// Longer than any suspension a server names in practice; a larger figure is a server bug.
+const LONGEST_NAMED_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_CONNECTIONS: u8 = 5;
+
+/// When an account may next talk to a server, so that failures never hammer the server or get
+/// the account locked. Keep one per account and server (IMAP, POP3 or SMTP), report every
+/// connection's failures and successes to it, and ask [`Pacing::wait`] before connecting.
+///
+/// Each kind of failure backs off on its own, doubling from its first pause to its last, and
+/// every pause gets up to a quarter more at random so accounts on one server don't align:
+/// - network failures and unexplained errors: 1 s to 5 min;
+/// - a busy server that names no wait, and too many connections: 1 min to 1 h;
+/// - a refused password: 5 min to 5 h, and [`Pacing::needs_password`] turns on;
+/// - a wait the server names: that wait, plus up to a tenth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pacing {
+    streak: Option<(Class, u32)>,
+    hold: Option<Hold>,
+    needs_password: bool,
+    connections: u8,
+}
+
+/// Who wants to talk to the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// Sync on its own: waits out every pause.
+    Background,
+    /// The user asked to check now: skips a backoff, but not a wait the server named or the
+    /// pause after a refused password.
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Network,
+    Busy,
+    Auth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hold {
+    until: Instant,
+    binds_manual: bool,
+}
+
+struct Backoff {
+    first: Duration,
+    last: Duration,
+}
+
+impl Backoff {
+    const fn new(first_secs: u64, last_secs: u64) -> Self {
+        Self {
+            first: Duration::from_secs(first_secs),
+            last: Duration::from_secs(last_secs),
+        }
+    }
+
+    fn after(&self, failures: u32) -> Duration {
+        self.first.saturating_mul(1 << failures.min(31)).min(self.last)
+    }
+}
+
+impl Default for Pacing {
+    fn default() -> Self {
+        Self {
+            streak: None,
+            hold: None,
+            needs_password: false,
+            connections: MAX_CONNECTIONS,
+        }
+    }
+}
+
+impl Pacing {
+    /// Records that talking to the server failed with `error` at `now`, and returns how long
+    /// the account must now wait.
+    pub fn failed(&mut self, error: &Error, now: Instant) -> Duration {
+        let (class, backoff) = match error {
+            Error::Auth(_) => (Class::Auth, AUTH),
+            Error::Busy { .. } | Error::TooManyConnections(_) => (Class::Busy, BUSY),
+            _ => (Class::Network, NETWORK),
+        };
+        let failures = match self.streak {
+            Some((last, failures)) if last == class => failures + 1,
+            _ => 0,
+        };
+        self.streak = Some((class, failures));
+        let pause = match error {
+            Error::Busy { wait: Some(wait), .. } => spread((*wait).min(LONGEST_NAMED_WAIT), 0.1),
+            _ => spread(backoff.after(failures), 0.25),
+        };
+        if let Error::TooManyConnections(_) = error {
+            self.connections = self.connections.saturating_sub(1).max(1);
+        }
+        self.needs_password |= class == Class::Auth;
+        let binds_manual = matches!(error, Error::Auth(_) | Error::Busy { wait: Some(_), .. });
+        self.hold = Some(Hold {
+            until: now + pause,
+            binds_manual,
+        });
+        pause
+    }
+
+    /// Records that the server was reached and served a request: pauses start over.
+    pub fn succeeded(&mut self) {
+        *self = Self {
+            connections: self.connections,
+            ..Self::default()
+        };
+    }
+
+    /// Records that the user entered a new password: the next sign-in may go at once.
+    pub fn password_changed(&mut self) {
+        if self.needs_password {
+            self.succeeded();
+        }
+    }
+
+    /// How long a `check` must still wait at `now`; `None` when it may talk to the server.
+    pub fn wait(&self, now: Instant, check: Check) -> Option<Duration> {
+        let hold = self
+            .hold
+            .filter(|h| check == Check::Background || h.binds_manual)?;
+        hold.until
+            .checked_duration_since(now)
+            .filter(|left| !left.is_zero())
+    }
+
+    /// The server refused the password: ask the user to enter it again.
+    pub fn needs_password(&self) -> bool {
+        self.needs_password
+    }
+
+    /// How many connections the account may hold open to the server at once: 5, one fewer after
+    /// each refusal for too many connections, and never fewer than 1.
+    pub fn connections(&self) -> u8 {
+        self.connections
+    }
+}
+
+fn spread(pause: Duration, at_most: f64) -> Duration {
+    pause.mul_f64(1.0 + fastrand::f64() * at_most)
+}
+
+/// Reads a server's refusal as a request to come back later, when it is one: an RFC 5530
+/// `UNAVAILABLE`, `LIMIT` or `INUSE` code, an RFC 2449/3206 POP3 `IN-USE`, `LOGIN-DELAY` or
+/// `SYS/TEMP` code, a connection limit in words, or Exchange's "Suggested Backoff Time: N
+/// milliseconds". Protocol crates call it on a refused sign-in before deciding the password
+/// was wrong.
+pub fn server_busy(reply: &str) -> Option<Error> {
+    const CONNECTION_LIMITS: [&str; 5] = [
+        "too many connections",
+        "too many simultaneous",
+        "too many concurrent",
+        "maximum number of connections",
+        "connection limit",
+    ];
+    const TRY_LATER: [&str; 6] = [
+        "[unavailable]",
+        "[limit]",
+        "[inuse]",
+        "[in-use]",
+        "[login-delay]",
+        "[sys/temp]",
+    ];
+    let lower = reply.to_ascii_lowercase();
+    if CONNECTION_LIMITS.iter().any(|words| lower.contains(words)) {
+        return Some(Error::TooManyConnections(reply.to_owned()));
+    }
+    let wait = suggested_backoff(&lower);
+    (wait.is_some() || TRY_LATER.iter().any(|code| lower.contains(code))).then(|| Error::Busy {
+        reason: reply.to_owned(),
+        wait,
+    })
+}
+
+fn suggested_backoff(lower: &str) -> Option<Duration> {
+    let rest = lower.split_once("suggested backoff time:")?.1.trim_start();
+    let digits = &rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())];
+    if !rest[digits.len()..].trim_start().starts_with("millisecond") {
+        return None;
+    }
+    digits.parse().ok().map(Duration::from_millis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECOND: Duration = Duration::from_secs(1);
+    const MINUTE: Duration = Duration::from_secs(60);
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    fn network() -> Error {
+        Error::Network("connection refused".into())
+    }
+
+    fn auth() -> Error {
+        Error::Auth("NO [AUTHENTICATIONFAILED] invalid credentials".into())
+    }
+
+    fn busy(wait: Option<Duration>) -> Error {
+        Error::Busy {
+            reason: "NO [UNAVAILABLE] try later".into(),
+            wait,
+        }
+    }
+
+    fn too_many() -> Error {
+        Error::TooManyConnections("NO too many connections".into())
+    }
+
+    fn pauses(error: &Error, failures: usize) -> Vec<Duration> {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        (0..failures).map(|_| pacing.failed(error, now)).collect()
+    }
+
+    /// Each pause lies between its base and a `spread` more, as jitter allows.
+    fn within(pauses: &[Duration], bases: &[Duration], spread: f64) -> bool {
+        pauses.len() == bases.len()
+            && pauses
+                .iter()
+                .zip(bases)
+                .all(|(pause, base)| pause >= base && *pause <= base.mul_f64(1.0 + spread))
+    }
+
+    #[test]
+    fn network_failures_back_off_from_one_second_to_five_minutes() {
+        let bases = [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300].map(|s| s * SECOND);
+        let pauses = pauses(&network(), bases.len());
+        assert!(within(&pauses, &bases, 0.25), "{pauses:?}");
+    }
+
+    #[test]
+    fn unexplained_errors_back_off_like_network_failures() {
+        let pauses = pauses(&Error::Protocol("unexpected reply".into()), 3);
+        assert!(
+            within(&pauses, &[1, 2, 4].map(|s| s * SECOND), 0.25),
+            "{pauses:?}"
+        );
+    }
+
+    #[test]
+    fn a_busy_server_is_left_alone_from_one_minute_to_one_hour() {
+        let bases = [1, 2, 4, 8, 16, 32, 60, 60].map(|m| m * MINUTE);
+        let pauses = pauses(&busy(None), bases.len());
+        assert!(within(&pauses, &bases, 0.25), "{pauses:?}");
+    }
+
+    #[test]
+    fn a_named_wait_is_honoured_with_a_little_jitter() {
+        let pauses = pauses(&busy(Some(30 * MINUTE)), 2);
+        assert!(within(&pauses, &[30 * MINUTE; 2], 0.1), "{pauses:?}");
+    }
+
+    #[test]
+    fn a_named_wait_stops_at_a_day() {
+        let pauses = pauses(&busy(Some(1000 * HOUR)), 1);
+        assert!(within(&pauses, &[24 * HOUR], 0.1), "{pauses:?}");
+    }
+
+    #[test]
+    fn refused_passwords_back_off_from_five_minutes_to_five_hours() {
+        let bases = [5, 10, 20, 40, 80, 160, 300, 300].map(|m| m * MINUTE);
+        let pauses = pauses(&auth(), bases.len());
+        assert!(within(&pauses, &bases, 0.25), "{pauses:?}");
+    }
+
+    #[test]
+    fn a_refused_password_asks_for_it_again() {
+        let mut pacing = Pacing::default();
+        pacing.failed(&auth(), Instant::now());
+        assert!(pacing.needs_password());
+    }
+
+    #[test]
+    fn too_many_connections_waits_like_a_busy_server() {
+        let pauses = pauses(&too_many(), 2);
+        assert!(within(&pauses, &[MINUTE, 2 * MINUTE], 0.25), "{pauses:?}");
+    }
+
+    #[test]
+    fn too_many_connections_takes_one_connection_away_down_to_one() {
+        let mut pacing = Pacing::default();
+        let mut budgets = vec![pacing.connections()];
+        for _ in 0..5 {
+            pacing.failed(&too_many(), Instant::now());
+            budgets.push(pacing.connections());
+        }
+        pacing.succeeded();
+        budgets.push(pacing.connections());
+        assert_eq!(budgets, [5, 4, 3, 2, 1, 1, 1]);
+    }
+
+    #[test]
+    fn jitter_keeps_accounts_from_retrying_together() {
+        let firsts: Vec<Duration> = (0..20).map(|_| pauses(&network(), 1)[0]).collect();
+        assert!(firsts.iter().any(|pause| *pause != firsts[0]), "{firsts:?}");
+    }
+
+    #[test]
+    fn another_kind_of_failure_starts_its_own_backoff() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        for _ in 0..4 {
+            pacing.failed(&network(), now);
+        }
+        let pause = pacing.failed(&busy(None), now);
+        assert!(within(&[pause], &[MINUTE], 0.25), "{pause:?}");
+    }
+
+    #[test]
+    fn success_starts_the_backoff_over() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        for _ in 0..4 {
+            pacing.failed(&network(), now);
+        }
+        pacing.succeeded();
+        let pause = pacing.failed(&network(), now);
+        assert!(within(&[pause], &[SECOND], 0.25), "{pause:?}");
+    }
+
+    #[test]
+    fn a_background_check_waits_out_the_pause() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        let pause = pacing.failed(&network(), now);
+        let waits = [now, now + pause / 2, now + pause].map(|at| pacing.wait(at, Check::Background));
+        assert_eq!(waits, [Some(pause), Some(pause - pause / 2), None]);
+    }
+
+    #[test]
+    fn a_fresh_account_may_connect_at_once() {
+        assert_eq!(Pacing::default().wait(Instant::now(), Check::Background), None);
+    }
+
+    #[test]
+    fn a_manual_check_skips_a_backoff() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        pacing.failed(&network(), now);
+        pacing.failed(&busy(None), now);
+        assert_eq!(pacing.wait(now, Check::Manual), None);
+    }
+
+    #[test]
+    fn a_manual_check_respects_a_wait_the_server_named() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        let pause = pacing.failed(&busy(Some(10 * MINUTE)), now);
+        assert_eq!(pacing.wait(now + MINUTE, Check::Manual), Some(pause - MINUTE));
+    }
+
+    #[test]
+    fn a_manual_check_does_not_retry_a_refused_password() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        let pause = pacing.failed(&auth(), now);
+        assert_eq!(pacing.wait(now, Check::Manual), Some(pause));
+    }
+
+    #[test]
+    fn a_new_password_may_be_tried_at_once() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        pacing.failed(&auth(), now);
+        pacing.password_changed();
+        assert_eq!(
+            (pacing.wait(now, Check::Background), pacing.needs_password()),
+            (None, false)
+        );
+    }
+
+    #[test]
+    fn a_new_password_does_not_cut_a_named_wait_short() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        let pause = pacing.failed(&busy(Some(HOUR)), now);
+        pacing.password_changed();
+        assert_eq!(pacing.wait(now, Check::Background), Some(pause));
+    }
+
+    #[test]
+    fn rfc_5530_codes_ask_to_come_back_later() {
+        let replies = [
+            "a1 NO [UNAVAILABLE] Mailbox store offline",
+            "a1 NO [LIMIT] At maximum number of sessions",
+            "a1 NO [INUSE] Mailbox in use",
+        ];
+        let busy = replies.map(|reply| matches!(server_busy(reply), Some(Error::Busy { wait: None, .. })));
+        assert_eq!(busy, [true; 3]);
+    }
+
+    #[test]
+    fn pop3_codes_ask_to_come_back_later() {
+        let replies = [
+            "-ERR [IN-USE] maildrop locked",
+            "-ERR [LOGIN-DELAY] wait before signing in again",
+            "-ERR [SYS/TEMP] try again later",
+        ];
+        let busy = replies.map(|reply| matches!(server_busy(reply), Some(Error::Busy { wait: None, .. })));
+        assert_eq!(busy, [true; 3]);
+    }
+
+    #[test]
+    fn connection_limits_in_words_are_too_many_connections() {
+        let replies = [
+            "* BYE Maximum number of connections from user+IP exceeded (mail_max_userip_connections=10)",
+            "a1 NO [ALERT] Too many simultaneous connections. (Failure)",
+            "421 4.7.0 Too many concurrent SMTP connections; please try again later",
+        ];
+        let limited = replies.map(|reply| matches!(server_busy(reply), Some(Error::TooManyConnections(_))));
+        assert_eq!(limited, [true; 3]);
+    }
+
+    #[test]
+    fn exchange_names_its_wait_in_milliseconds() {
+        let reply = "a1 NO Request is throttled. Suggested Backoff Time: 298742 milliseconds";
+        assert_eq!(
+            server_busy(reply),
+            Some(Error::Busy {
+                reason: reply.into(),
+                wait: Some(Duration::from_millis(298_742)),
+            })
+        );
+    }
+
+    #[test]
+    fn a_plain_refusal_is_not_a_busy_server() {
+        let replies = [
+            "a1 NO [AUTHENTICATIONFAILED] Authentication failed.",
+            "a1 NO LOGIN failed",
+            "-ERR [AUTH] invalid password",
+        ];
+        assert_eq!(replies.map(server_busy), [None, None, None]);
+    }
+}

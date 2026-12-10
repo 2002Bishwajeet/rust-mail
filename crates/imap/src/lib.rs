@@ -159,14 +159,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
             ensure_capabilities: true,
             auto_id: None,
         };
-        let capabilities =
-            self.conn
-                .login(username, password, opts)
-                .await
-                .map_err(|e| match refused(&e) {
-                    true => Error::Auth(e.to_string()),
-                    false => error(e),
-                })?;
+        let capabilities = self
+            .conn
+            .login(username, password, opts)
+            .await
+            .map_err(sign_in_error)?;
         self.capabilities = capabilities;
         if self.capabilities.contains(&Capability::QResync) {
             let qresync = Atom::try_from("QRESYNC").map_err(invalid)?;
@@ -544,6 +541,19 @@ fn refused(err: &ImapClientError) -> bool {
     err.status().is_some_and(|status| status.kind == StatusKind::No)
 }
 
+/// Only a refusal that doesn't ask us to come back later blames the password (RFC 5530 §3).
+fn sign_in_error(err: ImapClientError) -> Error {
+    let text = match err.status().and_then(|status| status.code_bytes()) {
+        Some(code) => format!("[{}] {err}", String::from_utf8_lossy(&code)),
+        None => err.to_string(),
+    };
+    match engine::server_busy(&text) {
+        Some(busy) => busy,
+        None if refused(&err) => Error::Auth(text),
+        None => error(err),
+    }
+}
+
 fn select_error(err: ImapClientError, mailbox: &str) -> Error {
     match refused(&err) {
         true => Error::NotFound(format!("{mailbox}: {err}")),
@@ -703,6 +713,49 @@ mod tests {
         }
         let greeted = scripted(&[]).await.can_idle();
         assert_eq!((greeted, after_login), (true, vec![false, true]));
+    }
+
+    async fn sign_in_refused_with(reply: &'static str) -> Result<()> {
+        scripted(&[reply]).await.login("ada", "secret").await
+    }
+
+    #[tokio::test]
+    async fn sign_in_refused_without_a_code_is_a_wrong_password() {
+        let result = sign_in_refused_with("TAG NO [AUTHENTICATIONFAILED] invalid credentials\r\n").await;
+        assert!(matches!(result, Err(Error::Auth(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn sign_in_refused_as_unavailable_asks_to_come_back_later() {
+        let result = sign_in_refused_with("TAG NO [UNAVAILABLE] backend offline\r\n").await;
+        assert!(
+            matches!(result, Err(Error::Busy { wait: None, .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_in_refused_with_a_suggested_backoff_names_the_wait() {
+        let reply = "TAG NO Request is throttled. Suggested Backoff Time: 60000 milliseconds\r\n";
+        let result = sign_in_refused_with(reply).await;
+        let wait = Some(Duration::from_secs(60));
+        assert!(
+            matches!(result, Err(Error::Busy { wait: w, .. }) if w == wait),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_in_refused_for_too_many_connections_is_not_a_wrong_password() {
+        let result = sign_in_refused_with("TAG NO Too many simultaneous connections\r\n").await;
+        assert!(matches!(result, Err(Error::TooManyConnections(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn sign_in_cut_off_for_too_many_connections_is_not_a_lost_network() {
+        let reply = "* BYE Maximum number of connections from user+IP exceeded\r\n";
+        let result = sign_in_refused_with(reply).await;
+        assert!(matches!(result, Err(Error::TooManyConnections(_))), "{result:?}");
     }
 
     #[tokio::test(start_paused = true)]
