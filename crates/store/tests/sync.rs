@@ -756,6 +756,63 @@ async fn new_password_is_tried_at_once() {
     assert_eq!(pauses, []);
 }
 
+/// Like [`watch_refused`], but the watcher is woken during the first pause it makes, which
+/// lasts until then. Returns the pauses it made.
+async fn woken_during_the_first_pause(failures: &[Error], pacing: &mut Pacing) -> Vec<Duration> {
+    let server = server();
+    let mut store = open().store;
+    let mut attempts = 0;
+    let connect = || {
+        if let Some(error) = failures.get(attempts) {
+            server.fail_next("login", error.clone());
+        }
+        attempts += 1;
+        connection(server.clone(), attempts, failures.len())
+    };
+    let mut pauses = Vec::new();
+    let sleep = |pause| {
+        pauses.push(pause);
+        let first = pauses.len() == 1;
+        async move {
+            if first {
+                pending::<()>().await;
+            }
+        }
+    };
+    watch_inbox(connect, sleep, || ready(()), pacing, &mut store, ACCOUNT, drop).await;
+    pauses
+}
+
+#[tokio::test]
+async fn woken_watcher_skips_the_backoff_of_a_busy_server() {
+    let busy = Error::Busy {
+        reason: "NO [UNAVAILABLE] try later".into(),
+        wait: None,
+    };
+    let pauses = woken_during_the_first_pause(&[busy], &mut Pacing::default()).await;
+    assert!(jittered(&pauses, &[MINUTE]), "{pauses:?}");
+}
+
+#[tokio::test]
+async fn woken_watcher_still_waits_as_long_as_the_server_says() {
+    let throttled = Error::Busy {
+        reason: "NO Request is throttled. Suggested Backoff Time: 1800000 milliseconds".into(),
+        wait: Some(30 * MINUTE),
+    };
+    let pauses = woken_during_the_first_pause(&[throttled], &mut Pacing::default()).await;
+    let waited_out = pauses.len() == 2 && (pauses[0] - SECOND..=pauses[0]).contains(&pauses[1]);
+    assert!(waited_out, "{pauses:?}");
+}
+
+#[tokio::test]
+async fn woken_watcher_does_not_retry_a_refused_password_early() {
+    let mut pacing = Pacing::default();
+    watch_refused(&[], &mut pacing).await;
+    let pauses = woken_during_the_first_pause(&[], &mut pacing).await;
+    let waited_out = pauses.len() == 2 && (pauses[0] - SECOND..=pauses[0]).contains(&pauses[1]);
+    assert!(waited_out, "{pauses:?}");
+}
+
 #[tokio::test]
 async fn watcher_syncs_the_inbox_when_idle_reports_a_change() {
     let server = server();

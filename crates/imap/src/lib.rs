@@ -735,6 +735,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sign_in_refused_by_gmail_throttling_asks_to_come_back_later() {
+        let reply = "TAG NO [ALERT] Account exceeded command or bandwidth limits. (Failure)\r\n";
+        let result = sign_in_refused_with(reply).await;
+        assert!(
+            matches!(result, Err(Error::Busy { wait: None, .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn sign_in_refused_with_a_suggested_backoff_names_the_wait() {
         let reply = "TAG NO Request is throttled. Suggested Backoff Time: 60000 milliseconds\r\n";
         let result = sign_in_refused_with(reply).await;

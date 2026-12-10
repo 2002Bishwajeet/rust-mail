@@ -304,7 +304,9 @@ pub async fn fetch_body(
 /// A failed connection is retried after the pause `pacing` sets for the failure, and pauses
 /// start over once IDLE or a poll has run. Returns only when the server refuses the login, with
 /// [`Pacing::needs_password`] on: retrying a refused password risks a lockout. Called again, it
-/// first waits out the pause `pacing` still holds.
+/// first waits out the pause `pacing` still holds. A wake during a pause is a manual check
+/// ([`Check::Manual`]): it reconnects at once, unless the server named the wait or refused the
+/// password.
 pub async fn watch_inbox<S, C, Z, W>(
     mut connect: impl FnMut() -> C,
     mut sleep: impl FnMut(Duration) -> Z,
@@ -321,7 +323,7 @@ where
     W: Future<Output = ()> + Send,
 {
     if let Some(pause) = pacing.wait(Instant::now(), Check::Background) {
-        sleep(pause).await;
+        wait_out(pause, pacing, &mut sleep, &mut wake).await;
     }
     loop {
         let error = match connect().await {
@@ -345,7 +347,7 @@ where
             return error;
         }
         on_event(SyncEvent::Retrying { after, error });
-        sleep(after).await;
+        wait_out(after, pacing, &mut sleep, &mut wake).await;
     }
 }
 
@@ -380,6 +382,30 @@ where
     }
 }
 
+async fn wait_out<Z, W>(
+    pause: Duration,
+    pacing: &Pacing,
+    sleep: &mut impl FnMut(Duration) -> Z,
+    wake: &mut impl FnMut() -> W,
+) where
+    Z: Future<Output = ()>,
+    W: Future<Output = ()>,
+{
+    let slept = async {
+        sleep(pause).await;
+        false
+    };
+    let woken = async {
+        wake().await;
+        true
+    };
+    if first_of(slept, woken).await
+        && let Some(left) = pacing.wait(Instant::now(), Check::Manual)
+    {
+        sleep(left).await;
+    }
+}
+
 async fn replay_reporting(
     imap: &mut impl ImapSession,
     store: &mut impl LocalStore,
@@ -396,11 +422,11 @@ async fn replay_reporting(
     }
 }
 
-async fn first_of(a: impl Future<Output = ()>, b: impl Future<Output = ()>) {
+async fn first_of<T>(a: impl Future<Output = T>, b: impl Future<Output = T>) -> T {
     let (mut a, mut b) = (pin!(a), pin!(b));
     poll_fn(|cx| match a.as_mut().poll(cx) {
-        Poll::Ready(()) => Poll::Ready(()),
+        Poll::Ready(out) => Poll::Ready(out),
         Poll::Pending => b.as_mut().poll(cx),
     })
-    .await;
+    .await
 }

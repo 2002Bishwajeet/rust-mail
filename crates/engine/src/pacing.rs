@@ -21,7 +21,7 @@ const MAX_CONNECTIONS: u8 = 5;
 /// - a wait the server names: that wait, plus up to a tenth.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pacing {
-    streak: Option<(Class, u32)>,
+    failures: [u32; 3],
     hold: Option<Hold>,
     needs_password: bool,
     connections: u8,
@@ -71,7 +71,7 @@ impl Backoff {
 impl Default for Pacing {
     fn default() -> Self {
         Self {
-            streak: None,
+            failures: [0; 3],
             hold: None,
             needs_password: false,
             connections: MAX_CONNECTIONS,
@@ -88,11 +88,8 @@ impl Pacing {
             Error::Busy { .. } | Error::TooManyConnections(_) => (Class::Busy, BUSY),
             _ => (Class::Network, NETWORK),
         };
-        let failures = match self.streak {
-            Some((last, failures)) if last == class => failures + 1,
-            _ => 0,
-        };
-        self.streak = Some((class, failures));
+        let failures = self.failures[class as usize];
+        self.failures[class as usize] += 1;
         let pause = match error {
             Error::Busy { wait: Some(wait), .. } => spread((*wait).min(LONGEST_NAMED_WAIT), 0.1),
             _ => spread(backoff.after(failures), 0.25),
@@ -152,8 +149,8 @@ fn spread(pause: Duration, at_most: f64) -> Duration {
 
 /// Reads a server's refusal as a request to come back later, when it is one: an RFC 5530
 /// `UNAVAILABLE`, `LIMIT` or `INUSE` code, an RFC 2449/3206 POP3 `IN-USE`, `LOGIN-DELAY` or
-/// `SYS/TEMP` code, a connection limit in words, or Exchange's "Suggested Backoff Time: N
-/// milliseconds". Protocol crates call it on a refused sign-in before deciding the password
+/// `SYS/TEMP` code, a connection limit in words, Gmail's "exceeded command or bandwidth limits",
+/// or Exchange's "Suggested Backoff Time: N milliseconds". Protocol crates call it on a refused sign-in before deciding the password
 /// was wrong.
 pub fn server_busy(reply: &str) -> Option<Error> {
     const CONNECTION_LIMITS: [&str; 5] = [
@@ -163,13 +160,14 @@ pub fn server_busy(reply: &str) -> Option<Error> {
         "maximum number of connections",
         "connection limit",
     ];
-    const TRY_LATER: [&str; 6] = [
+    const TRY_LATER: [&str; 7] = [
         "[unavailable]",
         "[limit]",
         "[inuse]",
         "[in-use]",
         "[login-delay]",
         "[sys/temp]",
+        "exceeded command or bandwidth limits",
     ];
     let lower = reply.to_ascii_lowercase();
     if CONNECTION_LIMITS.iter().any(|words| lower.contains(words)) {
@@ -319,6 +317,27 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_of_another_kind_does_not_reset_a_backoff() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        let pauses = [auth(), network(), auth()].map(|error| pacing.failed(&error, now));
+        assert!(
+            within(&pauses, &[5 * MINUTE, SECOND, 10 * MINUTE], 0.25),
+            "{pauses:?}"
+        );
+    }
+
+    #[test]
+    fn a_busy_server_that_also_drops_connections_still_backs_off() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        let pauses = [busy(None), network(), busy(None), network(), busy(None)]
+            .map(|error| pacing.failed(&error, now));
+        let bases = [MINUTE, SECOND, 2 * MINUTE, 2 * SECOND, 4 * MINUTE];
+        assert!(within(&pauses, &bases, 0.25), "{pauses:?}");
+    }
+
+    #[test]
     fn success_starts_the_backoff_over() {
         let mut pacing = Pacing::default();
         let now = Instant::now();
@@ -399,6 +418,16 @@ mod tests {
         ];
         let busy = replies.map(|reply| matches!(server_busy(reply), Some(Error::Busy { wait: None, .. })));
         assert_eq!(busy, [true; 3]);
+    }
+
+    #[test]
+    fn gmail_throttling_asks_to_come_back_later() {
+        let reply = "a1 NO [ALERT] Account exceeded command or bandwidth limits. (Failure)";
+        assert!(
+            matches!(server_busy(reply), Some(Error::Busy { wait: None, .. })),
+            "{:?}",
+            server_busy(reply)
+        );
     }
 
     #[test]
