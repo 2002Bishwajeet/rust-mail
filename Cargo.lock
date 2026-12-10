@@ -5627,6 +5627,7 @@ dependencies = [
  "mail-pgp",
  "mail-store",
  "rmcp",
+ "rusqlite",
  "schemars",
  "serde",
  "serde_json",

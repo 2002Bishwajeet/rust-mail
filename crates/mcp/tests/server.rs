@@ -3,6 +3,8 @@
 mod common;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{call, connect, failed, text, unfenced};
 use engine::testing::{FakeServer, FakeSession};
@@ -64,8 +66,6 @@ fn address(email: &str) -> Address {
     }
 }
 
-/// A store holding a plain message (id 1) whose body tries to close the fence, a reply to it
-/// (id 2) and a message encrypted to Ada (id 3), plus the fake server and Ada's secret key.
 struct Setup {
     _dir: TempDir,
     path: PathBuf,
@@ -185,7 +185,6 @@ impl Setup {
         store.add_messages(inbox, messages).unwrap()
     }
 
-    /// Every logged call, oldest first.
     fn log(&self) -> Vec<AgentCall> {
         let mut log = self.store().agent_log(100).unwrap();
         log.reverse();
@@ -566,4 +565,75 @@ async fn draft_without_a_drafts_mailbox_is_a_tool_error() {
     let args = json!({"to": ["bob@example.com"], "subject": "Hi", "body": ""});
     let result = call(&client, "create_draft", args).await;
     assert!(failed(&result) && text(&result).contains("no Drafts mailbox"));
+}
+
+#[derive(Clone)]
+struct Stalls {
+    attempts: Arc<AtomicUsize>,
+    server: FakeServer,
+}
+
+impl Connect for Stalls {
+    type Session = FakeSession;
+
+    async fn connect(&self, account: &Account) -> engine::Result<FakeSession> {
+        if self.attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+            std::future::pending::<()>().await;
+        }
+        Fake(self.server.clone()).connect(account).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_imap_connections_release_their_permits() {
+    let setup = setup();
+    let stalls = Stalls {
+        attempts: Arc::new(AtomicUsize::new(0)),
+        server: setup.imap.clone(),
+    };
+    let client = connect(MailServer::new(setup.store(), stalls)).await;
+    let args = json!({"to": ["bob@example.com"], "subject": "Lunch?", "body": "Noon?"});
+    let first = call(&client, "create_draft", args.clone());
+    let second = call(&client, "create_draft", args.clone());
+    let (first, second) = tokio::join!(first, second);
+    let third = call(&client, "create_draft", args).await;
+    assert_eq!(
+        (
+            failed(&first),
+            failed(&second),
+            text(&first).contains("took too long"),
+            failed(&third),
+            setup.drafts().await.len()
+        ),
+        (true, true, true, false, 1)
+    );
+}
+
+#[tokio::test]
+async fn failed_log_write_is_reported_after_the_draft_is_saved() {
+    let setup = setup();
+    let client = connect(setup.server()).await;
+    let conn = rusqlite::Connection::open(&setup.path).unwrap();
+    conn.execute_batch(&format!(
+        "PRAGMA key = \"x'{}'\"; CREATE TRIGGER no_log BEFORE INSERT ON agent_log \
+         BEGIN SELECT RAISE(ABORT, 'no'); END;",
+        KEY.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    ))
+    .unwrap();
+    let args = json!({"to": ["bob@example.com"], "subject": "Lunch?", "body": "Noon?"});
+    let result = call(&client, "create_draft", args).await;
+    assert_eq!(
+        (
+            failed(&result),
+            text(&result).contains("\"saved\": true"),
+            result.content.len(),
+            result.content[1]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("do not repeat"),
+            setup.drafts().await.len()
+        ),
+        (false, true, 2, true, 1)
+    );
 }
