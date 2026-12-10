@@ -122,7 +122,6 @@ impl Reader {
         self.failure = None;
         self.markdown = None;
         self.drop_page(cx);
-        self.link_focus.clear();
         self.revealed_link = None;
         self.scroll = ScrollHandle::new();
         self.update_body(cx);
@@ -220,8 +219,9 @@ impl Reader {
             match page {
                 Ok(page) => {
                     self.drop_page(cx);
+                    let handles = self.link_focus.len().max(page.links.len());
                     self.link_focus
-                        .resize_with(page.links.len(), || cx.focus_handle().tab_stop(true));
+                        .resize_with(handles, || cx.focus_handle().tab_stop(true));
                     self.page = Some(page);
                 }
                 Err(error) => self.failure = Some(error),
@@ -238,6 +238,22 @@ impl Reader {
 
     fn page_height(&self, window: &Window) -> Pixels {
         (self.scroll.bounds().size.height - window.line_height()).max(window.line_height())
+    }
+
+    fn drawn_link_count(&self) -> usize {
+        match &self.page {
+            Some(page) if self.shows_page() => page.links.len(),
+            _ => 0,
+        }
+    }
+
+    /// GPUI dispatches keys from the window root when the focused handle isn't drawn, which
+    /// skips the Inbox and Reader key contexts.
+    fn refocus_body_if_focused_link_hidden(&self, window: &mut Window, cx: &mut App) {
+        let hidden = &self.link_focus[self.drawn_link_count()..];
+        if hidden.iter().any(|focus| focus.is_focused(window)) {
+            window.focus(&self.focus_handle, cx);
+        }
     }
 
     fn reveal_focused_link(&mut self, window: &Window) {
@@ -437,6 +453,7 @@ impl Render for Reader {
         )
         .absolute()
         .size_full();
+        self.refocus_body_if_focused_link_hidden(window, cx);
         self.reveal_focused_link(window);
         let body_focus_visible = self.focus_handle.is_focused(window) && window.last_input_was_keyboard();
         v_flex()

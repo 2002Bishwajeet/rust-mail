@@ -283,3 +283,21 @@ async fn tab_and_shift_tab_move_through_the_links_and_enter_opens_one(cx: &mut T
         )
     );
 }
+
+#[gpui_kit::test]
+async fn switching_to_simplified_text_from_a_link_keeps_the_keys_working(cx: &mut TestAppContext) {
+    let (window, inbox) = open_inbox(cx).await;
+    settle(cx, window);
+    press(cx, window, "enter");
+    press(cx, window, "tab");
+    let link_focused = focused(cx, window, ("link", 0));
+    press(cx, window, "v");
+    settle(cx, window);
+    let reader_focused = focused(cx, window, ("message-body", NEWEST_UID));
+    press(cx, window, "escape");
+    press(cx, window, "j");
+    assert_eq!(
+        (link_focused, reader_focused, selected_row(cx, &inbox)),
+        (Some(true), Some(true), Some(1))
+    );
+}
