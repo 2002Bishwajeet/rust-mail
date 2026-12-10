@@ -1,0 +1,8 @@
+# Every shared component in every state (#18), in light and dark. The wait lets the undo
+# toast finish sliding in.
+open gallery
+wait 1000
+appearance light
+screenshot gallery-light.png
+appearance dark
+screenshot gallery-dark.png

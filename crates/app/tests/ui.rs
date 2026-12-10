@@ -1,7 +1,7 @@
 use app::Inbox;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions,
 };
 
 async fn open_inbox(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Inbox>) {
@@ -12,7 +12,7 @@ async fn open_inbox(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Inbox>)
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             Default::default(),
-            size(px(1280.), px(800.)),
+            app::theme::window_size(),
         ))),
         ..Default::default()
     };
