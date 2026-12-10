@@ -18,7 +18,7 @@ Desktop: Linux (X11 + Wayland) first, then macOS and Windows. Mobile is later an
 ## 3. MVP features
 
 ### 3.1 Accounts
-- Add an IMAP/SMTP account with host, port, TLS mode, username and app password. Password stored in the OS keyring, never in the database or config.
+- Add an IMAP/SMTP or POP3/SMTP account with host, port, TLS mode, username and app password. Password stored in the OS keyring, never in the database or config.
 - Multiple accounts. OAuth2 (XOAUTH2) for Gmail/Outlook is post-MVP but the account model must allow it.
 
 ### 3.2 Sync
@@ -27,6 +27,12 @@ Desktop: Linux (X11 + Wayland) first, then macOS and Windows. Mobile is later an
 - Incremental sync with CONDSTORE/QRESYNC when the server offers them, falling back to UID + flags comparison. UIDVALIDITY change → resync that mailbox.
 - IDLE on the Inbox for push. Reconnect with backoff.
 - Offline: everything already synced is readable and searchable without a network. Actions taken offline (flag, move, delete, send) are queued and replayed.
+
+### 3.2a POP3 (owner, 2026-12-10)
+- POP3 accounts download into the same local store and show in the same inbox as IMAP mail. One folder (Inbox) on the server; Sent, Drafts, Archive and Trash are local.
+- New mail is found by UIDL, so nothing downloads twice. Option: leave messages on the server (default on), optionally delete from the server after N days.
+- TLS (995) and STARTTLS (STLS), USER/PASS and APOP where offered; password in the keyring as for IMAP. Poll on an interval and on demand.
+- Flags, moves and deletes stay local; the server copy is deleted only by the leave-on-server rule.
 
 ### 3.3 Read
 - Three-pane layout: sidebar (accounts, mailboxes, unread counts), virtualised message list (threads), reader.
@@ -60,7 +66,7 @@ Desktop: Linux (X11 + Wayland) first, then macOS and Windows. Mobile is later an
 
 ## 4. Non-goals (for now)
 
-JMAP, POP3, Exchange/EWS, calendar, contacts sync, web or WASM builds, mobile apps, rich-text compose, mail filters/rules, plugins.
+JMAP, Gmail/Graph APIs, Exchange/EWS, calendar, contacts sync, web or WASM builds, mobile apps, rich-text compose, mail filters/rules, plugins.
 
 ## 5. Quality bars
 
