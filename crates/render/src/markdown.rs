@@ -1,10 +1,14 @@
-use htmd::HtmlToMarkdown;
 use htmd::element_handler::{Context, Element, HandlerResult, Handlers};
+use htmd::{HtmlToMarkdown, options::Options};
 
 /// Markdown for the simplified reader: text, headings, lists and links. Images are left out
 /// (remote ones stay blocked), and layout tables become a run of blocks instead of a grid.
 pub fn to_markdown(html: &str) -> String {
     HtmlToMarkdown::builder()
+        .options(Options {
+            bare_pre_as_code_block: true,
+            ..Options::default()
+        })
         .skip_tags(vec!["img", "head", "style", "script", "title"])
         .add_handler(
             vec!["table", "thead", "tbody", "tfoot", "tr", "td", "th", "center"],
@@ -47,6 +51,22 @@ mod tests {
         assert_eq!(
             to_markdown("<table><tr><td>Story one</td><td>Story two</td></tr></table>"),
             "Story one\n\nStory two"
+        );
+    }
+
+    #[test]
+    fn preformatted_text_becomes_a_code_block() {
+        assert_eq!(
+            to_markdown("<pre>fn f() -&gt; Option&lt;u64&gt; {\n    None\n}</pre>"),
+            "```\nfn f() -> Option<u64> {\n    None\n}\n```"
+        );
+    }
+
+    #[test]
+    fn preformatted_text_in_a_layout_table_becomes_a_code_block() {
+        assert_eq!(
+            to_markdown("<table><tr><td><pre>a {\n    b\n}</pre></td></tr></table>"),
+            "```\na {\n    b\n}\n```"
         );
     }
 
