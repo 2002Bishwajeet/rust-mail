@@ -68,6 +68,17 @@ pub fn gallery_mailboxes_height() -> Rems {
     rems(10.)
 }
 
+/// The narrowest the reader header or the remote content bar's text draws before the button
+/// beside it wraps underneath.
+pub fn reader_wrap_width() -> Rems {
+    rems(10.)
+}
+
+/// The widest the reader's simplified text runs, to keep lines readable.
+pub fn reader_text_width() -> Rems {
+    rems(42.)
+}
+
 /// The diameter of the unread dot in a message row.
 pub fn unread_dot_size() -> Rems {
     rems(0.5)

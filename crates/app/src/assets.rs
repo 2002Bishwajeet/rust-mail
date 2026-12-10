@@ -10,6 +10,7 @@ icon_assets!(
         FilePen,
         Archive,
         Trash,
+        FileText,
         Reply,
         Lock,
         LockOpen,

@@ -5,35 +5,46 @@ use gpui_kit::component::sidebar::{Sidebar, SidebarMenu};
 use gpui_kit::component::{ActiveTheme as _, IndexPath, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, Styled as _, Subscription, Window, div, prelude::FluentBuilder as _,
+    ParentElement as _, Render, Styled as _, Subscription, Window, div,
 };
 
-use crate::components::{EmptyState, MailboxRow, MessageRow, ReaderHeader};
-use crate::messages::{Message, fake_messages};
+use crate::components::{MailboxRow, MessageRow};
+use crate::messages::{Message, fake_messages, newsletters};
+use crate::reader::{Reader, ToggleRemoteContent, ToggleSimplified};
 use crate::theme::{self, StyledText as _, TextRole};
 
 const MESSAGE_COUNT: usize = 10_000;
-const KEY_CONTEXT: &str = "MessageList";
+const LIST_KEY_CONTEXT: &str = "MessageList";
+pub(crate) const WINDOW_KEY_CONTEXT: &str = "Inbox";
 
-/// Binds the message list's keys.
+/// Binds the message list's and the reader's keys.
 pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("j", SelectDown, Some(KEY_CONTEXT)),
-        KeyBinding::new("k", SelectUp, Some(KEY_CONTEXT)),
+        KeyBinding::new("j", SelectDown, Some(LIST_KEY_CONTEXT)),
+        KeyBinding::new("k", SelectUp, Some(LIST_KEY_CONTEXT)),
+        KeyBinding::new("i", ToggleRemoteContent, Some(WINDOW_KEY_CONTEXT)),
+        KeyBinding::new("v", ToggleSimplified, Some(WINDOW_KEY_CONTEXT)),
     ]);
 }
 
-/// The main window: mailboxes, the message list and the selected message's header.
+/// The main window: mailboxes, the message list and the selected message.
 pub struct Inbox {
     list: Entity<ListState<MessageList>>,
+    reader: Entity<Reader>,
     unread: usize,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Inbox {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let messages = fake_messages(MESSAGE_COUNT);
+        let mut messages = newsletters(MESSAGE_COUNT as u64 + 1);
+        messages.extend(fake_messages(MESSAGE_COUNT));
         let unread = messages.iter().filter(|message| message.unread).count();
+        let reader = cx.new(|cx| {
+            let mut reader = Reader::new();
+            reader.show(messages.first().cloned(), cx);
+            reader
+        });
         let list = cx.new(|cx| {
             let mut list = ListState::new(MessageList { messages }, window, cx);
             list.set_selected_index(Some(IndexPath::new(0)), window, cx);
@@ -41,11 +52,20 @@ impl Inbox {
             list
         });
         let subscriptions = vec![
-            cx.subscribe(&list, |_, _, _: &ListEvent, cx| cx.notify()),
+            cx.subscribe(&list, |this, list, _: &ListEvent, cx| {
+                let list = list.read(cx);
+                let selected = list
+                    .selected_index()
+                    .and_then(|index| list.delegate().messages.get(index.row))
+                    .cloned();
+                this.reader.update(cx, |reader, cx| reader.show(selected, cx));
+                cx.notify();
+            }),
             theme::follow_system_appearance(window, cx),
         ];
         Self {
             list,
+            reader,
             unread,
             _subscriptions: subscriptions,
         }
@@ -54,6 +74,10 @@ impl Inbox {
     /// Row of the selected message, if any.
     pub fn selected_row(&self, cx: &App) -> Option<usize> {
         self.list.read(cx).selected_index().map(|index| index.row)
+    }
+
+    pub fn reader(&self) -> &Entity<Reader> {
+        &self.reader
     }
 
     fn render_sidebar(&self) -> impl IntoElement {
@@ -73,24 +97,6 @@ impl Inbox {
                     .child(MailboxRow::new("Trash", IconName::Trash)),
             )
     }
-
-    fn render_reader(&self, cx: &App) -> impl IntoElement {
-        let selected = self
-            .selected_row(cx)
-            .map(|row| &self.list.read(cx).delegate().messages[row]);
-        v_flex()
-            .flex_1()
-            .min_w_0()
-            .p(cx.theme().spacing_tokens().xl)
-            .map(|reader| match selected {
-                Some(message) => reader.child(ReaderHeader::new(
-                    message.subject.clone(),
-                    message.sender,
-                    message.date_label(),
-                )),
-                None => reader.child(EmptyState::new("No message selected.")),
-            })
-    }
 }
 
 impl Render for Inbox {
@@ -98,6 +104,14 @@ impl Render for Inbox {
         let theme = cx.theme();
         let space = theme.spacing_tokens();
         h_flex()
+            .key_context(WINDOW_KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &ToggleRemoteContent, _, cx| {
+                this.reader
+                    .update(cx, |reader, cx| reader.toggle_remote_content(cx));
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSimplified, _, cx| {
+                this.reader.update(cx, |reader, cx| reader.toggle_simplified(cx));
+            }))
             .items_stretch()
             .size_full()
             .bg(theme.background)
@@ -105,7 +119,7 @@ impl Render for Inbox {
             .child(self.render_sidebar())
             .child(
                 v_flex()
-                    .key_context(KEY_CONTEXT)
+                    .key_context(LIST_KEY_CONTEXT)
                     .w(theme::message_list_width())
                     .flex_shrink_0()
                     .border_r_1()
@@ -125,7 +139,7 @@ impl Render for Inbox {
                     )
                     .child(List::new(&self.list).flex_1().min_h_0()),
             )
-            .child(self.render_reader(cx))
+            .child(self.reader.clone())
     }
 }
 
@@ -148,10 +162,14 @@ impl ListDelegate for MessageList {
     ) -> Option<ListItem> {
         let message = self.messages.get(index.row)?;
         Some(
-            MessageRow::new(message.sender, message.subject.clone(), message.date_label())
-                .snippet(message.snippet)
-                .unread(message.unread)
-                .list_item(("message", message.uid), cx),
+            MessageRow::new(
+                message.sender.clone(),
+                message.subject.clone(),
+                message.date_label(),
+            )
+            .snippet(message.snippet)
+            .unread(message.unread)
+            .list_item(("message", message.uid), cx),
         )
     }
 

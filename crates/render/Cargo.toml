@@ -1,0 +1,24 @@
+[package]
+name = "mail-render"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyrender = "0.16"
+anyrender_vello_cpu = "0.20"
+blitz-dom = { version = "=0.3.0-beta.7", default-features = false, features = ["system-fonts", "floats"] }
+blitz-html = "=0.3.0-beta.7"
+blitz-paint = { version = "=0.3.0-beta.7", default-features = false }
+blitz-traits = "=0.3.0-beta.7"
+htmd = "0.7"
+# Blitz leaves the image formats to the embedder.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+mail-mime = { path = "../mime" }
+parley = { version = "0.14", default-features = false }
+peniko = "0.6"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[lints]
+workspace = true

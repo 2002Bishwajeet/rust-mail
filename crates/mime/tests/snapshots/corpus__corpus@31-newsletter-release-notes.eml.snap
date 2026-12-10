@@ -1,0 +1,86 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/31-newsletter-release-notes.eml
+---
+from: Forge <noreply@forge.example>
+to: reader@example.org
+cc: 
+reply-to: 
+subject: [rust-mail/engine] Release v0.4.0: incremental sync
+date: 1765305600
+message-id: release-0.4.0@forge.example
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- text ---
+Release v0.4.0: incremental sync
+
+https://forge.example/rust-mail/engine/releases/v0.4.0
+
+--- sanitized html ---
+
+<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5;color:#24292f;max-width:680px">
+<p style="margin:0 0 16px"><a href="https://forge.example/rust-mail/engine" style="color:#0969da;font-weight:600;text-decoration:none" rel="noopener noreferrer">rust-mail/engine</a> published a new release.</p>
+<h2 style="font-size:20px;margin:0 0 4px;border-bottom:1px solid #d0d7de;padding-bottom:8px"><a href="https://forge.example/rust-mail/engine/releases/v0.4.0" style="color:#24292f;text-decoration:none" rel="noopener noreferrer">v0.4.0: incremental sync</a></h2>
+<p style="color:#57606a;font-size:12px;margin:4px 0 16px">Released by <a href="https://forge.example/ada" style="color:#57606a" rel="noopener noreferrer">@ada</a> · 23 commits since v0.3.2</p>
+<h3 style="font-size:16px;margin:16px 0 8px">Highlights</h3>
+<ul style="padding-left:24px;margin:0 0 16px">
+<li>Incremental sync with <code style="background:#eff1f3;border-radius:4px;padding:1px 4px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px">CONDSTORE</code> and <code style="background:#eff1f3;border-radius:4px;padding:1px 4px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px">QRESYNC</code> when the server offers them (<a href="https://forge.example/rust-mail/engine/pull/212" style="color:#0969da" rel="noopener noreferrer">#212</a>)</li>
+<li>Reconnect with exponential backoff, capped at five minutes (<a href="https://forge.example/rust-mail/engine/pull/219" style="color:#0969da" rel="noopener noreferrer">#219</a>)</li>
+<li>Mailbox list keeps special-use roles across renames (<a href="https://forge.example/rust-mail/engine/issues/201" style="color:#0969da" rel="noopener noreferrer">#201</a>)</li>
+</ul>
+<h3 style="font-size:16px;margin:16px 0 8px">Upgrading</h3>
+<p style="margin:0 0 8px">The <code style="background:#eff1f3;border-radius:4px;padding:1px 4px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px">Sync</code> trait gained a method. Implementations that don't track modification sequences can return the default:</p>
+<pre style="background:#f6f8fa;border-radius:6px;padding:12px 16px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.45;overflow:auto;margin:0 0 16px">impl Sync for MySession {
+    fn highest_modseq(&amp;self) -&gt; Option&lt;u64&gt; {
+        None
+    }
+}</pre>
+<table cellpadding="0" cellspacing="0" style="border:1px solid #d0d7de;border-radius:6px;font-size:12px;margin:0 0 16px;border-collapse:separate">
+<tbody><tr style="background:#f6f8fa"><th align="left" style="padding:6px 12px;border-bottom:1px solid #d0d7de">Asset</th><th align="right" style="padding:6px 12px;border-bottom:1px solid #d0d7de">Size</th></tr>
+<tr><td style="padding:6px 12px"><a href="https://forge.example/rust-mail/engine/releases/download/v0.4.0/engine-0.4.0.tar.gz" style="color:#0969da" rel="noopener noreferrer">engine-0.4.0.tar.gz</a></td><td align="right" style="padding:6px 12px">412 KB</td></tr>
+<tr><td style="padding:6px 12px;border-top:1px solid #d0d7de"><a href="https://forge.example/rust-mail/engine/releases/download/v0.4.0/engine-0.4.0.zip" style="color:#0969da" rel="noopener noreferrer">engine-0.4.0.zip</a></td><td align="right" style="padding:6px 12px;border-top:1px solid #d0d7de">498 KB</td></tr>
+</tbody></table>
+<p style="font-size:12px;color:#57606a;border-top:1px solid #d0d7de;padding-top:12px;margin:24px 0 0">—<br>You are receiving this because you are watching releases on rust-mail/engine.<br><a href="https://forge.example/rust-mail/engine/releases/v0.4.0" style="color:#57606a" rel="noopener noreferrer">View it on Forge</a> or <a href="https://forge.example/notifications/unsubscribe/7c2e" style="color:#57606a" rel="noopener noreferrer">unsubscribe</a>.</p>
+</div>
+<img src="remote:0" height="1" width="1" alt="">
+
+
+--- remote resources ---
+  remote:0 = https://forge.example/notifications/beacon/7c2e.gif
+--- html as text ---
+[rust-mail/engine] published a new release.
+
+## [v0.4.0: incremental sync]
+
+Released by [@ada] · 23 commits since v0.3.2
+
+### Highlights
+* Incremental sync with CONDSTORE and QRESYNC when the server offers them
+  ([#212])
+* Reconnect with exponential backoff, capped at five minutes ([#219])
+* Mailbox list keeps special-use roles across renames ([#201])
+
+### Upgrading
+
+The Sync trait gained a method. Implementations that don't track modification
+sequences can return the default:
+
+impl Sync for MySession {
+    fn highest_modseq(&self) -> Option<u64> {
+        None
+    }
+}
+
+Asset
+Size
+[engine-0.4.0.tar.gz]
+412 KB
+[engine-0.4.0.zip]
+498 KB
+
+—
+You are receiving this because you are watching releases on rust-mail/engine.
+[View it on Forge] or [unsubscribe].

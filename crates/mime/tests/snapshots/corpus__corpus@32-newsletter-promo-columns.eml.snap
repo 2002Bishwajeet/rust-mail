@@ -1,0 +1,115 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/32-newsletter-promo-columns.eml
+---
+from: Tidewater Coffee <hello@news.tidewater.example>
+to: reader@example.org
+cc: 
+reply-to: 
+subject: Winter roasts are here ☕ 20% off this week
+date: 1765360800
+message-id: mjml-winter-roasts.5512@news.tidewater.example
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- text ---
+Winter roasts are here. 20% off this week with code WINTER20.
+
+Shop the roasts: https://tidewater.example/winter
+
+--- sanitized html ---
+
+
+
+
+
+
+
+<div style="display:none;font-size:1px;color:#f3efe9;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden">Three new single origins, and 20% off until Sunday.</div>
+<div style="background-color:#f3efe9">
+<div style="margin:0 auto;max-width:600px;background:#1c1917">
+<table align="center" border="0" cellpadding="0" cellspacing="0" style="background:#1c1917;width:100%"><tbody><tr><td style="direction:ltr;font-size:0;padding:40px 24px;text-align:center">
+<div style="font-family:Helvetica,Arial,sans-serif;font-size:13px;letter-spacing:3px;color:#d6a464;text-transform:uppercase">Tidewater Coffee</div>
+<div style="font-family:Georgia,serif;font-size:38px;line-height:44px;color:#fafaf9;padding:16px 0 12px">Winter roasts<br>are here</div>
+<div style="font-family:Helvetica,Arial,sans-serif;font-size:16px;line-height:24px;color:#d6d3d1;padding:0 24px 24px">Three new single origins for the dark months. Use <b style="color:#fafaf9">WINTER20</b> for 20% off until Sunday.</div>
+<table border="0" cellpadding="0" cellspacing="0" align="center" style="border-collapse:separate;line-height:100%"><tbody><tr><td align="center" bgcolor="#d6a464" style="border:none;border-radius:24px;padding:12px 28px;background:#d6a464">
+<a href="https://tidewater.example/winter?utm_campaign=winter20" style="display:inline-block;background:#d6a464;color:#1c1917;font-family:Helvetica,Arial,sans-serif;font-size:15px;font-weight:bold;line-height:120%;text-decoration:none" rel="noopener noreferrer">Shop the roasts</a>
+</td></tr></tbody></table>
+</td></tr></tbody></table>
+</div>
+<div style="margin:0 auto;max-width:600px;background:#ffffff">
+<table align="center" border="0" cellpadding="0" cellspacing="0" style="background:#ffffff;width:100%"><tbody><tr><td style="direction:ltr;font-size:0;padding:24px 12px;text-align:center">
+<div style="font-size:0;text-align:left;direction:ltr;display:inline-block;vertical-align:top;width:100%;max-width:192px">
+<table border="0" cellpadding="0" cellspacing="0" width="100%"><tbody><tr><td style="padding:12px;font-family:Helvetica,Arial,sans-serif">
+<img src="remote:0" width="168" height="168" alt="Huila bag" style="display:block;width:100%;height:auto;border-radius:8px;background:#e7e5e4">
+<div style="font-size:15px;font-weight:bold;color:#1c1917;padding-top:12px">Huila, Colombia</div>
+<div style="font-size:13px;line-height:19px;color:#57534e">Red apple, panela, a long cocoa finish.</div>
+<div style="font-size:14px;color:#1c1917;padding-top:6px">€14.50 · <a href="https://tidewater.example/p/huila" style="color:#a16207" rel="noopener noreferrer">Buy</a></div>
+</td></tr></tbody></table>
+</div>
+<div style="font-size:0;text-align:left;direction:ltr;display:inline-block;vertical-align:top;width:100%;max-width:192px">
+<table border="0" cellpadding="0" cellspacing="0" width="100%"><tbody><tr><td style="padding:12px;font-family:Helvetica,Arial,sans-serif">
+<img src="remote:1" width="168" height="168" alt="Sidamo bag" style="display:block;width:100%;height:auto;border-radius:8px;background:#e7e5e4">
+<div style="font-size:15px;font-weight:bold;color:#1c1917;padding-top:12px">Sidamo, Ethiopia</div>
+<div style="font-size:13px;line-height:19px;color:#57534e">Bergamot, peach, black tea.</div>
+<div style="font-size:14px;color:#1c1917;padding-top:6px">€15.00 · <a href="https://tidewater.example/p/sidamo" style="color:#a16207" rel="noopener noreferrer">Buy</a></div>
+</td></tr></tbody></table>
+</div>
+<div style="font-size:0;text-align:left;direction:ltr;display:inline-block;vertical-align:top;width:100%;max-width:192px">
+<table border="0" cellpadding="0" cellspacing="0" width="100%"><tbody><tr><td style="padding:12px;font-family:Helvetica,Arial,sans-serif">
+<img src="remote:2" width="168" height="168" alt="Sumatra bag" style="display:block;width:100%;height:auto;border-radius:8px;background:#e7e5e4">
+<div style="font-size:15px;font-weight:bold;color:#1c1917;padding-top:12px">Gayo, Sumatra</div>
+<div style="font-size:13px;line-height:19px;color:#57534e">Cedar, dark chocolate, low acidity.</div>
+<div style="font-size:14px;color:#1c1917;padding-top:6px">€13.80 · <a href="https://tidewater.example/p/gayo" style="color:#a16207" rel="noopener noreferrer">Buy</a></div>
+</td></tr></tbody></table>
+</div>
+</td></tr></tbody></table>
+</div>
+<div style="margin:0 auto;max-width:600px">
+<table align="center" border="0" cellpadding="0" cellspacing="0" style="width:100%"><tbody><tr><td style="padding:24px;text-align:center;font-family:Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;color:#78716c">
+<a href="https://instagram.example/tidewater" rel="noopener noreferrer"><img src="remote:3" width="24" height="24" alt="Instagram"></a>&nbsp;&nbsp;
+<a href="https://mastodon.example/@tidewater" rel="noopener noreferrer"><img src="remote:4" width="24" height="24" alt="Mastodon"></a>
+<p style="margin:12px 0 0">Tidewater Coffee Roasters · Pier 3, Unit 7 · Bristol BS1 4RN<br><a href="https://news.tidewater.example/u/5512" style="color:#78716c" rel="noopener noreferrer">Unsubscribe</a> · <a href="https://news.tidewater.example/prefs/5512" style="color:#78716c" rel="noopener noreferrer">Email preferences</a></p>
+</td></tr></tbody></table>
+</div>
+</div>
+
+
+--- remote resources ---
+  remote:0 = https://img.tidewater.example/bags/huila.jpg
+  remote:1 = https://img.tidewater.example/bags/sidamo.jpg
+  remote:2 = https://img.tidewater.example/bags/sumatra.jpg
+  remote:3 = https://img.tidewater.example/icons/instagram.png
+  remote:4 = https://img.tidewater.example/icons/mastodon.png
+--- html as text ---
+Three new single origins, and 20% off until Sunday.
+
+Tidewater Coffee
+Winter roasts
+are here
+Three new single origins for the dark months. Use WINTER20 for 20% off until
+Sunday.
+
+[Shop the roasts]
+
+[Huila bag]
+Huila, Colombia
+Red apple, panela, a long cocoa finish.
+€14.50 · [Buy]
+
+[Sidamo bag]
+Sidamo, Ethiopia
+Bergamot, peach, black tea.
+€15.00 · [Buy]
+
+[Sumatra bag]
+Gayo, Sumatra
+Cedar, dark chocolate, low acidity.
+€13.80 · [Buy]
+
+[[Instagram]]   [[Mastodon]]
+
+Tidewater Coffee Roasters · Pier 3, Unit 7 · Bristol BS1 4RN
+[Unsubscribe] · [Email preferences]

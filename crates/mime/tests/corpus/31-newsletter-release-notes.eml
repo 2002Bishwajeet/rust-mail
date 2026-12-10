@@ -1,0 +1,51 @@
+Return-Path: <noreply@forge.example>
+From: "Forge" <noreply@forge.example>
+To: reader@example.org
+Subject: [rust-mail/engine] Release v0.4.0: incremental sync
+Date: Tue, 09 Dec 2025 18:40:00 +0000
+Message-ID: <release-0.4.0@forge.example>
+List-Id: rust-mail/engine <engine.rust-mail.forge.example>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="forge-rel-040"
+
+--forge-rel-040
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+Release v0.4.0: incremental sync
+
+https://forge.example/rust-mail/engine/releases/v0.4.0
+
+--forge-rel-040
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
+<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5;color:#24292f;max-width:680px">
+<p style="margin:0 0 16px"><a href="https://forge.example/rust-mail/engine" style="color:#0969da;font-weight:600;text-decoration:none">rust-mail/engine</a> published a new release.</p>
+<h2 style="font-size:20px;margin:0 0 4px;border-bottom:1px solid #d0d7de;padding-bottom:8px"><a href="https://forge.example/rust-mail/engine/releases/v0.4.0" style="color:#24292f;text-decoration:none">v0.4.0: incremental sync</a></h2>
+<p style="color:#57606a;font-size:12px;margin:4px 0 16px">Released by <a href="https://forge.example/ada" style="color:#57606a">@ada</a> &middot; 23 commits since v0.3.2</p>
+<h3 style="font-size:16px;margin:16px 0 8px">Highlights</h3>
+<ul style="padding-left:24px;margin:0 0 16px">
+<li>Incremental sync with <code style="background:#eff1f3;border-radius:4px;padding:1px 4px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px">CONDSTORE</code> and <code style="background:#eff1f3;border-radius:4px;padding:1px 4px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px">QRESYNC</code> when the server offers them (<a href="https://forge.example/rust-mail/engine/pull/212" style="color:#0969da">#212</a>)</li>
+<li>Reconnect with exponential backoff, capped at five minutes (<a href="https://forge.example/rust-mail/engine/pull/219" style="color:#0969da">#219</a>)</li>
+<li>Mailbox list keeps special-use roles across renames (<a href="https://forge.example/rust-mail/engine/issues/201" style="color:#0969da">#201</a>)</li>
+</ul>
+<h3 style="font-size:16px;margin:16px 0 8px">Upgrading</h3>
+<p style="margin:0 0 8px">The <code style="background:#eff1f3;border-radius:4px;padding:1px 4px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px">Sync</code> trait gained a method. Implementations that don't track modification sequences can return the default:</p>
+<pre style="background:#f6f8fa;border-radius:6px;padding:12px 16px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.45;overflow:auto;margin:0 0 16px">impl Sync for MySession {
+    fn highest_modseq(&amp;self) -&gt; Option&lt;u64&gt; {
+        None
+    }
+}</pre>
+<table cellpadding="0" cellspacing="0" style="border:1px solid #d0d7de;border-radius:6px;font-size:12px;margin:0 0 16px;border-collapse:separate">
+<tr style="background:#f6f8fa"><th align="left" style="padding:6px 12px;border-bottom:1px solid #d0d7de">Asset</th><th align="right" style="padding:6px 12px;border-bottom:1px solid #d0d7de">Size</th></tr>
+<tr><td style="padding:6px 12px"><a href="https://forge.example/rust-mail/engine/releases/download/v0.4.0/engine-0.4.0.tar.gz" style="color:#0969da">engine-0.4.0.tar.gz</a></td><td align="right" style="padding:6px 12px">412 KB</td></tr>
+<tr><td style="padding:6px 12px;border-top:1px solid #d0d7de"><a href="https://forge.example/rust-mail/engine/releases/download/v0.4.0/engine-0.4.0.zip" style="color:#0969da">engine-0.4.0.zip</a></td><td align="right" style="padding:6px 12px;border-top:1px solid #d0d7de">498 KB</td></tr>
+</table>
+<p style="font-size:12px;color:#57606a;border-top:1px solid #d0d7de;padding-top:12px;margin:24px 0 0">&mdash;<br>You are receiving this because you are watching releases on rust-mail/engine.<br><a href="https://forge.example/rust-mail/engine/releases/v0.4.0" style="color:#57606a">View it on Forge</a> or <a href="https://forge.example/notifications/unsubscribe/7c2e" style="color:#57606a">unsubscribe</a>.</p>
+</div>
+<img src="https://forge.example/notifications/beacon/7c2e.gif" height="1" width="1" alt="">
+</body></html>
+
+--forge-rel-040--
