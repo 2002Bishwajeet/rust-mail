@@ -72,6 +72,18 @@ pub fn start(cx: &mut App) {
         }
     })
     .detach();
+    cx.on_app_quit(|cx| {
+        let ids = cx.global_mut::<Desktop>().take_on_screen();
+        async move {
+            #[cfg(target_os = "linux")]
+            if !ids.is_empty() {
+                linux::close(ids).await;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = ids;
+        }
+    })
+    .detach();
     #[cfg(target_os = "linux")]
     linux::spawn_tray(requests, cx);
     show(recovered, cx);
@@ -133,6 +145,26 @@ impl Desktop {
     fn has_tray(&self) -> bool {
         false
     }
+
+    /// Records that the server shows `alert` under `id`. Returns the ids to close: this one when
+    /// its mail went while it was on its way, else the oldest beyond [`MAX_SHOWN`].
+    fn record_shown(&mut self, alert: AlertId, id: u32) -> Vec<u32> {
+        if !self.notifier.shown(alert) {
+            return vec![id];
+        }
+        self.shown.insert(alert, id);
+        let excess = self.shown.len().saturating_sub(MAX_SHOWN);
+        (0..excess)
+            .filter_map(|_| self.shown.pop_first())
+            .map(|(_, id)| id)
+            .collect()
+    }
+
+    /// The ids of the notifications on screen, which the app closes as it quits: the threads
+    /// that wait for their clicks, and the ids that withdraw them, end with the process.
+    fn take_on_screen(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.shown).into_values().collect()
+    }
 }
 
 fn handle(request: Request, cx: &mut App) {
@@ -150,18 +182,9 @@ fn handle(request: Request, cx: &mut App) {
             update_tray(cx);
         }
         Request::Shown(alert, id) => {
-            let desktop = cx.global_mut::<Desktop>();
-            if !desktop.notifier.shown(alert) {
-                return close(vec![id], cx);
-            }
-            desktop.shown.insert(alert, id);
-            let excess = desktop.shown.len().saturating_sub(MAX_SHOWN);
-            let oldest = (0..excess)
-                .filter_map(|_| desktop.shown.pop_first())
-                .map(|(_, id)| id)
-                .collect();
+            let unwanted = cx.global_mut::<Desktop>().record_shown(alert, id);
             save(cx);
-            close(oldest, cx);
+            close(unwanted, cx);
         }
         Request::Closed(alert) => {
             cx.global_mut::<Desktop>().shown.remove(&alert);
@@ -335,7 +358,7 @@ pub fn demo(delay: std::time::Duration, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use engine::{AccountId, Address, Uid};
+    use engine::{AccountId, Address, NewMail, Uid};
 
     use super::*;
 
@@ -410,6 +433,56 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!((text.as_str(), entries), ("new", 1));
+    }
+
+    fn desktop() -> Desktop {
+        Desktop {
+            notifier: Notifier::default(),
+            keep_running: true,
+            viewing: None,
+            unread: 0,
+            saves: None,
+            shown: BTreeMap::new(),
+            requests: async_channel::unbounded().0,
+            #[cfg(target_os = "linux")]
+            tray: None,
+        }
+    }
+
+    fn new_mail(uid: u32) -> NewMail {
+        NewMail {
+            key: MailKey {
+                account: AccountId(1),
+                mailbox: MailboxId(1),
+                uid: Uid::new(uid).unwrap(),
+            },
+            from: grace(None),
+            subject: Some("Lunch?".into()),
+            seen: false,
+        }
+    }
+
+    #[test]
+    fn quitting_closes_every_notification_the_server_shows() {
+        let mut desktop = desktop();
+        let alerts = desktop.notifier.arrived(&[new_mail(1), new_mail(2)], None);
+        let unwanted: Vec<u32> = alerts
+            .iter()
+            .zip([7, 9])
+            .flat_map(|(alert, id)| desktop.record_shown(alert.id, id))
+            .collect();
+        assert!(unwanted.is_empty());
+        assert_eq!(desktop.take_on_screen(), [7, 9]);
+        assert!(desktop.take_on_screen().is_empty());
+    }
+
+    #[test]
+    fn a_notification_whose_mail_went_on_its_way_is_closed_at_once() {
+        let mut desktop = desktop();
+        let alerts = desktop.notifier.arrived(&[new_mail(1)], None);
+        desktop.notifier.withdraw(&[new_mail(1).key]);
+        assert_eq!(desktop.record_shown(alerts[0].id, 7), [7]);
+        assert!(desktop.take_on_screen().is_empty());
     }
 
     #[test]

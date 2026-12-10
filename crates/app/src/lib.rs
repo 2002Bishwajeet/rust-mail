@@ -48,18 +48,29 @@ pub fn window_options(cx: &App) -> WindowOptions {
     }
 }
 
-struct MainWindow {
-    window: AnyWindowHandle,
-    inbox: WeakEntity<Inbox>,
+enum MainWindow {
+    /// The window is on its way; it shows this message once it is there.
+    Opening(Option<MailKey>),
+    Open {
+        window: AnyWindowHandle,
+        inbox: WeakEntity<Inbox>,
+    },
 }
 
 impl Global for MainWindow {}
 
 /// Brings the Inbox window to the front, opening it if it is closed, and shows `message` there.
 pub fn open_inbox(message: Option<MailKey>, cx: &mut App) {
-    let open = cx
-        .try_global::<MainWindow>()
-        .and_then(|main| Some((main.window, main.inbox.upgrade()?)));
+    let open = match cx.try_global::<MainWindow>() {
+        Some(MainWindow::Opening(_)) => {
+            if message.is_some() {
+                cx.set_global(MainWindow::Opening(message));
+            }
+            return;
+        }
+        Some(MainWindow::Open { window, inbox }) => inbox.upgrade().map(|inbox| (*window, inbox)),
+        None => None,
+    };
     if let Some((window, inbox)) = open {
         let _ = window.update(cx, |_, window, cx| {
             window.activate_window();
@@ -69,14 +80,26 @@ pub fn open_inbox(message: Option<MailKey>, cx: &mut App) {
         });
         return;
     }
+    cx.set_global(MainWindow::Opening(message));
     let opening = gpui_kit::open_window(window_options(cx), cx, |window, cx| {
         Theme::sync_system_appearance(Some(window), cx);
         cx.new(|cx| Inbox::new(window, cx))
     });
     cx.spawn(async move |cx| {
-        let (window, inbox) = opening.await?;
+        let opened = opening.await;
         cx.update(|cx| {
-            cx.set_global(MainWindow {
+            let message = match cx.try_global::<MainWindow>() {
+                Some(MainWindow::Opening(message)) => *message,
+                _ => None,
+            };
+            let (window, inbox) = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    cx.remove_global::<MainWindow>();
+                    return Err(error);
+                }
+            };
+            cx.set_global(MainWindow::Open {
                 window,
                 inbox: inbox.downgrade(),
             });
@@ -89,4 +112,25 @@ pub fn open_inbox(message: Option<MailKey>, cx: &mut App) {
         })
     })
     .detach_and_log_err(cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+
+    use super::*;
+
+    #[gpui_kit::test]
+    async fn two_opens_before_the_window_is_up_open_one_window(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            init(cx);
+            open_inbox(None, cx);
+            open_inbox(None, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| open_inbox(None, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+    }
 }
