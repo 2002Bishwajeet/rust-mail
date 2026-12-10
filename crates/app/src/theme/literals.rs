@@ -4,8 +4,22 @@ use std::path::Path;
 const COLOUR_CALLS: [&str; 6] = ["rgb(", "rgba(", "hsla(", "hsl(", "black()", "white()"];
 /// Calls that turn a number into a length; a literal argument is a hard-coded gap or size.
 const LENGTH_CALLS: [&str; 2] = ["px(", "rems("];
+/// GPUI's fixed-scale gap, padding and margin helpers, as in `.gap_3()` or `.px_2()`.
+const SPACING_HELPERS: [&str; 17] = [
+    "gap", "gap_x", "gap_y", "p", "px", "py", "pt", "pb", "pl", "pr", "m", "mx", "my", "mt", "mb", "ml", "mr",
+];
+/// GPUI's fixed-scale text sizes, which bypass the theme's type scale.
+const TEXT_HELPERS: [&str; 7] = [
+    ".text_xs()",
+    ".text_sm()",
+    ".text_base()",
+    ".text_lg()",
+    ".text_xl()",
+    ".text_2xl()",
+    ".text_3xl()",
+];
 
-/// The colour and pixel literals in `source`, as `(line number, line)`. Comments are skipped.
+/// The colour, pixel, spacing-scale and text-scale literals in `source`, as `(line number, line)`. Comments are skipped.
 fn findings(source: &str) -> Vec<(usize, String)> {
     source
         .lines()
@@ -23,6 +37,19 @@ fn has_literal(line: &str) -> bool {
                 .any(|argument| argument.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.'))
         })
         || has_hex_colour(line)
+        || has_scale_helper(line)
+}
+
+/// A call such as `.gap_3()`, `.p_0p5()` or `.text_sm()`.
+fn has_scale_helper(line: &str) -> bool {
+    TEXT_HELPERS.iter().any(|helper| line.contains(helper))
+        || SPACING_HELPERS.iter().any(|helper| {
+            line.match_indices(&format!(".{helper}_")).any(|(start, call)| {
+                line[start + call.len()..]
+                    .split_once("()")
+                    .is_some_and(|(step, _)| step.starts_with(|c: char| c.is_ascii_digit()))
+            })
+        })
 }
 
 /// What follows each call of the function `name` (ending in `(`) that is not part of a longer identifier.
@@ -92,9 +119,14 @@ fn raw_colours_are_found() {
 }
 
 #[test]
-fn scale_helpers_and_computed_lengths_pass() {
-    let code =
-        ".px_2().gap_3().text_sm()\nsize(px(width), px(height))\n.px(space.md)\n.bg(cx.theme().primary)";
+fn spacing_and_text_scale_helpers_are_found() {
+    let code = ".px_2()\n.gap_3()\n.p_0p5()\n.mt_4()\n.gap_x_1()\n.text_sm()";
+    assert_eq!(findings(code).len(), 6);
+}
+
+#[test]
+fn theme_lengths_and_computed_lengths_pass() {
+    let code = "size(px(width), px(height))\n.px(space.md)\n.gap(space.sm)\n.text_role(TextRole::List)\n.text_color(theme.foreground)\n.p_full()\n.bg(cx.theme().primary)";
     assert_eq!(findings(code), Vec::new());
 }
 

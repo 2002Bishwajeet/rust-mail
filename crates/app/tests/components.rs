@@ -3,13 +3,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use app::components::{EmptyState, ReaderHeader, ToolbarButton, Trust, undo_toast};
-use app::gallery::Gallery;
+use app::gallery::{self, Gallery};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, WindowExt as _, v_flex};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, TestAppContext, Window, WindowBounds, WindowOptions, actions,
+    KeyContext, ParentElement as _, Render, TestAppContext, Window, WindowBounds, WindowOptions, actions,
 };
 
 actions!(bench, [Archive, Delete]);
@@ -40,8 +41,9 @@ impl Render for Bench {
                 IconName::Archive,
                 "Archive",
                 &Archive,
+                "Bench",
             ))
-            .child(ToolbarButton::new("delete", IconName::Trash, "Delete", &Delete).disabled(true))
+            .child(ToolbarButton::new("delete", IconName::Trash, "Delete", &Delete, "Bench").disabled(true))
             .child(
                 ReaderHeader::new("Report", "Alice", "18:00")
                     .trust(Trust {
@@ -181,22 +183,50 @@ async fn the_undo_toast_leaves_after_five_seconds(cx: &mut TestAppContext) {
     })
     .unwrap();
     cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(4500));
+    cx.run_until_parked();
     assert_eq!(notification_count(cx, window), 1);
-    cx.executor().advance_clock(Duration::from_secs(6));
+    cx.executor().advance_clock(Duration::from_millis(1500));
     cx.run_until_parked();
     assert_eq!(notification_count(cx, window), 0);
 }
 
-#[gpui_kit::test]
-async fn the_gallery_shows_the_toolbar_buttons(cx: &mut TestAppContext) {
+async fn open_gallery(cx: &mut TestAppContext) -> AnyWindowHandle {
     init(cx);
     let opening = cx.update(|cx| {
         gpui_kit::open_window(options(), cx, |window, cx| cx.new(|cx| Gallery::new(window, cx)))
     });
     let (window, _) = opening.await.expect("open the gallery window");
     render(cx, window);
+    window
+}
+
+#[gpui_kit::test]
+async fn the_gallery_shows_the_toolbar_buttons(cx: &mut TestAppContext) {
+    let window = open_gallery(cx).await;
     let found = cx
         .update_window(window, |_, window, _| window.try_find("archive").is_some())
         .unwrap();
     assert!(found);
+}
+
+#[gpui_kit::test]
+async fn a_toolbar_key_resolves_only_through_the_named_key_context(cx: &mut TestAppContext) {
+    let window = open_gallery(cx).await;
+    cx.update_window(window, |_, window, cx| window.hover("archive", cx))
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let (named, unnamed) = cx
+        .update_window(window, |_, window, _| {
+            let context = KeyContext::parse(gallery::KEY_CONTEXT).unwrap();
+            let named = window
+                .highest_precedence_binding_for_action_in_context(&gallery::Archive, context)
+                .map(|binding| Kbd::format(binding.keystrokes()[0].inner()));
+            let unnamed = window.highest_precedence_binding_for_action(&gallery::Archive);
+            (named, unnamed.is_some())
+        })
+        .unwrap();
+    assert_eq!(named.as_deref(), Some("E"));
+    assert!(!unnamed);
 }

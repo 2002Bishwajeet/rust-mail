@@ -1,15 +1,15 @@
 //! Every shared component in every state, for review in light and dark (#18). Debug and driver
-//! builds open it with `--gallery`; the driver with `open gallery`. The undo toast stays open
-//! at the bottom left.
+//! builds open it with `--gallery`; the driver with `open gallery`, and `hover archive` shows a
+//! toolbar button's tooltip. The undo toast stays open at the bottom left, below the first
+//! two columns' content, so it covers nothing down to 900x700.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyBinding, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, actions, div,
+    AnyElement, App, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, actions, div,
 };
 
 use crate::components::{
@@ -19,7 +19,8 @@ use crate::theme::{self, StyledText as _, TextRole};
 
 actions!(gallery, [Archive, Delete, Reply]);
 
-const KEY_CONTEXT: &str = "Gallery";
+/// The key context the gallery binds its toolbar keys in.
+pub const KEY_CONTEXT: &str = "Gallery";
 
 /// Binds the keys the gallery's toolbar buttons show in their tooltips.
 pub fn init(cx: &mut App) {
@@ -33,7 +34,6 @@ pub fn init(cx: &mut App) {
 /// The component gallery window.
 pub struct Gallery {
     focus_handle: FocusHandle,
-    tooltip: Entity<Tooltip>,
     _appearance: Subscription,
 }
 
@@ -46,7 +46,6 @@ impl Gallery {
         });
         Self {
             focus_handle,
-            tooltip: cx.new(|_| Tooltip::new("Archive").action(&Archive, Some(KEY_CONTEXT))),
             _appearance: theme::follow_system_appearance(window, cx),
         }
     }
@@ -157,22 +156,19 @@ impl Gallery {
 
     fn toolbar(&self, cx: &App) -> impl IntoElement {
         let space = cx.theme().spacing_tokens();
-        v_flex()
-            .gap(space.sm)
-            .items_start()
+        h_flex()
+            .gap(space.xs)
+            .child(ToolbarButton::new(
+                "archive",
+                IconName::Archive,
+                "Archive",
+                &Archive,
+                KEY_CONTEXT,
+            ))
+            .child(ToolbarButton::new("reply", IconName::Reply, "Reply", &Reply, KEY_CONTEXT).icon_only())
             .child(
-                h_flex()
-                    .gap(space.xs)
-                    .child(ToolbarButton::new(
-                        "archive",
-                        IconName::Archive,
-                        "Archive",
-                        &Archive,
-                    ))
-                    .child(ToolbarButton::new("reply", IconName::Reply, "Reply", &Reply).icon_only())
-                    .child(ToolbarButton::new("delete", IconName::Trash, "Delete", &Delete).disabled(true)),
+                ToolbarButton::new("delete", IconName::Trash, "Delete", &Delete, KEY_CONTEXT).disabled(true),
             )
-            .child(self.tooltip.clone())
     }
 
     fn empty_states(&self, cx: &App) -> impl IntoElement {
@@ -215,13 +211,12 @@ impl Render for Gallery {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let space = theme.spacing_tokens();
-        let column = || v_flex().gap(space.xl).min_w_0();
+        let column = || v_flex().flex_1().gap(space.xl).min_w_0();
         h_flex()
             .id("gallery")
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
-            .flex_wrap()
             .items_start()
             .overflow_y_scroll()
             .p(space.xl)
@@ -230,7 +225,6 @@ impl Render for Gallery {
             .text_color(theme.foreground)
             .child(
                 column()
-                    .w_96()
                     .child(section(
                         "Message rows, comfortable",
                         self.message_rows(Density::Comfortable, cx),
@@ -245,14 +239,9 @@ impl Render for Gallery {
             )
             .child(
                 column()
-                    .w_96()
-                    .child(section("Reader header", self.reader_headers(cx), cx)),
+                    .child(section("Empty states", self.empty_states(cx), cx))
+                    .child(section("Toolbar", self.toolbar(cx), cx)),
             )
-            .child(
-                column()
-                    .w_80()
-                    .child(section("Toolbar", self.toolbar(cx), cx))
-                    .child(section("Empty states", self.empty_states(cx), cx)),
-            )
+            .child(column().child(section("Reader header", self.reader_headers(cx), cx)))
     }
 }

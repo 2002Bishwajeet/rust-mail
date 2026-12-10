@@ -8,6 +8,7 @@
 //! ```text
 //! open gallery        open the component gallery (or `open inbox`) and drive that window
 //! key j 10            press a key, optionally repeated before the next frame
+//! hover archive       move the pointer over the element with that id
 //! wait 500            advance the clock 500 ms, so animations and timers run
 //! appearance dark     switch the theme to light or dark
 //! screenshot out.png  save the window as a PNG
@@ -25,7 +26,7 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, HeadlessAppContext, InputEvent as _, KeyUpEvent, Keystroke, Pixels,
-    Size, px, size,
+    SharedString, Size, px, size,
 };
 
 use crate::Inbox;
@@ -45,6 +46,7 @@ enum View {
 enum Command {
     Open(View),
     Key { key: String, count: usize },
+    Hover(String),
     Wait(Duration),
     Appearance(ThemeMode),
     Screenshot(PathBuf),
@@ -73,6 +75,8 @@ fn parse(line: &str) -> Result<Option<Command>, String> {
                 count,
             }
         }
+        "hover" if !argument.is_empty() => Command::Hover(argument.into()),
+        "hover" => return Err("hover: missing element id".into()),
         "open" => match argument {
             "inbox" => Command::Open(View::Inbox),
             "gallery" => Command::Open(View::Gallery),
@@ -205,6 +209,20 @@ fn execute(
             cx.run_until_parked();
             Ok(format!(",\"key\":{key:?},\"count\":{count}"))
         }
+        Command::Hover(id) => {
+            cx.update_window(*window, |_, window, cx| {
+                window.render_frame(cx);
+                let id = SharedString::from(id.clone());
+                if window.try_find(id.clone()).is_none() {
+                    return Err(format!("hover: no element {id:?}"));
+                }
+                window.hover(id, cx);
+                Ok(())
+            })
+            .map_err(|error| error.to_string())??;
+            cx.run_until_parked();
+            Ok(format!(",\"hover\":{id:?}"))
+        }
         Command::Wait(duration) => {
             cx.advance_clock(duration);
             cx.run_until_parked();
@@ -267,6 +285,12 @@ mod tests {
                 count: 4999
             }))
         );
+    }
+
+    #[test]
+    fn hover_names_an_element() {
+        assert_eq!(parse("hover archive"), Ok(Some(Command::Hover("archive".into()))));
+        assert!(parse("hover").is_err());
     }
 
     #[test]

@@ -1,6 +1,8 @@
-# Every shared component in every state (#18), in light and dark. The wait lets the undo
-# toast finish sliding in.
+# Every shared component in every state (#18), in light and dark, with the Archive toolbar
+# button hovered so its tooltip shows the bound key. The wait lets the undo toast finish sliding
+# in and the tooltip pass its show delay.
 open gallery
+hover archive
 wait 1000
 appearance light
 screenshot gallery-light.png
