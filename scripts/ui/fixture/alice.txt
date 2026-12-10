@@ -1,0 +1,49 @@
+# Against the local mail fixture (scripts/fixture/, seeded): add alice's account, see the seeded
+# Inbox, open a thread, archive it, search for a subject, then filter the command palette (#13).
+# Light and dark at each step.
+appearance light
+screenshot alice-01-setup-light.png
+appearance dark
+screenshot alice-01-setup-dark.png
+click setup-email
+type alice@rust-mail.test
+click setup-password
+type alice-fixture-pw
+click setup-host
+type 127.0.0.1
+click setup-port
+key backspace 3
+type 31993
+screenshot alice-02-filled-dark.png
+appearance light
+screenshot alice-02-filled-light.png
+click add-account
+wait-idle 60000
+screenshot alice-03-inbox-light.png
+appearance dark
+screenshot alice-03-inbox-dark.png
+key enter
+wait-idle 60000
+screenshot alice-04-open-dark.png
+appearance light
+screenshot alice-04-open-light.png
+key e
+wait-idle 60000
+screenshot alice-05-archived-light.png
+appearance dark
+screenshot alice-05-archived-dark.png
+key /
+type Holiday
+wait-idle 60000
+screenshot alice-06-search-dark.png
+appearance light
+screenshot alice-06-search-light.png
+key escape
+key ctrl-k
+type arch
+# The dialog fades in.
+wait 500
+screenshot alice-07-palette-light.png
+appearance dark
+screenshot alice-07-palette-dark.png
+key escape

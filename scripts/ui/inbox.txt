@@ -1,9 +1,13 @@
-# The inbox at 1280x800 in light and dark, then 5,000 rows down (message 5000 selected).
+# The inbox over a demo account of 10,000 generated messages under the five corpus newsletters
+# (#13), at 1280x800 in light and dark, then 5,000 rows down (thread 5000 selected).
+seed 10000
+wait-idle
 appearance light
 screenshot inbox-light.png
 appearance dark
 screenshot inbox-dark.png
 key j 5000
+wait-idle
 screenshot inbox-row-5000-dark.png
 appearance light
 screenshot inbox-row-5000-light.png
