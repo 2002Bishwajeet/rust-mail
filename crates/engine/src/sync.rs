@@ -85,6 +85,9 @@ pub enum SyncEvent {
     Watching,
     /// The Inbox watcher lost its connection, or could not open one, and tries again `after`.
     Retrying { after: Duration, error: Error },
+    /// A POP3 message of `size` octets is over the download limit, so it stays on the server,
+    /// undownloaded and never deleted. Reported on every poll that lists it.
+    TooLarge { uidl: String, size: u64 },
 }
 
 /// Brings every mailbox of `account` into the store, the Inbox first, with the envelopes and

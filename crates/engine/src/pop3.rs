@@ -90,6 +90,7 @@ pub trait Pop3Store {
 /// comes only after all of them: an error ends the session without it, leaving the maildrop as
 /// it was. A message the server refuses to hand over is left for the next poll, and the session
 /// goes on with the rest. Only a message whose UIDL and size both match its download is deleted.
+/// A message over 64 MiB is never downloaded; each poll reports it as [`SyncEvent::TooLarge`].
 ///
 /// One session does a bounded amount of work; `true` means it left some for the next.
 pub async fn poll_pop3(
@@ -122,7 +123,15 @@ async fn poll(
         .collect();
     store.forget_downloads(account, &gone)?;
 
-    let new = new_messages(&listing, &downloads);
+    let (new, too_large): (Vec<&Listed>, Vec<&Listed>) = new_messages(&listing, &downloads)
+        .into_iter()
+        .partition(|l| l.size <= MAX_DOWNLOAD_SIZE);
+    for message in too_large {
+        on_event(SyncEvent::TooLarge {
+            uidl: message.uidl.clone(),
+            size: message.size,
+        });
+    }
     let mut more = new.len() > limits.downloads;
     let mut stored = 0;
     for message in new.iter().take(limits.downloads) {
@@ -158,9 +167,8 @@ async fn poll(
     Ok(more)
 }
 
-/// The listed messages to download, newest first: those not downloaded before and not over
-/// [`MAX_DOWNLOAD_SIZE`]. Of messages sharing a UIDL, which a server must not list (RFC 1939
-/// §7), only the newest.
+/// The listed messages not downloaded before, newest first. Of messages sharing a UIDL, which a
+/// server must not list (RFC 1939 §7), only the newest.
 fn new_messages<'a>(listing: &'a [Listed], downloads: &[Download]) -> Vec<&'a Listed> {
     let known: HashSet<&str> = downloads.iter().map(|d| d.uidl.as_str()).collect();
     let mut seen = HashSet::new();
@@ -169,7 +177,6 @@ fn new_messages<'a>(listing: &'a [Listed], downloads: &[Download]) -> Vec<&'a Li
     newest_first
         .into_iter()
         .filter(|l| !known.contains(l.uidl.as_str()) && seen.insert(l.uidl.as_str()))
-        .filter(|l| l.size <= MAX_DOWNLOAD_SIZE)
         .collect()
 }
 
@@ -329,15 +336,6 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_message_stays_on_the_server() {
-        let listing = [
-            listed(1, "a", MAX_DOWNLOAD_SIZE + 1),
-            listed(2, "b", MAX_DOWNLOAD_SIZE),
-        ];
-        assert_eq!(numbers(new_messages(&listing, &[])), [2]);
-    }
-
-    #[test]
     fn a_download_as_old_as_the_rule_is_due_for_removal() {
         let listing = [listed(1, "old", 10), listed(2, "young", 10)];
         let downloads = [download("old", 10, 7), download("young", 10, 6)];
@@ -389,6 +387,7 @@ mod tests {
         log: Log,
         fail_retrieve: Option<(u32, Error)>,
         login_delay: Option<Duration>,
+        listed_size: HashMap<u32, u64>,
     }
 
     impl FakePop3 {
@@ -401,6 +400,7 @@ mod tests {
                 log: log.clone(),
                 fail_retrieve: None,
                 login_delay: None,
+                listed_size: HashMap::new(),
             }
         }
 
@@ -413,7 +413,10 @@ mod tests {
         async fn list(&mut self) -> Result<Vec<Listed>> {
             Ok((1..)
                 .zip(&self.maildrop)
-                .map(|(number, (uidl, raw))| listed(number, uidl, raw.len() as u64))
+                .map(|(number, (uidl, raw))| {
+                    let size = self.listed_size.get(&number).copied();
+                    listed(number, uidl, size.unwrap_or(raw.len() as u64))
+                })
                 .collect())
         }
 
@@ -679,6 +682,50 @@ mod tests {
             total: 2,
         };
         assert_eq!(events, [progress(1), progress(2)]);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_message_is_reported_on_every_poll_and_never_retrieved_or_deleted() {
+        let log = Log::default();
+        let mut store = store(&log);
+        let mut pop3 = FakePop3::new(&log, &["big", "small"]);
+        pop3.listed_size.insert(1, MAX_DOWNLOAD_SIZE + 1);
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            poll_pop3(&mut pop3, &mut store, ACCOUNT, Some(0), |e| events.push(e))
+                .await
+                .unwrap();
+        }
+        let too_large = SyncEvent::TooLarge {
+            uidl: "big".into(),
+            size: MAX_DOWNLOAD_SIZE + 1,
+        };
+        let progress = SyncEvent::Progress {
+            mailbox: "INBOX".into(),
+            done: 1,
+            total: 1,
+        };
+        assert_eq!(
+            (events, entries(&log)),
+            (
+                vec![too_large.clone(), progress, too_large],
+                ["RETR 2", "stored small", "DELE 2", "QUIT", "DELE 2", "QUIT"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_at_the_size_limit_is_downloaded() {
+        let log = Log::default();
+        let mut store = store(&log);
+        let mut pop3 = FakePop3::new(&log, &["a"]);
+        pop3.listed_size.insert(1, MAX_DOWNLOAD_SIZE);
+        poll_pop3(&mut pop3, &mut store, ACCOUNT, None, drop)
+            .await
+            .unwrap();
+        assert_eq!(entries(&log), ["RETR 1", "stored a", "QUIT"]);
     }
 
     async fn watch(sessions: Vec<Result<FakePop3>>, woken: bool) -> (Vec<Duration>, Vec<SyncEvent>, Error) {

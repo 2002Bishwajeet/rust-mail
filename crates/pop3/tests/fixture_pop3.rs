@@ -1,9 +1,9 @@
 //! The POP3 client against the local Stalwart fixture (scripts/fixture/). Each test resets the
 //! server, so nextest runs them one at a time (`.config/nextest.toml`).
 
-use engine::{Error, Pop3Session, Result};
+use engine::{AccountId, Error, Identities, Identity, Pop3Session, Protocol, Result, TlsMode};
 use fixture::{ALICE, Account};
-use mail_pop3::Session;
+use mail_pop3::{Session, open};
 
 fn fresh_fixture() -> bool {
     if !fixture::start() {
@@ -13,10 +13,31 @@ fn fresh_fixture() -> bool {
     true
 }
 
+fn pop3_account(port: u16, tls: TlsMode) -> engine::Account {
+    engine::Account {
+        id: AccountId(1),
+        protocol: Protocol::Pop3 {
+            delete_after_days: None,
+        },
+        host: fixture::HOST.into(),
+        port,
+        tls,
+        username: ALICE.email.into(),
+        identities: Identities::new(Identity {
+            name: None,
+            email: ALICE.email.into(),
+            reply_to: None,
+            signature: String::new(),
+        }),
+    }
+}
+
 async fn login(account: Account) -> Result<Session> {
-    let mut session = Session::connect(fixture::HOST, fixture::POP3S_PORT, fixture::tls_config()).await?;
-    session.login(account.email, account.password).await?;
-    Ok(session)
+    let pop3s = engine::Account {
+        username: account.email.into(),
+        ..pop3_account(fixture::POP3S_PORT, TlsMode::Implicit)
+    };
+    open(&pop3s, account.password, fixture::tls_config()).await
 }
 
 #[tokio::test]
@@ -33,10 +54,10 @@ async fn logs_in_after_stls() {
     if !fresh_fixture() {
         return;
     }
-    let mut session = Session::connect_starttls(fixture::HOST, fixture::POP3_PORT, fixture::tls_config())
+    let account = pop3_account(fixture::POP3_PORT, TlsMode::StartTls);
+    let mut session = open(&account, ALICE.password, fixture::tls_config())
         .await
         .unwrap();
-    session.login(ALICE.email, ALICE.password).await.unwrap();
     assert_eq!(session.list().await.unwrap().len(), fixture::seeded("INBOX"));
 }
 

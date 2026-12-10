@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use engine::{Error, Listed, Pop3Session, Result};
+use engine::{Account, Error, Listed, Pop3Session, Result, TlsMode};
 use md5::{Digest, Md5};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -20,6 +20,19 @@ use crate::response::{Connection, Reply, network, refusal, scan_line, unique_id_
 
 const MAX_RESPONSE: usize = 100 * 1024 * 1024;
 const MAX_CAPABILITIES: usize = 64 * 1024;
+
+/// A logged-in session with the incoming server of the POP3 `account`: over TLS from the first
+/// byte for [`TlsMode::Implicit`], after STLS for [`TlsMode::StartTls`]. [`TlsMode::Plain`] is
+/// refused before connecting, so the password never crosses the network in clear text.
+pub async fn open(account: &Account, password: &str, tls: Arc<ClientConfig>) -> Result<Session> {
+    let mut session = match account.tls {
+        TlsMode::Implicit => Session::connect(&account.host, account.port, tls).await?,
+        TlsMode::StartTls => Session::connect_starttls(&account.host, account.port, tls).await?,
+        TlsMode::Plain => return Err(Error::Protocol("POP3 needs TLS or STLS".into())),
+    };
+    session.login(&account.username, password).await?;
+    Ok(session)
+}
 
 /// One POP3 session, over TLS unless built on another stream.
 pub struct Session<S = TlsStream<TcpStream>> {
@@ -173,6 +186,30 @@ mod tests {
 
     fn sent(session: &Scripted) -> String {
         String::from_utf8_lossy(session.conn.get_ref().writer()).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_plain_text_account_is_refused_before_connecting() {
+        let account = engine::Account {
+            id: engine::AccountId(1),
+            protocol: engine::Protocol::Pop3 {
+                delete_after_days: None,
+            },
+            host: "pop3.invalid".into(),
+            port: 110,
+            tls: TlsMode::Plain,
+            username: "alice".into(),
+            identities: engine::Identities::new(engine::Identity {
+                name: None,
+                email: "alice@example.com".into(),
+                reply_to: None,
+                signature: String::new(),
+            }),
+        };
+        assert!(matches!(
+            open(&account, "secret", fixture::tls_config()).await,
+            Err(Error::Protocol(_))
+        ));
     }
 
     #[tokio::test]

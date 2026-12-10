@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use common::{account, key};
 use engine::{
-    Account, AccountId, Flags, ImapSession, MailboxRole, Pop3Session, Protocol, Result, SyncEvent, poll_pop3,
-    watch_pop3,
+    Account, AccountId, Flags, ImapSession, MailboxRole, Pop3Session, Protocol, Result, SyncEvent, TlsMode,
+    poll_pop3, watch_pop3,
 };
 use fixture::ALICE;
 use mail_pop3::Session;
@@ -36,6 +36,7 @@ fn pop3_account() -> Account {
         },
         host: fixture::HOST.into(),
         port: fixture::POP3S_PORT,
+        tls: TlsMode::Implicit,
         username: ALICE.email.into(),
         ..account(1)
     }
@@ -49,9 +50,7 @@ fn open() -> (TempDir, Store) {
 }
 
 async fn login() -> Result<Session> {
-    let mut session = Session::connect(fixture::HOST, fixture::POP3S_PORT, fixture::tls_config()).await?;
-    session.login(ALICE.email, ALICE.password).await?;
-    Ok(session)
+    mail_pop3::open(&pop3_account(), ALICE.password, fixture::tls_config()).await
 }
 
 async fn poll(store: &mut Store, delete_after_days: Option<u32>) -> Result<bool> {
