@@ -12,7 +12,8 @@ export const meta = {
 }
 
 const REPO = '2002Bishwajeet/rust-mail'
-const MAX_FIX_ROUNDS = 2
+const MAX_FIX_ROUNDS = 5 // hard cap; the loop stops earlier once fixing stops making progress
+const MAX_SHOULD_FIX_ROUNDS = 2
 const MAX_FAILS_IN_A_ROW = 3
 const LANES = 3 // 16 GB machine: agents mostly think, and serial.sh runs one memory-capped (8 GB) build at a time
 const { issues = [], repoRoot, deadline, epic } = args || {}
@@ -110,7 +111,7 @@ function implementPrompt(issue) {
   const branch = `agent/${issue.number}-${slug(issue.title)}`
   return `Implement GitHub issue #${issue.number} of ${REPO}: "${issue.title}".
 
-You are in a fresh git worktree. Run \`pwd\`, then \`git fetch origin && git checkout -b ${branch} origin/main\`. ${CLOCK} If less than 20 minutes are left, return status "stopped" with condition "deadline" without starting.
+You are in a fresh git worktree. Run \`pwd\` and \`git fetch origin\`. If \`git ls-remote --exit-code --heads origin ${branch}\` finds the branch, an earlier agent ran out of fix rounds on it: continue that work instead of starting over. Free the branch if an old worktree holds it (\`git -C ${repoRoot} worktree list --porcelain\`; \`git -C ${repoRoot} worktree remove -f -f <path>\`; \`git -C ${repoRoot} branch -D ${branch}\`), then \`git checkout -b ${branch} origin/${branch} && git merge origin/main\`, and start from the problems in the issue's newest "needs-fix" comment. Otherwise \`git checkout -b ${branch} origin/main\`. ${CLOCK} If less than 20 minutes are left, return status "stopped" with condition "deadline" without starting.
 
 Read the issue (\`gh issue view ${issue.number} -R ${REPO} --comments\`) and the docs/SPEC.md sections and ADRs it names. The issue's Goal and Acceptance criteria are the completion criteria. The only reasons to stop early are its STOP conditions and those in docs/HARNESS.md (Unattended runs); docs/LICENSING.md says which licences to accept yourself. Copy first: find this issue's rows in docs/PRIOR-ART.md and start from those files (clones in ~/agent-work/prior-art/), ported to our latest versions.
 
@@ -175,7 +176,9 @@ function publishPrompt(issue, impl, check, review) {
     return `Record a STOP for issue #${issue.number} of ${REPO}:
 1. \`gh label create blocked --color B60205 --description "Agent hit a STOP condition; see last comment" -R ${REPO} 2>/dev/null || true\`
 2. Comment on the issue (\`gh issue comment ${issue.number} -R ${REPO} --body-file <file>\`): the harness stopped; condition "${impl.condition || 'unspecified'}"; details: ${JSON.stringify(impl.details || impl.summary)}; branch \`${impl.branch}\`; gate failures: ${JSON.stringify(check?.gateFailures || '')}; unmet criteria: ${JSON.stringify(check?.unmetCriteria || [])}; open review findings: ${JSON.stringify((review?.findings || []).map((f) => `${f.file}: ${f.problem}`))}.
-3. Unless the condition is "deadline": \`gh issue edit ${issue.number} -R ${REPO} --add-label blocked\`.
+3. ${impl.condition === 'needs-fix'
+    ? `This is not a STOP: the fix rounds ran out of progress. Title the comment "needs-fix" and list the open problems so the next agent starts from them. \`gh label create needs-fix --color FBCA04 --description "Fix rounds ran out; the next wave continues the branch" -R ${REPO} 2>/dev/null || true\`, then \`gh issue edit ${issue.number} -R ${REPO} --add-label needs-fix\`. Don't add blocked, unless the issue already has two earlier "needs-fix" comments: then add blocked too, since three fresh agents couldn't finish it.`
+    : 'Unless the condition is "deadline": `gh issue edit ' + issue.number + ' -R ' + REPO + ' --add-label blocked`.'}
 4. ${cdInto(impl)}; if \`git log origin/main..HEAD --oneline\` is non-empty, \`git push -u origin ${impl.branch}\`. Never push to main.
 ${NO_ATTRIBUTION} No PR. Return result "stopped: <condition>".`
   }
@@ -184,7 +187,7 @@ ${NO_ATTRIBUTION} No PR. Return result "stopped: <condition>".`
 1. \`gh label create agent-harness --color 5319E7 --description "PR opened by the agent harness" -R ${REPO} 2>/dev/null || true\`
 2. \`git push -u origin ${impl.branch}\` (never to main).
 3. Write the PR body to a file: first line \`Closes #${issue.number}\`; \`## Summary\` for a human reviewer (what changed and why, from the notes below); \`## Checks\` with the gate result as a table \`check | exit\` from the gate JSON and the other checks as \`command | exit\`; remaining should-fix notes as a list; owner-only items as unchecked \`- [ ]\` boxes. ${NO_ATTRIBUTION}
-4. \`gh pr create -R ${REPO} --base main --head ${impl.branch} --label agent-harness --title ${JSON.stringify(`${issue.title} (#${issue.number})`)} --body-file <file>\`
+4. \`gh issue edit ${issue.number} -R ${REPO} --remove-label needs-fix 2>/dev/null || true\`, then \`gh pr create -R ${REPO} --base main --head ${impl.branch} --label agent-harness --title ${JSON.stringify(`${issue.title} (#${issue.number})`)} --body-file <file>\`
 5. Only if there are should-fix notes: open one follow-up issue \`gh issue create -R ${REPO} --title ${JSON.stringify(`Follow-up to #${issue.number}: review notes`)} --body-file <file>\` with \`## Goal\`, \`## Scope\`, \`## Acceptance criteria\` (one box per note), \`## Verification\` (\`scripts/gate.sh\`), \`## STOP conditions\` (none beyond CLAUDE.md) and \`## Metadata\` (Size: S, Depends on: #${issue.number}, Area: ${issue.area || 'engine'}). ${/^Follow-up to /.test(issue.title)
     ? 'This issue is itself a follow-up, so do not schedule the new one: no agent-ready label (the owner decides), which keeps a run from feeding itself.'
     : `Schedule it: add the \`agent-ready\` label, and attach it to the epic so the next wave picks it up: \`p=$(gh api repos/${REPO}/issues/${issue.number}/parent --jq .number 2>/dev/null || echo ${epic || ''})\`; if p is set, \`gh api -X POST repos/${REPO}/issues/$p/sub_issues -F sub_issue_id=$(gh api repos/${REPO}/issues/<new number> --jq .id)\`.`}
@@ -232,6 +235,8 @@ async function runIssue(issue) {
   }
   let check = null
   let review = null
+  let lastOpen = Infinity
+  let stalls = 0
   for (let round = 0; impl.status === 'done'; round++) {
     const suffix = round ? ` (round ${round + 1})` : ''
     ;[check, review] = await parallel([
@@ -249,9 +254,14 @@ async function runIssue(issue) {
     const shouldFix = (review?.findings || []).filter((f) => f.severity === 'should-fix')
     const passing = gatePassed && !extraFailed && !(check.unmetCriteria || []).length && !blockers.length
     if (passing && !shouldFix.length) break
-    if (passing && round === MAX_FIX_ROUNDS) break // remaining should-fix notes become a follow-up issue
-    if (round === MAX_FIX_ROUNDS) {
-      impl = { ...impl, status: 'stopped', condition: 'checks still failing after fix rounds', details: [check.gateFailures, ...(check.unmetCriteria || []), ...blockers.map((f) => f.problem)].filter(Boolean).join('; ').slice(0, 2000) }
+    if (passing && round >= MAX_SHOULD_FIX_ROUNDS) break // remaining should-fix notes become a follow-up issue
+    // Keep fixing while each round leaves fewer open problems; two rounds without progress, or the cap, hands
+    // the branch to a fresh agent in the next wave (needs-fix) instead of blocking on the owner.
+    const open = (gatePassed ? 0 : 1) + (extraFailed ? 1 : 0) + (check.unmetCriteria || []).length + blockers.length
+    stalls = passing || open < lastOpen ? 0 : stalls + 1
+    lastOpen = open
+    if (!passing && (stalls >= 2 || round === MAX_FIX_ROUNDS)) {
+      impl = { ...impl, status: 'stopped', condition: 'needs-fix', details: [check.gateFailures, ...(check.unmetCriteria || []), ...blockers.map((f) => `${f.file}: ${f.problem}`)].filter(Boolean).join('; ').slice(0, 3000) }
       break
     }
     log(`${tag}: gate ${gatePassed ? 'pass' : 'FAIL'}, ${(check.unmetCriteria || []).length} unmet, ${blockers.length} blockers, ${shouldFix.length} should-fix; fix round ${round + 1}`)
@@ -320,7 +330,7 @@ await parallel(Array.from({ length: Math.min(LANES, issues.length) }, () => asyn
     report.push(row)
     log(`#${row.issue}: ${row.result}`)
     if (row.deadline) halted = 'deadline reached'
-    failsInARow = row.merged || row.published ? 0 : failsInARow + 1
+    failsInARow = row.merged || row.published || /needs-fix/.test(row.result) ? 0 : failsInARow + 1
     if (failsInARow >= MAX_FAILS_IN_A_ROW) halted = `${failsInARow} issues in a row did not merge`
     signal()
   }

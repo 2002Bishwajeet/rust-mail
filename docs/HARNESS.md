@@ -36,6 +36,10 @@ Agents never wait on CI. They open the PR and move on to the next issue. `script
 
 `/implement --loop` waits on `scripts/harness/wait-prs.sh` when only in-flight PRs are holding things up.
 
+## Fix rounds
+
+After checks and review, an agent fixes what failed, and the round repeats while each round leaves fewer open problems. There are at most 5 rounds. If two rounds pass with no progress, or the cap is hit, the issue gets `needs-fix` (not `blocked`), and the next wave gives a fresh agent the pushed branch to continue from the listed problems. After three needs-fix attempts the issue is `blocked` for the owner.
+
 ## Unattended runs
 
 Nobody may be watching. `scripts/harness/clock.sh` prints how much of the run is left, so size your work to fit it.
