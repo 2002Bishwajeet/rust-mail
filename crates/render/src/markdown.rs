@@ -4,6 +4,8 @@ use htmd::{HtmlToMarkdown, options::Options};
 /// Bytes of HTML converted; the rest of a longer body is left out.
 const MAX_INPUT_BYTES: usize = 2 << 20;
 
+const TRUNCATED: &str = "*Message truncated.*";
+
 /// Markdown for the simplified reader: text, headings, lists and links. Images are left out
 /// (remote ones stay blocked), and layout tables become a run of blocks instead of a grid.
 pub fn to_markdown(html: &str) -> String {
@@ -11,7 +13,8 @@ pub fn to_markdown(html: &str) -> String {
     while !html.is_char_boundary(end) {
         end -= 1;
     }
-    HtmlToMarkdown::builder()
+    let cut = end < html.len();
+    let markdown = HtmlToMarkdown::builder()
         .options(Options {
             bare_pre_as_code_block: true,
             ..Options::default()
@@ -23,7 +26,12 @@ pub fn to_markdown(html: &str) -> String {
         )
         .build()
         .convert(&html[..end])
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if cut {
+        format!("{markdown}\n\n{TRUNCATED}")
+    } else {
+        markdown
+    }
 }
 
 fn as_blocks(handlers: &dyn Handlers, element: &Element) -> Option<HandlerResult> {
@@ -51,7 +59,14 @@ mod tests {
     #[test]
     fn a_huge_body_is_cut_off() {
         let html = "<p>é</p>".repeat(MAX_INPUT_BYTES);
-        assert!(to_markdown(&html).len() < MAX_INPUT_BYTES);
+        assert!(to_markdown(&html).ends_with(TRUNCATED));
+    }
+
+    #[test]
+    fn a_cut_inside_a_multibyte_character_does_not_panic() {
+        let html = format!("<p>x{}", "日".repeat(MAX_INPUT_BYTES));
+        assert!(!html.is_char_boundary(MAX_INPUT_BYTES));
+        assert!(to_markdown(&html).ends_with(TRUNCATED));
     }
 
     #[test]

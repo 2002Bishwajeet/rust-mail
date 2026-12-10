@@ -100,6 +100,26 @@ fn flatten_deep_nesting(html: &str) -> String {
     out
 }
 
+/// Whether more than [`MAX_DEPTH`] tags are open at once, counting every unclosed tag as open.
+fn is_nested_too_deep(html: &str) -> bool {
+    let mut depth = 0usize;
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        let tag_len = tag_len(&rest[start..]);
+        let tag = &rest[start..start + tag_len];
+        rest = &rest[start + tag_len..];
+        if tag.starts_with("</") {
+            depth = depth.saturating_sub(1);
+        } else if !tag.starts_with("<!") && !tag.ends_with("/>") {
+            depth += 1;
+            if depth > MAX_DEPTH {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Bytes of the tag at the start of `html`, up to its `>` outside double-quoted attributes.
 fn tag_len(html: &str) -> usize {
     let mut quoted = false;
@@ -115,6 +135,13 @@ fn tag_len(html: &str) -> usize {
 
 /// Plain text of an HTML body, for previews, search and the fallback reader.
 pub fn html_to_text(html: &str) -> String {
+    let sanitised;
+    let html = if is_nested_too_deep(html) {
+        sanitised = sanitize_html(html, &[]).html;
+        &sanitised
+    } else {
+        html
+    };
     let text = html2text::config::plain_no_decorate()
         .raw_mode(true)
         .allow_width_overflow()
@@ -209,6 +236,13 @@ mod tests {
         let html = clean(&body).html;
         assert!(html.contains("deep text"));
         assert!(html.matches("<div>").count() <= MAX_DEPTH);
+    }
+
+    #[test]
+    fn deeply_nested_html_converts_to_text() {
+        let depth = 10_000;
+        let body = format!("{}deep text{}", "<div>".repeat(depth), "</div>".repeat(depth));
+        assert_eq!(html_to_text(&body).trim(), "deep text");
     }
 
     fn image(content_id: &str) -> Attachment {

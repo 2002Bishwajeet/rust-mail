@@ -658,12 +658,62 @@ mod tests {
         reader.update(cx, |reader, cx| {
             reader.rendered(target, Err(mail_render::Error("boom".into())), cx)
         });
+        cx.run_until_parked();
         let (page, markdown) =
             cx.update(|cx| (reader.read(cx).shows_page(), reader.read(cx).markdown.clone()));
         assert!(
             !page && markdown.is_some_and(|markdown| markdown.contains("This week in Rust mail clients")),
             "{page}"
         );
+    }
+
+    fn deep_message(word: &str) -> Message {
+        let depth = 10_000;
+        let mut message = newsletters(1).into_iter().next().unwrap();
+        message.html = Some(Arc::new(mail_mime::sanitize_html(
+            &format!("{}{word}{}", "<div>".repeat(depth), "</div>".repeat(depth)),
+            &[],
+        )));
+        message
+    }
+
+    fn markdown(cx: &mut TestAppContext, reader: &Entity<Reader>) -> Option<String> {
+        cx.update(|cx| {
+            reader
+                .read(cx)
+                .markdown
+                .as_ref()
+                .map(|markdown| markdown.to_string())
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn the_simplified_view_converts_a_deeply_nested_body_in_the_background(cx: &mut TestAppContext) {
+        let reader = cx.new(|_| Reader::new());
+        reader.update(cx, |reader, cx| {
+            reader.show(Some(deep_message("hostile")), cx);
+            reader.toggle_simplified(cx);
+        });
+        let before = markdown(cx, &reader);
+        cx.run_until_parked();
+        assert_eq!(
+            (before, markdown(cx, &reader).as_deref()),
+            (None, Some("hostile"))
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn switching_messages_mid_conversion_converts_the_new_one(cx: &mut TestAppContext) {
+        let reader = cx.new(|_| Reader::new());
+        let mut second = deep_message("second");
+        second.uid = 2;
+        reader.update(cx, |reader, cx| {
+            reader.show(Some(deep_message("first")), cx);
+            reader.toggle_simplified(cx);
+            reader.show(Some(second), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(markdown(cx, &reader).as_deref(), Some("second"));
     }
 
     #[gpui_kit::test]
