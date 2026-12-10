@@ -83,16 +83,10 @@ struct MailboxEntry {
 }
 
 impl MailboxEntry {
+    /// The role's name, whatever the server calls the mailbox ("Sent Items" is "Sent").
     fn label(&self) -> String {
-        match self.role {
-            Some(MailboxRole::Inbox) => "Inbox".into(),
-            Some(MailboxRole::Drafts) => "Drafts".into(),
-            Some(MailboxRole::Sent) => "Sent".into(),
-            Some(MailboxRole::Archive) => "Archive".into(),
-            Some(MailboxRole::Junk) => "Junk".into(),
-            Some(MailboxRole::Trash) => "Trash".into(),
-            None => self.name.clone(),
-        }
+        self.role
+            .map_or_else(|| self.name.clone(), |role| role_name(role).to_owned())
     }
 
     fn icon(&self) -> IconName {
