@@ -311,11 +311,34 @@ function takeReady() {
 }
 
 let inFlight = 0
-await parallel(Array.from({ length: Math.min(LANES, issues.length) }, () => async () => {
-  while (pending.length && !halted) {
+// A lane with nothing left in this wave asks select.mjs for issues that became ready since the wave
+// started (a dependency merged through the lander), instead of idling until the slowest lane finishes.
+const REFILL_SCHEMA = {
+  type: 'object',
+  properties: { ready: { type: 'array', items: { type: 'object' }, description: 'the "ready" rows of select.mjs --json, verbatim' } },
+  required: ['ready'],
+}
+let refilling = null
+async function refill() {
+  if (!refilling) {
+    refilling = agent(`In ${repoRoot}, run \`node scripts/harness/select.mjs ${epic || issues.map((i) => i.number).join(' ')} --json\` (600000 ms timeout) and return its "ready" array verbatim. Do nothing else.`, {
+      label: 'refill', phase: 'Implement', schema: REFILL_SCHEMA, model: 'haiku', effort: 'low',
+    }).then((r) => {
+      const fresh = (r?.ready || []).filter((i) => i?.number && !inRun.has(i.number))
+      for (const i of fresh) { inRun.add(i.number); pending.push(i) }
+      if (fresh.length) log(`refill: ${fresh.map((i) => `#${i.number}`).join(', ')}`)
+      return fresh.length
+    }).finally(() => { refilling = null })
+  }
+  return refilling
+}
+await parallel(Array.from({ length: LANES }, () => async () => {
+  for (;;) {
+    if (halted) break
+    if (!pending.length && (!inFlight || !(await refill()))) break
     const issue = takeReady()
     if (!issue) {
-      if (!pending.length) break
+      if (!pending.length) continue
       if (!inFlight) {
         for (const i of pending.splice(0)) report.push({ issue: i.number, merged: false, result: `skipped: waiting on ${depsOf(i).filter((d) => !merged.has(d)).map((d) => `#${d}`).join(', ')}` })
         signal(); break
