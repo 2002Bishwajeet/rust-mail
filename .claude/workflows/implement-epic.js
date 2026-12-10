@@ -102,7 +102,8 @@ function skillsFor(issue) {
   const s = [repo('rust-best-practices'), repo('rust-testing'), '~/.claude/skills/ponytail/SKILL.md']
   if (/imap|smtp|sync|mcp|fixture|engine/.test(area)) s.push(repo('rust-async-patterns'))
   if (UI_AREAS.test(area)) {
-    s.push(repo('gpui-kit'), `${repo('gpui-kit-design-guides')} and docs/DESIGN.md (DESIGN.md wins where they differ)`, '~/.claude/skills/design-taste-frontend/SKILL.md (its app-screens guidance: apply the taste and anti-generic rules, not the web/CSS specifics)', '~/.claude/skills/emil-design-eng/SKILL.md', '~/.claude/skills/accessibility/SKILL.md')
+    // Function first until the owner's UI design session (docs/DESIGN.md): no taste/motion skills for now.
+    s.push(repo('gpui-kit'), `${repo('gpui-kit-design-guides')} and docs/DESIGN.md (DESIGN.md wins where they differ)`, '~/.claude/skills/accessibility/SKILL.md')
   }
   return `Before writing code, read these skills and follow them where they don't contradict CLAUDE.md, docs/DESIGN.md or the spec: ${s.map((p) => `\`${p}\``).join(', ')}.`
 }
