@@ -217,17 +217,14 @@ impl Store {
         messages: &[MessageSummary],
     ) -> Result<Vec<MessageId>> {
         let tx = self.write()?;
-        let account = AccountId(tx.query_row(
-            "SELECT account_id FROM mailboxes WHERE id = ?1",
+        let (account, role) = tx.query_row(
+            "SELECT account_id, role FROM mailboxes WHERE id = ?1",
             [mailbox.0],
-            |row| row.get(0),
-        )?);
-        let role = tx
-            .query_row("SELECT role FROM mailboxes WHERE id = ?1", [mailbox.0], |row| {
-                row.get::<_, Option<String>>(0)
-            })?
-            .as_deref()
-            .and_then(parse_role);
+            |row| {
+                let role: Option<String> = row.get(1)?;
+                Ok((AccountId(row.get(0)?), role.as_deref().and_then(parse_role)))
+            },
+        )?;
         let mut ids = Vec::with_capacity(messages.len());
         for message in messages {
             let envelope = &message.envelope;
