@@ -2,6 +2,7 @@
 //! shown as images with a hotspot over each link, or as simplified Markdown when the user asks
 //! for it or Blitz fails (ADR-0004).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -294,26 +295,21 @@ impl Reader {
             })
     }
 
-    fn render_remote_bar(&self, html: &SanitizedHtml, cx: &Context<Self>) -> Option<impl IntoElement> {
-        if html.remote_resources.is_empty() || !self.remote_bar_shown() {
+    fn render_remote_bar(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        if !self.remote_bar_shown() {
             return None;
         }
         let state = self.remote_content_state();
-        let (text, action) = match state {
-            RemoteState::Blocked => (
-                "Remote images and styles are blocked.".to_owned(),
-                "Load remote content",
-            ),
-            RemoteState::Loading => ("Loading remote content…".to_owned(), "Block remote content"),
-            RemoteState::Loaded => (
-                "Remote images and styles are loaded.".to_owned(),
-                "Block remote content",
-            ),
-            RemoteState::Failed(1) => ("1 remote item did not load.".to_owned(), "Block remote content"),
-            RemoteState::Failed(count) => (
-                format!("{count} remote items did not load."),
-                "Block remote content",
-            ),
+        let text: Cow<str> = match state {
+            RemoteState::Blocked => "Remote images and styles are blocked.".into(),
+            RemoteState::Loading => "Loading remote content…".into(),
+            RemoteState::Loaded => "Remote images and styles are loaded.".into(),
+            RemoteState::Failed(1) => "1 remote item did not load.".into(),
+            RemoteState::Failed(count) => format!("{count} remote items did not load.").into(),
+        };
+        let action = match state {
+            RemoteState::Blocked => "Load remote content",
+            _ => "Block remote content",
         };
         let theme = cx.theme();
         let space = theme.spacing_tokens();
@@ -452,12 +448,7 @@ impl Render for Reader {
             .min_w_0()
             .min_h_0()
             .child(self.render_header(&message, cx))
-            .children(
-                message
-                    .html
-                    .as_deref()
-                    .and_then(|html| self.render_remote_bar(html, cx)),
-            )
+            .children(self.render_remote_bar(cx))
             .child(
                 div()
                     .px(space.xl)

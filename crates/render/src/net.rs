@@ -95,6 +95,11 @@ impl Fetcher {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn fail(&self, fetch: Fetch, message: String) {
+        self.failed.fetch_add(1, Ordering::SeqCst);
+        fetch.handler.error(fetch.requested, message);
+    }
+
     fn work(&self) {
         while let Some(fetch) = self.next_fetch() {
             let body = self.agent.get(&fetch.url).call().and_then(|mut response| {
@@ -106,16 +111,10 @@ impl Fetcher {
             });
             match body {
                 Ok(bytes) if !self.take_image_bytes(&bytes) => {
-                    self.failed.fetch_add(1, Ordering::SeqCst);
-                    fetch
-                        .handler
-                        .error(fetch.requested, "the image is too large".to_owned());
+                    self.fail(fetch, "the image is too large".to_owned())
                 }
                 Ok(bytes) => fetch.handler.bytes(fetch.requested, bytes.into()),
-                Err(error) => {
-                    self.failed.fetch_add(1, Ordering::SeqCst);
-                    fetch.handler.error(fetch.requested, error.to_string());
-                }
+                Err(error) => self.fail(fetch, error.to_string()),
             }
         }
     }
