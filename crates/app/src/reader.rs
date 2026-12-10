@@ -541,7 +541,8 @@ mod tests {
                 .unwrap();
         }
         cx.update_window(window, |_, window, cx| {
-            window.click_at(("simplified-text", 1u64), point(px(4.), px(8.)), cx)
+            let space = cx.theme().spacing_tokens();
+            window.click_at(("simplified-text", 1u64), point(space.xs, space.sm), cx)
         })
         .unwrap();
         cx.opened_url()
