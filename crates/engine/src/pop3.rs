@@ -195,7 +195,8 @@ fn due_for_removal(listing: &[Listed], downloads: &[Download], days: u32, now: S
 /// than the server's LOGIN-DELAY, even when woken.
 ///
 /// A failed session is retried after a pause that doubles from 1 s to 5 min, or, when the server
-/// put it off ([`Error::Deferred`], such as for a maildrop in use), from 1 min to 1 h. Returns
+/// put it off ([`Error::Deferred`], such as for a maildrop in use), from 1 min to 1 h, and is never
+/// shorter than the LOGIN-DELAY of the last session that logged in. Returns
 /// only when the server refuses the login: retrying a refused password risks a lockout.
 pub async fn watch_pop3<S, C, Z, W>(
     mut connect: impl FnMut() -> C,
@@ -213,22 +214,25 @@ where
     W: Future<Output = ()>,
 {
     let mut retry = None;
+    let mut login_delay = Duration::ZERO;
     loop {
         let polled = match connect().await {
-            Ok(mut pop3) => poll(
-                &mut pop3,
-                store,
-                account,
-                delete_after_days,
-                &LIMITS,
-                &mut on_event,
-            )
-            .await
-            .map(|more| (more, pop3.login_delay().unwrap_or_default())),
+            Ok(mut pop3) => {
+                login_delay = pop3.login_delay().unwrap_or_default();
+                poll(
+                    &mut pop3,
+                    store,
+                    account,
+                    delete_after_days,
+                    &LIMITS,
+                    &mut on_event,
+                )
+                .await
+            }
             Err(error) => Err(error),
         };
         match polled {
-            Ok((more, login_delay)) => {
+            Ok(more) => {
                 retry = None;
                 if more {
                     sleep(NEXT_SESSION.max(login_delay)).await;
@@ -246,8 +250,9 @@ where
                     Error::Deferred(_) => (FIRST_SERVER_WAIT, LAST_SERVER_WAIT),
                     _ => (FIRST_RETRY, LAST_RETRY),
                 };
-                let after = retry.map_or(first, |last_wait: Duration| (last_wait * 2).clamp(first, last));
-                retry = Some(after);
+                let backoff = retry.map_or(first, |last_wait: Duration| (last_wait * 2).clamp(first, last));
+                retry = Some(backoff);
+                let after = backoff.max(login_delay);
                 on_event(SyncEvent::Retrying { after, error });
                 sleep(after).await;
             }
@@ -680,6 +685,17 @@ mod tests {
         pop3.login_delay = Some(Duration::from_secs(120));
         let (sleeps, _) = watch(vec![Ok(pop3)], true).await;
         assert_eq!(sleeps, [Duration::from_secs(120), Duration::from_secs(180)]);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_fails_after_login_is_retried_no_sooner_than_its_login_delay() {
+        let log = Log::default();
+        let mut pop3 = FakePop3::new(&log, &["a"]);
+        pop3.login_delay = Some(Duration::from_secs(120));
+        pop3.fail_retrieve = Some(1);
+        let refused = Err(Error::Deferred("[LOGIN-DELAY] too soon".into()));
+        let (sleeps, _) = watch(vec![Ok(pop3), refused], false).await;
+        assert_eq!(sleeps, [Duration::from_secs(120), Duration::from_secs(120)]);
     }
 
     #[tokio::test]

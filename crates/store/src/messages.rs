@@ -32,8 +32,6 @@ const MESSAGE_COLUMNS: &str = "m.id, c.mailbox_id, m.thread_id, m.body_fetched, 
 const FIRST_COPY: &str = "JOIN mailbox_messages c ON c.rowid = \
     (SELECT min(rowid) FROM mailbox_messages WHERE message_id = m.id)";
 
-/// A local mailbox, as a POP3 account's are, has no server to report its message count, so it is
-/// counted.
 const MAILBOX_COLUMNS: &str = "b.id, b.name, b.delimiter, b.role, b.uid_validity, b.uid_next, \
     IIF((SELECT protocol FROM accounts WHERE id = b.account_id) = 'pop3', \
         (SELECT count(*) FROM mailbox_messages WHERE mailbox_id = b.id), b.message_count), \
@@ -384,14 +382,7 @@ pub(crate) fn add_messages(
     mailbox: MailboxId,
     messages: &[MessageSummary],
 ) -> Result<Vec<MessageId>> {
-    let (account, role) = tx.query_row(
-        "SELECT account_id, role FROM mailboxes WHERE id = ?1",
-        [mailbox.0],
-        |row| {
-            let role: Option<String> = row.get(1)?;
-            Ok((AccountId(row.get(0)?), role.as_deref().and_then(parse_role)))
-        },
-    )?;
+    let (account, role) = owner(tx, mailbox)?;
     let mut ids = Vec::with_capacity(messages.len());
     for message in messages {
         let envelope = &message.envelope;
@@ -404,23 +395,49 @@ pub(crate) fn add_messages(
                 .execute(params![mailbox.0, id])?;
                 id
             }
-            None => {
-                let id = insert_message(tx, account, envelope)?;
-                thread::assign(tx, account, id, envelope)?;
-                let mut add_ref =
-                    tx.prepare_cached("INSERT INTO message_refs (message_id, ref) VALUES (?1, ?2)")?;
-                for reference in envelope.in_reply_to.iter().chain(&envelope.references) {
-                    add_ref.execute(params![id, reference])?;
-                }
-                index(tx, id, envelope, "")?;
-                id
-            }
+            None => new_message(tx, account, envelope)?,
         };
         contacts::record_envelope(tx, role, envelope)?;
         insert_copy(tx, id, mailbox, message)?;
         ids.push(MessageId(id));
     }
     Ok(ids)
+}
+
+/// Stores `message` in `mailbox` as a message of its own, even when the account has another with
+/// its Message-ID: a local copy is all there is of it, so it must not replace another's body.
+pub(crate) fn add_own_message(
+    tx: &Transaction,
+    mailbox: MailboxId,
+    message: &MessageSummary,
+) -> Result<MessageId> {
+    let (account, role) = owner(tx, mailbox)?;
+    let id = new_message(tx, account, &message.envelope)?;
+    contacts::record_envelope(tx, role, &message.envelope)?;
+    insert_copy(tx, id, mailbox, message)?;
+    Ok(MessageId(id))
+}
+
+fn owner(tx: &Transaction, mailbox: MailboxId) -> Result<(AccountId, Option<MailboxRole>)> {
+    Ok(tx.query_row(
+        "SELECT account_id, role FROM mailboxes WHERE id = ?1",
+        [mailbox.0],
+        |row| {
+            let role: Option<String> = row.get(1)?;
+            Ok((AccountId(row.get(0)?), role.as_deref().and_then(parse_role)))
+        },
+    )?)
+}
+
+fn new_message(tx: &Transaction, account: AccountId, envelope: &Envelope) -> Result<u64> {
+    let id = insert_message(tx, account, envelope)?;
+    thread::assign(tx, account, id, envelope)?;
+    let mut add_ref = tx.prepare_cached("INSERT INTO message_refs (message_id, ref) VALUES (?1, ?2)")?;
+    for reference in envelope.in_reply_to.iter().chain(&envelope.references) {
+        add_ref.execute(params![id, reference])?;
+    }
+    index(tx, id, envelope, "")?;
+    Ok(id)
 }
 
 pub(crate) fn set_body(tx: &Transaction, id: MessageId, raw: &[u8], text: &str) -> Result<()> {

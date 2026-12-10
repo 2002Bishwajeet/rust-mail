@@ -6,7 +6,7 @@ use engine::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::messages::{add_messages, non_zero, remove_copies, role_name, set_body};
+use crate::messages::{add_own_message, non_zero, remove_copies, role_name, set_body};
 use crate::outbox::{add_draft_versions, draft_versions};
 use crate::{Error, Result, Store};
 
@@ -137,7 +137,6 @@ pub(crate) fn create_local_mailboxes(tx: &Transaction, account: AccountId) -> Re
     Ok(())
 }
 
-/// Whether every mailbox of `account` is local, as a POP3 account's are.
 pub(crate) fn is_local(conn: &Connection, account: AccountId) -> Result<bool> {
     let local = conn
         .query_row(
@@ -149,7 +148,6 @@ pub(crate) fn is_local(conn: &Connection, account: AccountId) -> Result<bool> {
     Ok(local.unwrap_or(false))
 }
 
-/// Moves copies between local mailboxes, each to the next UID of `to`.
 pub(crate) fn move_local(tx: &Transaction, from: MailboxId, to: MailboxId, uids: &[Uid]) -> Result<()> {
     for &uid in uids {
         let new = next_uid(tx, to)?;
@@ -161,8 +159,6 @@ pub(crate) fn move_local(tx: &Transaction, from: MailboxId, to: MailboxId, uids:
     Ok(())
 }
 
-/// Saves a version of `draft` in the local Drafts mailbox in place of its earlier versions there
-/// and those in `replaces`.
 pub(crate) fn save_draft_local(
     tx: &Transaction,
     account: AccountId,
@@ -195,8 +191,6 @@ pub(crate) fn save_draft_local(
     add_draft_versions(tx, account, draft, &[saved])
 }
 
-/// Adds the raw message to the local `mailbox` under its next UID, with its body and search
-/// entry.
 fn append(tx: &Transaction, mailbox: MailboxId, raw: &[u8], flags: Flags) -> Result<Uid> {
     let uid = next_uid(tx, mailbox)?;
     let parsed = mail_mime::parse(raw);
@@ -207,9 +201,8 @@ fn append(tx: &Transaction, mailbox: MailboxId, raw: &[u8], flags: Flags) -> Res
         envelope: parsed.envelope,
         modseq: None,
     };
-    for id in add_messages(tx, mailbox, &[summary])? {
-        set_body(tx, id, raw, &text)?;
-    }
+    let id = add_own_message(tx, mailbox, &summary)?;
+    set_body(tx, id, raw, &text)?;
     Ok(uid)
 }
 

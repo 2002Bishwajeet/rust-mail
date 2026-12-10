@@ -135,6 +135,33 @@ fn a_download_lands_unread_in_the_local_inbox_with_its_body() {
 }
 
 #[test]
+fn downloads_sharing_a_message_id_keep_their_own_bodies_and_envelopes() {
+    let (_dir, mut store) = open();
+    let direct = raw("lunch");
+    let via_list = String::from_utf8(raw("lunch"))
+        .unwrap()
+        .replace("Subject: lunch", "Subject: [team] lunch")
+        .into_bytes();
+    store.save_download(ACCOUNT, &listed("direct"), &direct).unwrap();
+    store.save_download(ACCOUNT, &listed("list"), &via_list).unwrap();
+    let inbox = mailbox(&store, MailboxRole::Inbox);
+    let stored: Vec<(String, Option<Vec<u8>>)> = [uid(1), uid(2)]
+        .into_iter()
+        .map(|uid| {
+            let message = store.message_at(inbox, uid).unwrap().unwrap();
+            (message.envelope.subject.unwrap(), store.body(message.id).unwrap())
+        })
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            ("lunch".to_owned(), Some(direct)),
+            ("[team] lunch".to_owned(), Some(via_list))
+        ]
+    );
+}
+
+#[test]
 fn downloads_take_the_next_local_uids() {
     let (_dir, mut store) = open();
     download(&mut store, "lunch");

@@ -12,3 +12,7 @@ CREATE TABLE pop3_downloads (
     downloaded_at INTEGER NOT NULL,
     PRIMARY KEY (account_id, uidl)
 ) WITHOUT ROWID;
+
+-- A POP3 account keeps each message it stores locally, even when two share a Message-ID.
+DROP INDEX messages_by_message_id;
+CREATE INDEX messages_by_message_id ON messages (account_id, message_id);

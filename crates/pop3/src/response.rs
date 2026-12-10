@@ -113,7 +113,6 @@ fn trim_end(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-/// One POP3 connection: commands out, bounded responses in.
 pub(crate) struct Connection<S> {
     stream: BufReader<S>,
 }
@@ -139,7 +138,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         self.stream.get_ref()
     }
 
-    /// Sends `command` and reads its status line.
     pub(crate) async fn command(&mut self, command: &str) -> Result<Reply> {
         if command.contains(['\r', '\n']) {
             return Err(Error::Protocol("line break in a POP3 command".into()));
@@ -171,7 +169,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         }
     }
 
-    /// One line, with its line end, of at most `max` octets.
     async fn line(&mut self, max: usize) -> Result<Vec<u8>> {
         let mut line = Vec::new();
         loop {
