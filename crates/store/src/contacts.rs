@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{Result, Store};
 
+const COUNTED_KEY_LEN: usize = 16;
+
 #[derive(Clone, Copy)]
 enum Direction {
     Sent,
@@ -20,7 +22,7 @@ impl Store {
     pub fn record_sent(&mut self, message_id: &str, recipients: &[Address], at: SystemTime) -> Result<()> {
         let tx = self.write()?;
         if first_count(&tx, Direction::Sent, Some(message_id), &Envelope::default())? {
-            for recipient in recipients {
+            for recipient in distinct(recipients) {
                 record(&tx, recipient, Direction::Sent, at)?;
             }
         }
@@ -50,8 +52,6 @@ impl Store {
     }
 }
 
-/// `words` is lower-cased and every word is preceded by a space, so the pattern's literal space
-/// lets GLOB skip straight to word starts instead of testing every offset.
 fn glob_containing_word_start(prefix: &str) -> String {
     let mut pattern = String::from("* ");
     for c in prefix.chars() {
@@ -68,8 +68,6 @@ fn glob_containing_word_start(prefix: &str) -> String {
     pattern
 }
 
-/// Counts the people in a stored envelope, once per message. Nothing is counted in Drafts,
-/// Trash or Junk.
 pub(crate) fn record_envelope(
     tx: &Transaction,
     role: Option<MailboxRole>,
@@ -81,7 +79,7 @@ pub(crate) fn record_envelope(
         Some(MailboxRole::Drafts | MailboxRole::Trash | MailboxRole::Junk) => {}
         _ if role == Some(MailboxRole::Sent) || sent_by_own_identity(tx, envelope)? => {
             if first_count(tx, Direction::Sent, message_id, envelope)? {
-                for recipient in envelope.to.iter().chain(&envelope.cc) {
+                for recipient in distinct(envelope.to.iter().chain(&envelope.cc)) {
                     record(tx, recipient, Direction::Sent, at)?;
                 }
             }
@@ -97,9 +95,6 @@ pub(crate) fn record_envelope(
     Ok(())
 }
 
-/// Marks a message as counted in `direction`; false if it already was. Without a Message-ID the
-/// message is told apart by its date, subject and people. The key is a truncated hash of stable
-/// fields, and the `counted_messages` table is append-only.
 fn first_count(
     tx: &Transaction,
     direction: Direction,
@@ -136,11 +131,19 @@ fn first_count(
             }
         }
     }
-    let key = hash.finalize()[..16].to_vec();
+    let key = hash.finalize()[..COUNTED_KEY_LEN].to_vec();
     let added = tx
         .prepare_cached("INSERT OR IGNORE INTO counted_messages (key) VALUES (?1)")?
         .execute([key])?;
     Ok(added > 0)
+}
+
+fn distinct<'a>(addresses: impl IntoIterator<Item = &'a Address>) -> Vec<&'a Address> {
+    let mut seen = std::collections::HashSet::new();
+    addresses
+        .into_iter()
+        .filter(|a| seen.insert(a.email.trim().to_lowercase()))
+        .collect()
 }
 
 fn is_own_address(tx: &Transaction, email: &str) -> Result<bool> {
@@ -149,7 +152,6 @@ fn is_own_address(tx: &Transaction, email: &str) -> Result<bool> {
         .query_row([email], |row| row.get(0))?)
 }
 
-/// A copy of a sent message can sit outside Sent (All Mail, Archive), so its sender decides.
 fn sent_by_own_identity(tx: &Transaction, envelope: &Envelope) -> Result<bool> {
     for sender in &envelope.from {
         if is_own_address(tx, &sender.email.trim().to_lowercase())? {
@@ -254,6 +256,30 @@ mod tests {
             },
             modseq: None,
         }
+    }
+
+    #[test]
+    fn a_repeated_recipient_counts_once_per_message() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let ada = person("Ada", "ada@example.com");
+        let ada_again = person("", " ADA@example.com ");
+        store
+            .record_sent("m1", &[ada.clone(), ada_again.clone()], at(1))
+            .unwrap();
+        let sent = mailbox(&mut store, "Sent", Some(MailboxRole::Sent));
+        let mut msg = message(1, person("", "me@example.com"), vec![ada.clone()], 2);
+        msg.envelope.cc = vec![ada_again];
+        store.add_messages(sent, &[msg]).unwrap();
+        let count: i64 = store
+            .conn
+            .query_row(
+                "SELECT sent_count FROM contacts WHERE address = 'ada@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
     }
 
     #[test]

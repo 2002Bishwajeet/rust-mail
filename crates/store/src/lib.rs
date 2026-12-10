@@ -61,7 +61,6 @@ impl Store {
             other => other?,
         }
         enable_wal(&conn)?;
-        // A cache smaller than the contacts index makes every suggest() re-decrypt its pages.
         conn.execute_batch(
             "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -8000;",
         )?;
