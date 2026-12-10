@@ -1,0 +1,334 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use engine::{Address, Envelope, MailboxRole};
+use rusqlite::{Transaction, params};
+
+use crate::{Result, Store};
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Sent,
+    Received,
+}
+
+impl Store {
+    /// Counts `recipients` as sent-to at `at`. Use it when a message is sent; messages stored in
+    /// a Sent mailbox are counted by `add_messages`, so a sent message counts again once its
+    /// copy is synced.
+    pub fn record_sent(&mut self, recipients: &[Address], at: SystemTime) -> Result<()> {
+        let tx = self.write()?;
+        for recipient in recipients {
+            record(&tx, recipient, Direction::Sent, at)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Up to `limit` known addresses whose address or any word of whose name starts with
+    /// `prefix`, ignoring case. Addresses sent to come first, most often first, then the most
+    /// recently seen.
+    pub fn suggest(&self, prefix: &str, limit: usize) -> Result<Vec<Address>> {
+        let prefix = prefix.trim().to_lowercase();
+        if prefix.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT name, address FROM contacts WHERE instr(words, ?1) > 0
+             ORDER BY sent_count DESC, last_seen DESC, received_count DESC, address LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![format!(" {prefix}"), limit], |row| {
+            Ok(Address {
+                name: row.get(0)?,
+                email: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// Counts the people in a newly stored envelope. Nothing is counted in Drafts, Trash or Junk.
+pub(crate) fn record_envelope(
+    tx: &Transaction,
+    role: Option<MailboxRole>,
+    envelope: &Envelope,
+) -> Result<()> {
+    let at = envelope.date.unwrap_or(UNIX_EPOCH);
+    match role {
+        Some(MailboxRole::Drafts | MailboxRole::Trash | MailboxRole::Junk) => {}
+        Some(MailboxRole::Sent) => {
+            for recipient in envelope.to.iter().chain(&envelope.cc) {
+                record(tx, recipient, Direction::Sent, at)?;
+            }
+        }
+        _ => {
+            for sender in &envelope.from {
+                record(tx, sender, Direction::Received, at)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record(tx: &Transaction, address: &Address, direction: Direction, at: SystemTime) -> Result<()> {
+    let email = address.email.trim().to_lowercase();
+    if email.is_empty() {
+        return Ok(());
+    }
+    let name = address.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    let words = format!(" {} {email}", name.map(str::to_lowercase).unwrap_or_default());
+    let at = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (sent, received) = match direction {
+        Direction::Sent => (1, 0),
+        Direction::Received => (0, 1),
+    };
+    tx.prepare_cached(
+        "INSERT INTO contacts (address, name, words, last_seen, sent_count, received_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (address) DO UPDATE SET
+             name = IIF(?2 IS NOT NULL AND (name IS NULL OR ?4 >= last_seen), ?2, name),
+             words = IIF(?2 IS NOT NULL AND (name IS NULL OR ?4 >= last_seen), ?3, words),
+             last_seen = max(last_seen, ?4),
+             sent_count = sent_count + ?5,
+             received_count = received_count + ?6",
+    )?
+    .execute(params![email, name, words, at, sent, received])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use engine::{Account, AccountId, Flags, Identities, Identity, Mailbox, MessageSummary, TlsMode, Uid};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{KeySource, MailboxId, TestKey};
+
+    fn store(dir: &TempDir) -> Store {
+        Store::open(&dir.path().join("mail.db"), &TestKey.key().unwrap()).unwrap()
+    }
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn person(name: &str, email: &str) -> Address {
+        Address {
+            name: (!name.is_empty()).then(|| name.to_owned()),
+            email: email.to_owned(),
+        }
+    }
+
+    fn emails(found: Vec<Address>) -> Vec<String> {
+        found.into_iter().map(|a| a.email).collect()
+    }
+
+    fn mailbox(store: &mut Store, name: &str, role: Option<MailboxRole>) -> MailboxId {
+        if store.accounts().unwrap().is_empty() {
+            let identity = Identity {
+                name: None,
+                email: "me@example.com".into(),
+                reply_to: None,
+                signature: String::new(),
+            };
+            store
+                .save_account(&Account {
+                    id: AccountId(1),
+                    host: "localhost".into(),
+                    port: 993,
+                    tls: TlsMode::Implicit,
+                    username: "me".into(),
+                    identities: Identities::new(identity),
+                })
+                .unwrap();
+        }
+        let mailbox = Mailbox {
+            name: name.into(),
+            delimiter: None,
+            role,
+            sync: None,
+        };
+        store.save_mailbox(AccountId(1), &mailbox).unwrap()
+    }
+
+    fn message(uid: u32, from: Address, to: Vec<Address>, date: u64) -> MessageSummary {
+        MessageSummary {
+            uid: Uid::new(uid).unwrap(),
+            flags: Flags::default(),
+            envelope: Envelope {
+                from: vec![from],
+                to,
+                date: Some(at(date)),
+                ..Envelope::default()
+            },
+            modseq: None,
+        }
+    }
+
+    #[test]
+    fn matches_name_words_and_address_prefixes_ignoring_case() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        store
+            .record_sent(&[person("Ada Lovelace", "Ada@Example.com")], at(1))
+            .unwrap();
+        for prefix in ["ada", "ADA", "love", "Lovelace", "ada@ex", "ada lo"] {
+            let found = store.suggest(prefix, 5).unwrap();
+            assert_eq!(emails(found), ["ada@example.com"], "{prefix}");
+        }
+        assert!(store.suggest("vela", 5).unwrap().is_empty());
+        assert!(store.suggest("example.com", 5).unwrap().is_empty());
+        assert!(store.suggest("", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn matches_unicode_names_case_insensitively() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        store
+            .record_sent(
+                &[
+                    person("Émile Zola", "emile@example.com"),
+                    person("Müller, Jürgen", "jm@example.com"),
+                    person("Ørsted", "hco@example.com"),
+                    person("李雷", "lilei@example.cn"),
+                ],
+                at(1),
+            )
+            .unwrap();
+        assert_eq!(emails(store.suggest("émi", 5).unwrap()), ["emile@example.com"]);
+        assert_eq!(emails(store.suggest("ÉMI", 5).unwrap()), ["emile@example.com"]);
+        assert_eq!(emails(store.suggest("jürg", 5).unwrap()), ["jm@example.com"]);
+        assert_eq!(emails(store.suggest("MÜL", 5).unwrap()), ["jm@example.com"]);
+        assert_eq!(emails(store.suggest("ørs", 5).unwrap()), ["hco@example.com"]);
+        assert_eq!(emails(store.suggest("李", 5).unwrap()), ["lilei@example.cn"]);
+    }
+
+    #[test]
+    fn sent_to_ranks_above_received_from_however_recent() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let inbox = mailbox(&mut store, "INBOX", Some(MailboxRole::Inbox));
+        let sent = mailbox(&mut store, "Sent", Some(MailboxRole::Sent));
+        let me = person("", "me@example.com");
+        let recent = message(1, person("Sam Recent", "sam@example.com"), vec![me.clone()], 900);
+        store.add_messages(inbox, &[recent]).unwrap();
+        let old = message(1, me, vec![person("Sal Old", "sal@example.com")], 10);
+        store.add_messages(sent, &[old]).unwrap();
+        assert_eq!(
+            emails(store.suggest("sa", 5).unwrap()),
+            ["sal@example.com", "sam@example.com"]
+        );
+    }
+
+    #[test]
+    fn more_sent_ranks_higher_then_recency() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let often = person("", "often@example.com");
+        store.record_sent(std::slice::from_ref(&often), at(1)).unwrap();
+        store.record_sent(&[often], at(2)).unwrap();
+        store
+            .record_sent(&[person("", "old@example.com")], at(5))
+            .unwrap();
+        store
+            .record_sent(&[person("", "new@example.com")], at(9))
+            .unwrap();
+        assert_eq!(
+            emails(store.suggest("@", 5).unwrap()),
+            ["often@example.com", "new@example.com", "old@example.com"]
+        );
+    }
+
+    #[test]
+    fn received_from_ranks_by_recency() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let inbox = mailbox(&mut store, "INBOX", Some(MailboxRole::Inbox));
+        let me = person("", "me@example.com");
+        let messages = [
+            message(1, person("", "older@example.com"), vec![me.clone()], 10),
+            message(2, person("", "newer@example.com"), vec![me], 20),
+        ];
+        store.add_messages(inbox, &messages).unwrap();
+        assert_eq!(
+            emails(store.suggest("@", 5).unwrap()),
+            ["newer@example.com", "older@example.com"]
+        );
+    }
+
+    #[test]
+    fn limit_caps_the_result() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let people: Vec<Address> = (0..10)
+            .map(|i| person("", &format!("a{i}@example.com")))
+            .collect();
+        store.record_sent(&people, at(1)).unwrap();
+        assert_eq!(store.suggest("a", 3).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn latest_name_wins_and_an_unnamed_sighting_keeps_it() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        for (name, secs) in [("Bob", 1), ("Robert Smith", 2), ("", 3), ("Stale", 1)] {
+            store
+                .record_sent(&[person(name, "bob@example.com")], at(secs))
+                .unwrap();
+        }
+        let found = store.suggest("rob", 5).unwrap();
+        assert_eq!(found, [person("Robert Smith", "bob@example.com")]);
+        assert!(store.suggest("stale", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn drafts_trash_and_junk_are_not_counted() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        for (name, role) in [
+            ("Drafts", MailboxRole::Drafts),
+            ("Trash", MailboxRole::Trash),
+            ("Junk", MailboxRole::Junk),
+        ] {
+            let id = mailbox(&mut store, name, Some(role));
+            let from = person("", "spam@example.com");
+            let summary = message(1, from, vec![person("", "x@example.com")], 1);
+            store.add_messages(id, &[summary]).unwrap();
+        }
+        assert!(store.suggest("@", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_second_copy_of_a_message_is_not_counted_again() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let inbox = mailbox(&mut store, "INBOX", Some(MailboxRole::Inbox));
+        let archive = mailbox(&mut store, "Archive", Some(MailboxRole::Archive));
+        let mut summary = message(1, person("", "a@example.com"), vec![], 1);
+        summary.envelope.message_id = Some("one@example.com".into());
+        store.add_messages(inbox, std::slice::from_ref(&summary)).unwrap();
+        store.add_messages(archive, &[summary]).unwrap();
+        let count: u32 = store
+            .conn
+            .query_row("SELECT received_count FROM contacts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn suggests_within_5_ms_among_20000_contacts() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let people: Vec<Address> = (0..20_000)
+            .map(|i| person(&format!("Person Number{i}"), &format!("user{i}@example.com")))
+            .collect();
+        store.record_sent(&people, at(1)).unwrap();
+        let started = std::time::Instant::now();
+        let found = store.suggest("number1", 8).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(found.len(), 8);
+        assert!(elapsed < Duration::from_millis(5), "{elapsed:?}");
+    }
+}

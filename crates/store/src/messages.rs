@@ -6,7 +6,7 @@ use engine::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use crate::{Error, Result, Store, thread};
+use crate::{Error, Result, Store, contacts, thread};
 
 /// Local identifier of a stored mailbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -222,6 +222,12 @@ impl Store {
             [mailbox.0],
             |row| row.get(0),
         )?);
+        let role = tx
+            .query_row("SELECT role FROM mailboxes WHERE id = ?1", [mailbox.0], |row| {
+                row.get::<_, Option<String>>(0)
+            })?
+            .as_deref()
+            .and_then(parse_role);
         let mut ids = Vec::with_capacity(messages.len());
         for message in messages {
             let envelope = &message.envelope;
@@ -236,6 +242,7 @@ impl Store {
                         add_ref.execute(params![id, reference])?;
                     }
                     index(&tx, id, envelope, "")?;
+                    contacts::record_envelope(&tx, role, envelope)?;
                     id
                 }
             };

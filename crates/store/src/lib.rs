@@ -1,5 +1,6 @@
 //! The local mail database: SQLCipher-encrypted SQLite with an FTS5 search index (ADR-0003).
 
+mod contacts;
 mod key;
 mod messages;
 mod thread;
@@ -36,7 +37,10 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_contacts.sql"),
+];
 
 /// One profile's database. Not `Sync`: give each thread its own `Store`.
 pub struct Store {
@@ -210,6 +214,7 @@ mod tests {
             "agent_log",
             "attachments",
             "bodies",
+            "contacts",
             "identities",
             "mailbox_messages",
             "mailboxes",
