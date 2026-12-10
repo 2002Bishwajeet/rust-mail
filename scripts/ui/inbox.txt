@@ -1,0 +1,9 @@
+# The inbox at 1280x800 in light and dark, then 5,000 rows down (message 5000 selected).
+appearance light
+screenshot inbox-light.png
+appearance dark
+screenshot inbox-dark.png
+key j 5000
+screenshot inbox-row-5000-dark.png
+appearance light
+screenshot inbox-row-5000-light.png

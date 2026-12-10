@@ -1,0 +1,140 @@
+use gpui_kit::SharedString;
+
+const SENDERS: [&str; 16] = [
+    "Ada Lovelace",
+    "Grace Hopper",
+    "Alan Turing",
+    "Katherine Johnson",
+    "Linus Torvalds",
+    "Margaret Hamilton",
+    "Dennis Ritchie",
+    "Barbara Liskov",
+    "Ken Thompson",
+    "Frances Allen",
+    "Donald Knuth",
+    "Radia Perlman",
+    "GitHub",
+    "Hetzner Billing",
+    "Deutsche Bahn",
+    "Mailing list: rust-users",
+];
+
+const SUBJECTS: [&str; 12] = [
+    "Invoice {} for your account",
+    "Build {} passed on main",
+    "Re: notes from the planning call ({})",
+    "Your order {} has shipped",
+    "Ticket {}: login fails on Wayland",
+    "Weekly digest, issue {}",
+    "Fwd: slides for talk {}",
+    "Booking confirmation {}",
+    "Re: review of patch {}",
+    "Reminder: dentist appointment {}",
+    "[rust-users] Thread {}: async traits",
+    "Draft agenda {} for Thursday",
+];
+
+const MINUTES_BETWEEN_MESSAGES: u32 = 37;
+/// The fake inbox's "now": 9 December 2026, 18:00.
+const ANCHOR_DAY_OF_YEAR: u32 = 343;
+const ANCHOR_MINUTE_OF_DAY: u32 = 18 * 60;
+const MONTHS: [(&str, u32); 12] = [
+    ("Jan", 31),
+    ("Feb", 28),
+    ("Mar", 31),
+    ("Apr", 30),
+    ("May", 31),
+    ("Jun", 30),
+    ("Jul", 31),
+    ("Aug", 31),
+    ("Sep", 30),
+    ("Oct", 31),
+    ("Nov", 30),
+    ("Dec", 31),
+];
+
+/// A fake message summary for the list spike (#11); real data arrives with the store.
+pub struct Message {
+    pub(crate) uid: u64,
+    pub(crate) sender: &'static str,
+    pub(crate) subject: SharedString,
+    pub(crate) unread: bool,
+    minutes_ago: u32,
+}
+
+impl Message {
+    /// "18:00" for today, "Dec 8" for earlier days.
+    pub(crate) fn date_label(&self) -> SharedString {
+        let minutes_since_new_year =
+            (ANCHOR_DAY_OF_YEAR - 1) * 24 * 60 + ANCHOR_MINUTE_OF_DAY - self.minutes_ago;
+        let day_of_year = minutes_since_new_year / (24 * 60) + 1;
+        if day_of_year == ANCHOR_DAY_OF_YEAR {
+            let minute_of_day = minutes_since_new_year % (24 * 60);
+            return format!("{:02}:{:02}", minute_of_day / 60, minute_of_day % 60).into();
+        }
+        let mut day = day_of_year;
+        for (month, length) in MONTHS {
+            if day <= length {
+                return format!("{month} {day}").into();
+            }
+            day -= length;
+        }
+        unreachable!("the fake inbox stays within one year")
+    }
+}
+
+/// `count` deterministic messages, newest first; every third is unread.
+pub fn fake_messages(count: usize) -> Vec<Message> {
+    (0..count)
+        .map(|index| {
+            let uid = (count - index) as u64;
+            Message {
+                uid,
+                sender: SENDERS[index % SENDERS.len()],
+                subject: SUBJECTS[index % SUBJECTS.len()]
+                    .replace("{}", &uid.to_string())
+                    .into(),
+                unread: index % 3 == 0,
+                minutes_ago: index as u32 * MINUTES_BETWEEN_MESSAGES,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fake_messages_returns_the_requested_count() {
+        assert_eq!(fake_messages(10_000).len(), 10_000);
+    }
+
+    #[test]
+    fn every_third_message_is_unread() {
+        let unread = fake_messages(10_000)
+            .iter()
+            .filter(|message| message.unread)
+            .count();
+        assert_eq!(unread, 3_334);
+    }
+
+    #[test]
+    fn subjects_number_messages_from_the_oldest() {
+        let messages = fake_messages(10_000);
+        assert_eq!(messages[0].subject, "Invoice 10000 for your account");
+        assert_eq!(messages[9_999].subject, "Your order 1 has shipped");
+    }
+
+    #[test]
+    fn todays_messages_show_the_time() {
+        assert_eq!(fake_messages(2)[1].date_label(), "17:23");
+    }
+
+    #[test]
+    fn older_messages_show_month_and_day() {
+        let messages = fake_messages(10_000);
+        assert_eq!(messages[100].date_label(), "Dec 7");
+        assert_eq!(messages[9_999].date_label(), "Mar 27");
+    }
+}

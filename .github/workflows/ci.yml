@@ -36,7 +36,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest,cargo-deny
-      - run: scripts/gate.sh
+      # PRs check only the crates they affect (scripts/affected.sh); main gets the full gate after each merge.
+      - run: scripts/gate.sh ${{ github.event_name == 'pull_request' && '--changed' || '' }}
 
   ui:
     name: ui
@@ -46,13 +47,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Does this change touch the app?
+        id: scope
+        run: |
+          if [ "${{ github.event_name }}" != pull_request ] || scripts/affected.sh | grep -qwE 'ALL|app'; then echo run=true >> "$GITHUB_OUTPUT"
+          else echo "app not affected; skipping UI checks"; fi
       - name: System libraries (GPUI, xvfb, lavapipe)
+        if: steps.scope.outputs.run == 'true'
         run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev libxcb1-dev libx11-xcb-dev libasound2-dev libssl-dev pkg-config xvfb xauth mesa-vulkan-drivers fonts-dejavu-core
-      - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - if: steps.scope.outputs.run == 'true'
+        run: rustup show active-toolchain || rustup toolchain install
+      - if: steps.scope.outputs.run == 'true'
+        uses: Swatinem/rust-cache@v2
         with:
           key: ui
       - name: UI checks (screenshots + RSS budget)
+        if: steps.scope.outputs.run == 'true'
         run: |
           if [ -x scripts/ui-check.sh ]; then scripts/ui-check.sh
           else echo "no UI yet"; fi
