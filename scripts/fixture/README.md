@@ -11,7 +11,7 @@ scripts/fixture/stop.sh   # stop but keep the data, as an outage would (up.sh re
 scripts/fixture/down.sh   # stop and delete all data
 ```
 
-`up.sh` is idempotent. `seed.sh` deletes every account and starts over, so run it whenever you want the known state back.
+`up.sh` is idempotent; it recreates a container made before the POP3 ports were published. `seed.sh` deletes every account and starts over, so run it whenever you want the known state back.
 
 | What | Value |
 |---|---|

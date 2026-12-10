@@ -192,8 +192,8 @@ mod tests {
     use std::time::Duration;
 
     use engine::{
-        Account, AccountId, Flags, Identities, Identity, Mailbox, MailboxId, MessageSummary, Protocol, TlsMode,
-        Uid,
+        Account, AccountId, Flags, Identities, Identity, Mailbox, MailboxId, MessageSummary, Protocol,
+        TlsMode, Uid,
     };
     use tempfile::TempDir;
 

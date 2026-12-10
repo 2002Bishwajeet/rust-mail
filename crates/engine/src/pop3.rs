@@ -178,9 +178,9 @@ fn due_for_removal(listing: &[Listed], downloads: &[Download], days: u32, now: S
         .iter()
         .filter(|l| listed[l.uidl.as_str()] == 1)
         .filter(|l| {
-            downloaded.get(l.uidl.as_str()).is_some_and(|d| {
-                d.size == l.size && now.duration_since(d.at).unwrap_or_default() >= age
-            })
+            downloaded
+                .get(l.uidl.as_str())
+                .is_some_and(|d| d.size == l.size && now.duration_since(d.at).unwrap_or_default() >= age)
         })
         .map(|l| l.number)
         .collect()
@@ -212,9 +212,16 @@ where
     let mut retry = None;
     loop {
         let polled = match connect().await {
-            Ok(mut pop3) => poll(&mut pop3, store, account, delete_after_days, &LIMITS, &mut on_event)
-                .await
-                .map(|more| (more, pop3.login_delay().unwrap_or_default())),
+            Ok(mut pop3) => poll(
+                &mut pop3,
+                store,
+                account,
+                delete_after_days,
+                &LIMITS,
+                &mut on_event,
+            )
+            .await
+            .map(|more| (more, pop3.login_delay().unwrap_or_default())),
             Err(error) => Err(error),
         };
         match polled {
@@ -314,7 +321,10 @@ mod tests {
     #[test]
     fn zero_days_removes_a_download_at_once() {
         let listing = [listed(1, "a", 10)];
-        assert_eq!(due_for_removal(&listing, &[download("a", 10, 0)], 0, day_100()), [1]);
+        assert_eq!(
+            due_for_removal(&listing, &[download("a", 10, 0)], 0, day_100()),
+            [1]
+        );
     }
 
     #[test]
@@ -448,7 +458,12 @@ mod tests {
         log.lock().unwrap().clone()
     }
 
-    async fn poll_limited(pop3: &mut FakePop3, store: &mut FakeStore, days: Option<u32>, limits: &Limits) -> bool {
+    async fn poll_limited(
+        pop3: &mut FakePop3,
+        store: &mut FakeStore,
+        days: Option<u32>,
+        limits: &Limits,
+    ) -> bool {
         poll(pop3, store, ACCOUNT, days, limits, &mut drop).await.unwrap()
     }
 
@@ -456,12 +471,20 @@ mod tests {
     async fn each_message_is_stored_before_the_next_is_retrieved_and_quit_comes_last() {
         let log = Log::default();
         let mut store = store(&log);
-        poll_pop3(&mut FakePop3::new(&log, &["a", "b"]), &mut store, ACCOUNT, Some(0), drop)
-            .await
-            .unwrap();
+        poll_pop3(
+            &mut FakePop3::new(&log, &["a", "b"]),
+            &mut store,
+            ACCOUNT,
+            Some(0),
+            drop,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             entries(&log),
-            ["RETR 2", "stored b", "RETR 1", "stored a", "DELE 1", "DELE 2", "QUIT"]
+            [
+                "RETR 2", "stored b", "RETR 1", "stored a", "DELE 1", "DELE 2", "QUIT"
+            ]
         );
     }
 
@@ -480,8 +503,12 @@ mod tests {
         let log = Log::default();
         let mut store = store(&log);
         let mut pop3 = FakePop3::new(&log, &["a", "b"]);
-        poll_pop3(&mut pop3, &mut store, ACCOUNT, None, drop).await.unwrap();
-        poll_pop3(&mut pop3, &mut store, ACCOUNT, None, drop).await.unwrap();
+        poll_pop3(&mut pop3, &mut store, ACCOUNT, None, drop)
+            .await
+            .unwrap();
+        poll_pop3(&mut pop3, &mut store, ACCOUNT, None, drop)
+            .await
+            .unwrap();
         assert_eq!(store.inbox.len(), 2);
     }
 
@@ -505,8 +532,18 @@ mod tests {
             full: true,
             ..store(&log)
         };
-        let result = poll_pop3(&mut FakePop3::new(&log, &["a"]), &mut store, ACCOUNT, Some(0), drop).await;
-        assert_eq!((result.is_err(), entries(&log)), (true, vec!["RETR 1".to_owned()]));
+        let result = poll_pop3(
+            &mut FakePop3::new(&log, &["a"]),
+            &mut store,
+            ACCOUNT,
+            Some(0),
+            drop,
+        )
+        .await;
+        assert_eq!(
+            (result.is_err(), entries(&log)),
+            (true, vec!["RETR 1".to_owned()])
+        );
     }
 
     #[tokio::test]
@@ -525,9 +562,11 @@ mod tests {
             (
                 true,
                 false,
-                ["RETR 3", "stored c", "RETR 2", "stored b", "QUIT", "RETR 1", "stored a", "QUIT"]
-                    .map(String::from)
-                    .to_vec()
+                [
+                    "RETR 3", "stored c", "RETR 2", "stored b", "QUIT", "RETR 1", "stored a", "QUIT"
+                ]
+                .map(String::from)
+                .to_vec()
             )
         );
     }
@@ -537,7 +576,10 @@ mod tests {
         let log = Log::default();
         let mut store = store(&log);
         let mut pop3 = FakePop3::new(&log, &["a", "b"]);
-        let limits = Limits { removals: 1, ..LIMITS };
+        let limits = Limits {
+            removals: 1,
+            ..LIMITS
+        };
         let more = poll_limited(&mut pop3, &mut store, Some(0), &limits).await;
         let deletes = entries(&log).iter().filter(|e| e.starts_with("DELE")).count();
         assert_eq!((more, deletes), (true, 1));

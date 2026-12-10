@@ -2,8 +2,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use engine::{
     Account, AccountId, Action, Address, Envelope, FlagUpdate, Flags, Identities, Identity, Mailbox,
-    MailboxId, MailboxRole, MessageId, MessageSummary, ModSeq, Protocol, SyncState, ThreadId, TlsMode,
-    Uid, UidValidity,
+    MailboxId, MailboxRole, MessageId, MessageSummary, ModSeq, Protocol, SyncState, ThreadId, TlsMode, Uid,
+    UidValidity,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -59,7 +59,7 @@ impl Store {
                 delete_after_days,
             ],
         )?;
-        if protocol == "pop3" {
+        if matches!(account.protocol, Protocol::Pop3 { .. }) {
             pop3::create_local_mailboxes(&tx, account.id)?;
         }
         tx.execute("DELETE FROM identities WHERE account_id = ?1", [account.id.0])?;

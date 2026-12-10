@@ -98,7 +98,12 @@ pub(crate) fn create_local_mailboxes(tx: &Transaction, account: AccountId) -> Re
          VALUES (?1, ?2, ?3, ?4, 1, 0) ON CONFLICT (account_id, name) DO NOTHING",
     )?;
     for (name, role) in LOCAL_MAILBOXES {
-        create.execute(params![account.0, name, role_name(role), LOCAL_UID_VALIDITY.get()])?;
+        create.execute(params![
+            account.0,
+            name,
+            role_name(role),
+            LOCAL_UID_VALIDITY.get()
+        ])?;
     }
     Ok(())
 }

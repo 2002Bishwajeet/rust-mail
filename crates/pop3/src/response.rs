@@ -66,7 +66,12 @@ pub(crate) fn listing_line(line: &[u8]) -> Result<(u32, String)> {
         let number: u32 = number.parse().ok()?;
         (printable && number > 0).then(|| (number, arg.to_owned()))
     })
-    .ok_or_else(|| Error::Protocol(format!("not a POP3 listing line: {:?}", String::from_utf8_lossy(line))))
+    .ok_or_else(|| {
+        Error::Protocol(format!(
+            "not a POP3 listing line: {:?}",
+            String::from_utf8_lossy(line)
+        ))
+    })
 }
 
 /// The APOP timestamp in a greeting, `<...>` with its brackets (RFC 1939 §7).
@@ -190,7 +195,10 @@ mod tests {
 
     #[test]
     fn err_status_keeps_its_text() {
-        assert_eq!(status(b"-ERR no such message\r\n").unwrap(), Reply::Err("no such message".into()));
+        assert_eq!(
+            status(b"-ERR no such message\r\n").unwrap(),
+            Reply::Err("no such message".into())
+        );
     }
 
     #[test]
@@ -230,7 +238,10 @@ mod tests {
 
     #[test]
     fn listing_lines_have_a_number_and_an_argument() {
-        assert_eq!(listing_line(b"3 QhdPYR:00WBw1Ph7x7\r\n").unwrap(), (3, "QhdPYR:00WBw1Ph7x7".into()));
+        assert_eq!(
+            listing_line(b"3 QhdPYR:00WBw1Ph7x7\r\n").unwrap(),
+            (3, "QhdPYR:00WBw1Ph7x7".into())
+        );
     }
 
     #[test]
@@ -266,7 +277,10 @@ mod tests {
 
     #[test]
     fn login_delay_is_read_from_capa() {
-        assert_eq!(login_delay(b"TOP\r\nLOGIN-DELAY 900\r\nUIDL\r\n"), Some(Duration::from_secs(900)));
+        assert_eq!(
+            login_delay(b"TOP\r\nLOGIN-DELAY 900\r\nUIDL\r\n"),
+            Some(Duration::from_secs(900))
+        );
     }
 
     #[test]
@@ -275,12 +289,16 @@ mod tests {
     }
 
     async fn read_multiline(input: &[u8], max: usize) -> Result<Vec<u8>> {
-        Connection::new(tokio::io::join(input, tokio::io::sink())).multiline(max).await
+        Connection::new(tokio::io::join(input, tokio::io::sink()))
+            .multiline(max)
+            .await
     }
 
     #[tokio::test]
     async fn a_multiline_body_is_unstuffed_and_ends_before_the_dot() {
-        let body = read_multiline(b"a\r\n..b\r\n.\r\n+OK next\r\n", 100).await.unwrap();
+        let body = read_multiline(b"a\r\n..b\r\n.\r\n+OK next\r\n", 100)
+            .await
+            .unwrap();
         assert_eq!(body, b"a\r\n.b\r\n");
     }
 

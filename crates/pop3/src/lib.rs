@@ -126,7 +126,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Pop3Session for Session<S> {
             .into_iter()
             .map(|(number, uidl)| {
                 let size = sizes.get(&number).and_then(|size| size.parse().ok());
-                let size = size.ok_or_else(|| Error::Protocol(format!("no size listed for message {number}")))?;
+                let size =
+                    size.ok_or_else(|| Error::Protocol(format!("no size listed for message {number}")))?;
                 Ok(Listed { number, uidl, size })
             })
             .collect()
@@ -168,7 +169,9 @@ mod tests {
 
     /// A session whose server answers with `replies`, in order.
     async fn scripted(replies: &'static str) -> Scripted {
-        Session::start(join(replies.as_bytes(), Vec::new())).await.unwrap()
+        Session::start(join(replies.as_bytes(), Vec::new()))
+            .await
+            .unwrap()
     }
 
     fn sent(session: &Scripted) -> String {
@@ -184,9 +187,13 @@ mod tests {
 
     #[tokio::test]
     async fn logs_in_with_apop_when_the_greeting_offers_it() {
-        let mut session = scripted("+OK POP3 server ready <1896.697170952@dbc.mtview.ca.us>\r\n+OK\r\n-ERR\r\n").await;
+        let mut session =
+            scripted("+OK POP3 server ready <1896.697170952@dbc.mtview.ca.us>\r\n+OK\r\n-ERR\r\n").await;
         session.login("mrose", "tanstaaf").await.unwrap();
-        assert_eq!(sent(&session), "APOP mrose c4c9334bac560ecc979e58001b3e22fb\r\nCAPA\r\n");
+        assert_eq!(
+            sent(&session),
+            "APOP mrose c4c9334bac560ecc979e58001b3e22fb\r\nCAPA\r\n"
+        );
     }
 
     #[tokio::test]
@@ -199,13 +206,19 @@ mod tests {
     #[tokio::test]
     async fn a_refused_password_is_an_auth_error() {
         let mut session = scripted("+OK\r\n+OK\r\n-ERR invalid password\r\n").await;
-        assert!(matches!(session.login("alice", "wrong").await, Err(Error::Auth(_))));
+        assert!(matches!(
+            session.login("alice", "wrong").await,
+            Err(Error::Auth(_))
+        ));
     }
 
     #[tokio::test]
     async fn a_maildrop_in_use_is_deferred_not_a_bad_password() {
         let mut session = scripted("+OK\r\n+OK\r\n-ERR [IN-USE] mailbox locked\r\n").await;
-        assert!(matches!(session.login("alice", "secret").await, Err(Error::Deferred(_))));
+        assert!(matches!(
+            session.login("alice", "secret").await,
+            Err(Error::Deferred(_))
+        ));
     }
 
     #[tokio::test]
@@ -259,7 +272,10 @@ mod tests {
     async fn retrieve_returns_the_unstuffed_message() {
         let mut session = scripted("+OK\r\n+OK 22 octets\r\nSubject: a\r\n\r\n..b\r\n.\r\n").await;
         let raw = session.retrieve(1).await.unwrap();
-        assert_eq!((raw, sent(&session)), (b"Subject: a\r\n\r\n.b\r\n".to_vec(), "RETR 1\r\n".to_owned()));
+        assert_eq!(
+            (raw, sent(&session)),
+            (b"Subject: a\r\n\r\n.b\r\n".to_vec(), "RETR 1\r\n".to_owned())
+        );
     }
 
     #[tokio::test]
@@ -282,7 +298,8 @@ mod tests {
         session.quit().await
     }
 
-    const TRANSCRIPT: &[u8] = b"+OK ready <1.2@host>\r\n-ERR no\r\n+OK\r\n+OK\r\n+OK\r\nLOGIN-DELAY 60\r\n.\r\n\
+    const TRANSCRIPT: &[u8] =
+        b"+OK ready <1.2@host>\r\n-ERR no\r\n+OK\r\n+OK\r\n+OK\r\nLOGIN-DELAY 60\r\n.\r\n\
         +OK\r\n1 a\r\n2 b\r\n.\r\n+OK\r\n1 20\r\n2 30\r\n.\r\n\
         +OK\r\nSubject: one\r\n\r\n..x\r\n.\r\n+OK\r\n+OK\r\nSubject: two\r\n\r\nbody\r\n.\r\n+OK\r\n+OK\r\n";
 
@@ -297,7 +314,14 @@ mod tests {
     async fn fuzzed_server_output_never_panics() {
         let mut random = Xorshift(0x9e37_79b9_7f4a_7c15);
         let tokens: [&[u8]; 8] = [
-            b"\r\n", b".\r\n", b"+OK ", b"-ERR [IN-USE] ", b"..", b"\n", b"4294967296 x\r\n", b"\xff\xfe",
+            b"\r\n",
+            b".\r\n",
+            b"+OK ",
+            b"-ERR [IN-USE] ",
+            b"..",
+            b"\n",
+            b"4294967296 x\r\n",
+            b"\xff\xfe",
         ];
         for _ in 0..20_000 {
             let mut input = TRANSCRIPT.to_vec();

@@ -44,12 +44,18 @@ fn raw(subject: &str) -> Vec<u8> {
 }
 
 fn download(store: &mut Store, subject: &str) {
-    store.save_download(ACCOUNT, &listed(subject), &raw(subject)).unwrap();
+    store
+        .save_download(ACCOUNT, &listed(subject), &raw(subject))
+        .unwrap();
 }
 
 fn mailbox(store: &Store, role: MailboxRole) -> MailboxId {
     let mailboxes = store.mailboxes(ACCOUNT).unwrap();
-    mailboxes.into_iter().find(|(_, m)| m.role == Some(role)).unwrap().0
+    mailboxes
+        .into_iter()
+        .find(|(_, m)| m.role == Some(role))
+        .unwrap()
+        .0
 }
 
 fn subjects(store: &Store, role: MailboxRole) -> Vec<String> {
@@ -95,7 +101,13 @@ fn a_pop3_account_has_a_local_inbox_sent_drafts_archive_and_trash() {
     roles.sort();
     assert_eq!(
         roles,
-        ["Archive Archive", "Drafts Drafts", "INBOX Inbox", "Sent Sent", "Trash Trash"]
+        [
+            "Archive Archive",
+            "Drafts Drafts",
+            "INBOX Inbox",
+            "Sent Sent",
+            "Trash Trash"
+        ]
     );
 }
 
@@ -111,7 +123,10 @@ fn saving_a_pop3_account_again_keeps_its_mail() {
 fn a_download_lands_unread_in_the_local_inbox_with_its_body() {
     let (_dir, mut store) = open();
     download(&mut store, "lunch");
-    let message = store.message_at(mailbox(&store, MailboxRole::Inbox), uid(1)).unwrap().unwrap();
+    let message = store
+        .message_at(mailbox(&store, MailboxRole::Inbox), uid(1))
+        .unwrap()
+        .unwrap();
     let body = store.body(message.id).unwrap();
     assert_eq!(
         (message.envelope.subject.as_deref(), message.flags.seen, body),
@@ -155,7 +170,12 @@ fn forgotten_downloads_are_no_longer_recorded() {
     download(&mut store, "lunch");
     download(&mut store, "dinner");
     store.forget_downloads(ACCOUNT, &["lunch".into()]).unwrap();
-    let left: Vec<String> = store.downloads(ACCOUNT).unwrap().into_iter().map(|d| d.uidl).collect();
+    let left: Vec<String> = store
+        .downloads(ACCOUNT)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.uidl)
+        .collect();
     assert_eq!(left, ["dinner"]);
 }
 
@@ -173,8 +193,14 @@ fn a_flag_change_on_a_pop3_account_is_made_locally_and_not_queued() {
         flags: seen,
     };
     store.queue(ACCOUNT, &flag).unwrap();
-    let message = store.message_at(mailbox(&store, MailboxRole::Inbox), uid(1)).unwrap().unwrap();
-    assert_eq!((message.flags.seen, store.next_action(ACCOUNT).unwrap()), (true, None));
+    let message = store
+        .message_at(mailbox(&store, MailboxRole::Inbox), uid(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (message.flags.seen, store.next_action(ACCOUNT).unwrap()),
+        (true, None)
+    );
 }
 
 #[test]
@@ -196,7 +222,12 @@ fn a_move_on_a_pop3_account_gives_the_message_a_uid_in_its_new_mailbox() {
             archived,
             store.next_action(ACCOUNT).unwrap()
         ),
-        (vec![], vec!["dinner".to_owned(), "lunch".to_owned()], vec![uid(1), uid(2)], None)
+        (
+            vec![],
+            vec!["dinner".to_owned(), "lunch".to_owned()],
+            vec![uid(1), uid(2)],
+            None
+        )
     );
 }
 
@@ -229,7 +260,10 @@ fn a_draft_of_a_pop3_account_is_saved_locally_in_place_of_its_last_version() {
     store.queue(ACCOUNT, &save("first")).unwrap();
     store.queue(ACCOUNT, &save("second")).unwrap();
     assert_eq!(
-        (subjects(&store, MailboxRole::Drafts), store.next_action(ACCOUNT).unwrap()),
+        (
+            subjects(&store, MailboxRole::Drafts),
+            store.next_action(ACCOUNT).unwrap()
+        ),
         (vec!["second".to_owned()], None)
     );
 }
@@ -254,5 +288,8 @@ fn imap_accounts_still_queue_their_actions() {
         messages: in_mailbox("INBOX", &[1]),
     };
     store.queue(AccountId(2), &delete).unwrap();
-    assert_eq!(store.next_action(AccountId(2)).unwrap().map(|(_, a)| a), Some(delete));
+    assert_eq!(
+        store.next_action(AccountId(2)).unwrap().map(|(_, a)| a),
+        Some(delete)
+    );
 }

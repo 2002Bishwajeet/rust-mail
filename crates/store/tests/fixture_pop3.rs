@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use common::{account, key};
 use engine::{
-    Account, AccountId, Flags, ImapSession, MailboxRole, Pop3Session, Protocol, Result, SyncEvent,
-    poll_pop3, watch_pop3,
+    Account, AccountId, Flags, ImapSession, MailboxRole, Pop3Session, Protocol, Result, SyncEvent, poll_pop3,
+    watch_pop3,
 };
 use fixture::ALICE;
 use mail_pop3::Session;
@@ -87,7 +87,9 @@ async fn deliver(n: usize) {
         "From: Bob <bob@rust-mail.test>\r\nTo: Alice <alice@rust-mail.test>\r\n\
          Subject: New {n}\r\nMessage-ID: <new-{n}@rust-mail.test>\r\n\r\nHello {n}\r\n"
     );
-    imap.append("INBOX", message.as_bytes(), &Flags::default()).await.unwrap();
+    imap.append("INBOX", message.as_bytes(), &Flags::default())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -137,9 +139,11 @@ async fn a_later_poll_downloads_only_the_new_mail() {
     poll(&mut store, None).await.unwrap();
     deliver(1).await;
     let mut events = Vec::new();
-    poll_pop3(&mut login().await.unwrap(), &mut store, ACCOUNT, None, |e| events.push(e))
-        .await
-        .unwrap();
+    poll_pop3(&mut login().await.unwrap(), &mut store, ACCOUNT, None, |e| {
+        events.push(e)
+    })
+    .await
+    .unwrap();
     let newest = inbox(&store).pop();
     assert_eq!(
         (events.len(), newest.as_deref()),
@@ -154,7 +158,10 @@ async fn zero_days_deletes_from_the_server_once_stored() {
     }
     let (_dir, mut store) = open();
     poll(&mut store, Some(0)).await.unwrap();
-    assert_eq!((inbox(&store).len(), on_server().await), (fixture::seeded("INBOX"), 0));
+    assert_eq!(
+        (inbox(&store).len(), on_server().await),
+        (fixture::seeded("INBOX"), 0)
+    );
 }
 
 #[tokio::test]
@@ -186,7 +193,10 @@ async fn a_local_delete_never_reaches_the_server_and_is_not_downloaded_again() {
     };
     store.queue(ACCOUNT, &delete).unwrap();
     poll(&mut store, None).await.unwrap();
-    assert_eq!((inbox(&store).len(), on_server().await), (0, fixture::seeded("INBOX")));
+    assert_eq!(
+        (inbox(&store).len(), on_server().await),
+        (0, fixture::seeded("INBOX"))
+    );
 }
 
 /// Stalwart says `* BYE` to POP3 sessions as it stops, so the lost session ends in a protocol
