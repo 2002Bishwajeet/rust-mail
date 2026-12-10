@@ -1,0 +1,352 @@
+//! Desktop integration (#22): a notification for new Inbox mail, the tray icon with the unread
+//! count, and the app kept running in the tray when its window closes. The engine's [`Notifier`]
+//! decides what to show; this module shows it.
+
+#[cfg(target_os = "linux")]
+mod linux;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use engine::{Alert, AlertId, AlertKind, InboxChange, MailKey, MailboxId, Notifier};
+use gpui_kit::{App, AppContext as _, Global};
+
+/// More notifications than this on screen close the oldest: each one holds a D-Bus connection.
+const MAX_SHOWN: usize = 5;
+const STATE_FILE: &str = "rust-mail/notifications";
+
+/// What the tray and the notifications ask of the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Request {
+    /// Bring up the Inbox, at this message when there is one.
+    Open(Option<MailKey>),
+    Quit,
+    SetQuiet(bool),
+    SetKeepRunning(bool),
+    /// The notification server shows `AlertId` under this id.
+    Shown(AlertId, u32),
+    Closed(AlertId),
+}
+
+struct Desktop {
+    notifier: Notifier,
+    keep_running: bool,
+    viewing: Option<MailboxId>,
+    unread: usize,
+    state_file: Option<PathBuf>,
+    shown: BTreeMap<AlertId, u32>,
+    requests: async_channel::Sender<Request>,
+    #[cfg(target_os = "linux")]
+    tray: Option<ksni::Handle<linux::Tray>>,
+}
+
+impl Global for Desktop {}
+
+/// Starts the notifications and the tray. Call once, from `main`, after [`crate::init`]; the
+/// headless driver and the tests leave it out, so they touch neither D-Bus nor the state file.
+pub fn start(cx: &mut App) {
+    let state_file = state_file();
+    let saved = state_file
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let (notifier, recovered) = Notifier::load(&saved);
+    let (requests, received) = async_channel::unbounded();
+    cx.set_global(Desktop {
+        notifier,
+        keep_running: true,
+        viewing: None,
+        unread: 0,
+        state_file,
+        shown: BTreeMap::new(),
+        requests: requests.clone(),
+        #[cfg(target_os = "linux")]
+        tray: None,
+    });
+    cx.spawn(async move |cx| {
+        while let Ok(request) = received.recv().await {
+            cx.update(|cx| handle(request, cx));
+        }
+    })
+    .detach();
+    #[cfg(target_os = "linux")]
+    linux::spawn_tray(requests, cx);
+    show(recovered, cx);
+}
+
+/// Reports what sync changed in an Inbox: new mail notifies, and mail read, moved or deleted
+/// anywhere withdraws its notification. Feed it from [`engine::InboxChanges`].
+pub fn mail_changed(change: InboxChange, cx: &mut App) {
+    let Some(desktop) = cx.try_global::<Desktop>() else {
+        return;
+    };
+    let viewing = desktop.viewing.filter(|_| cx.active_window().is_some());
+    match change {
+        InboxChange::Arrived(mail) => {
+            let alerts = cx.global_mut::<Desktop>().notifier.arrived(&mail, viewing);
+            if !alerts.is_empty() {
+                save(cx);
+                show(alerts, cx);
+            }
+        }
+        InboxChange::Gone(gone) => withdraw(&gone, cx),
+    }
+}
+
+/// The user read `key` in this app.
+pub fn read(key: MailKey, cx: &mut App) {
+    withdraw(&[key], cx);
+}
+
+/// The mailbox whose list is on screen; its new mail doesn't notify while a window has focus.
+pub fn set_viewing(mailbox: Option<MailboxId>, cx: &mut App) {
+    if cx.has_global::<Desktop>() {
+        cx.global_mut::<Desktop>().viewing = mailbox;
+    }
+}
+
+/// The unread count the tray shows.
+pub fn set_unread(count: usize, cx: &mut App) {
+    if cx.has_global::<Desktop>() {
+        cx.global_mut::<Desktop>().unread = count;
+        update_tray(cx);
+    }
+}
+
+/// Whether closing the last window leaves the app running in the tray.
+pub fn keeps_running(cx: &App) -> bool {
+    cx.try_global::<Desktop>()
+        .is_some_and(|desktop| desktop.keep_running && desktop.has_tray())
+}
+
+impl Desktop {
+    #[cfg(target_os = "linux")]
+    fn has_tray(&self) -> bool {
+        self.tray.is_some()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn has_tray(&self) -> bool {
+        false
+    }
+}
+
+fn handle(request: Request, cx: &mut App) {
+    match request {
+        Request::Open(key) => crate::open_inbox(key, cx),
+        Request::Quit => cx.quit(),
+        Request::SetQuiet(quiet) => {
+            cx.global_mut::<Desktop>().notifier.quiet = quiet;
+            save(cx);
+            update_tray(cx);
+        }
+        Request::SetKeepRunning(keep_running) => {
+            cx.global_mut::<Desktop>().keep_running = keep_running;
+            update_tray(cx);
+        }
+        Request::Shown(alert, id) => {
+            let desktop = cx.global_mut::<Desktop>();
+            desktop.notifier.shown(alert);
+            desktop.shown.insert(alert, id);
+            let excess = desktop.shown.len().saturating_sub(MAX_SHOWN);
+            let oldest = (0..excess)
+                .filter_map(|_| desktop.shown.pop_first())
+                .map(|(_, id)| id)
+                .collect();
+            save(cx);
+            close(oldest, cx);
+        }
+        Request::Closed(alert) => {
+            cx.global_mut::<Desktop>().shown.remove(&alert);
+        }
+    }
+}
+
+fn withdraw(gone: &[MailKey], cx: &mut App) {
+    if !cx.has_global::<Desktop>() {
+        return;
+    }
+    let desktop = cx.global_mut::<Desktop>();
+    let withdrawn = desktop.notifier.withdraw(gone);
+    if withdrawn.is_empty() {
+        return;
+    }
+    let ids = withdrawn
+        .iter()
+        .filter_map(|alert| desktop.shown.remove(alert))
+        .collect();
+    save(cx);
+    close(ids, cx);
+}
+
+fn show(alerts: Vec<Alert>, cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    {
+        let requests = cx.global::<Desktop>().requests.clone();
+        for alert in alerts {
+            linux::show(alert, requests.clone());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (alerts, cx);
+}
+
+fn close(ids: Vec<u32>, cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if !ids.is_empty() {
+        cx.background_spawn(linux::close(ids)).detach();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (ids, cx);
+}
+
+fn update_tray(cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    {
+        let desktop = cx.global::<Desktop>();
+        if let Some(tray) = desktop.tray.clone() {
+            let state = linux::TrayState {
+                unread: desktop.unread,
+                quiet: desktop.notifier.quiet,
+                keep_running: desktop.keep_running,
+            };
+            cx.background_spawn(async move { tray.update(|tray| tray.state = state).await })
+                .detach();
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cx;
+}
+
+fn save(cx: &App) {
+    let desktop = cx.global::<Desktop>();
+    let Some(path) = &desktop.state_file else {
+        return;
+    };
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(path, desktop.notifier.save()));
+    if let Err(error) = written {
+        log::warn!("can't save the notification queue to {}: {error}", path.display());
+    }
+}
+
+/// `$XDG_STATE_HOME/rust-mail/notifications`, by default under `~/.local/state`.
+fn state_file() -> Option<PathBuf> {
+    let state_home = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")))?;
+    Some(state_home.join(STATE_FILE))
+}
+
+/// The title and body of `alert`'s notification.
+fn text(alert: &Alert) -> (String, String) {
+    match &alert.kind {
+        AlertKind::Message {
+            from,
+            subject,
+            encrypted,
+            ..
+        } => {
+            let sender = from
+                .as_ref()
+                .map(|from| {
+                    from.name
+                        .clone()
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| from.email.clone())
+                })
+                .unwrap_or_else(|| "Unknown sender".into());
+            let body = match (encrypted, subject) {
+                (true, _) => "Encrypted message".into(),
+                (false, Some(subject)) if !subject.trim().is_empty() => subject.clone(),
+                (false, _) => "(no subject)".into(),
+            };
+            (sender, body)
+        }
+        AlertKind::Summary { count, .. } => (format!("{count} new messages"), "rust-mail".into()),
+    }
+}
+
+/// The message a click on `alert` opens; `None` opens the Inbox.
+fn target(alert: &Alert) -> Option<MailKey> {
+    match alert.kind {
+        AlertKind::Message { key, .. } => Some(key),
+        AlertKind::Summary { .. } => None,
+    }
+}
+
+/// Feeds two messages of the fake Inbox through the notifications after `delay`, so the owner
+/// can check them on a real desktop before sync reaches the app (#13).
+#[cfg(debug_assertions)]
+pub fn demo(delay: std::time::Duration, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(delay).await;
+        cx.update(|cx| mail_changed(crate::messages::demo_mail(), cx));
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use engine::{AccountId, Address, Uid};
+
+    use super::*;
+
+    fn message(from: Option<Address>, subject: Option<&str>, encrypted: bool) -> Alert {
+        Alert {
+            id: AlertId(1),
+            kind: AlertKind::Message {
+                key: MailKey {
+                    account: AccountId(1),
+                    mailbox: MailboxId(1),
+                    uid: Uid::new(1).unwrap(),
+                },
+                from,
+                subject: subject.map(Into::into),
+                encrypted,
+            },
+            sound: false,
+        }
+    }
+
+    fn grace(name: Option<&str>) -> Option<Address> {
+        Some(Address {
+            name: name.map(Into::into),
+            email: "grace@example.org".into(),
+        })
+    }
+
+    #[test]
+    fn a_message_shows_its_sender_name_and_subject() {
+        let alert = message(grace(Some("Grace Hopper")), Some("Lunch?"), false);
+        assert_eq!(text(&alert), ("Grace Hopper".into(), "Lunch?".into()));
+    }
+
+    #[test]
+    fn a_sender_without_a_name_shows_the_address() {
+        let alert = message(grace(None), Some("Lunch?"), false);
+        assert_eq!(text(&alert).0, "grace@example.org");
+    }
+
+    #[test]
+    fn an_encrypted_message_says_so_instead_of_a_subject() {
+        let alert = message(grace(None), None, true);
+        assert_eq!(text(&alert).1, "Encrypted message");
+    }
+
+    #[test]
+    fn a_summary_counts_the_messages() {
+        let alert = Alert {
+            id: AlertId(1),
+            kind: AlertKind::Summary {
+                account: AccountId(1),
+                count: 5,
+            },
+            sound: false,
+        };
+        assert_eq!(text(&alert).0, "5 new messages");
+    }
+}
