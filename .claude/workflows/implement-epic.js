@@ -5,7 +5,7 @@ export const meta = {
   phases: [
     { title: 'Implement', detail: 'one worktree per issue, 2 at a time; model/effort follow Size' },
     { title: 'Simplify', detail: 'M/L or large diffs: a fresh agent removes duplication, over-engineering and comment noise' },
-    { title: 'Check', detail: 'scripts/gate.sh decides; a fresh reviewer reads the diff for M/L issues; blockers and should-fix both fixed; 2 fix rounds' },
+    { title: 'Check', detail: 'scripts/gate.sh decides; a fresh reviewer reads every diff; blockers and should-fix both fixed; 2 fix rounds' },
     { title: 'Publish', detail: 'PR on pass, STOP comment + blocked label otherwise', model: 'haiku' },
     { title: 'CI fix', detail: 'PRs the lander labelled ci-failed come back as fix items; CI itself is waited on by scripts/harness/lander.sh, never by an agent' },
   ],
@@ -103,7 +103,7 @@ function skillsFor(issue) {
   if (UI_AREAS.test(area)) {
     s.push(repo('gpui-kit'), `${repo('gpui-kit-design-guides')} and docs/DESIGN.md (DESIGN.md wins where they differ)`, '~/.claude/skills/design-taste-frontend/SKILL.md (its app-screens guidance: apply the taste and anti-generic rules, not the web/CSS specifics)', '~/.claude/skills/emil-design-eng/SKILL.md', '~/.claude/skills/accessibility/SKILL.md')
   }
-  return `Before writing code, read these skills and follow them where they don't contradict CLAUDE.md or the spec: ${s.map((p) => `\`${p}\``).join(', ')}.`
+  return `Before writing code, read these skills and follow them where they don't contradict CLAUDE.md, docs/DESIGN.md or the spec: ${s.map((p) => `\`${p}\``).join(', ')}.`
 }
 
 function implementPrompt(issue) {
@@ -112,7 +112,7 @@ function implementPrompt(issue) {
 
 You are in a fresh git worktree. Run \`pwd\`, then \`git fetch origin && git checkout -b ${branch} origin/main\`. ${CLOCK} If less than 20 minutes are left, return status "stopped" with condition "deadline" without starting.
 
-Read the issue (\`gh issue view ${issue.number} -R ${REPO} --comments\`) and the docs/SPEC.md sections and ADRs it names. The issue's Goal and Acceptance criteria are the completion criteria; its STOP conditions are the only reasons to stop early. Prior art worth reading before writing a lot of code: docs/RESEARCH.md (Aviary, Overlook, himalaya are Apache/MIT and can be adapted with a THIRD_PARTY_NOTICES.md entry; meli is GPL and off limits).
+Read the issue (\`gh issue view ${issue.number} -R ${REPO} --comments\`) and the docs/SPEC.md sections and ADRs it names. The issue's Goal and Acceptance criteria are the completion criteria. The only reasons to stop early are its STOP conditions and those in docs/HARNESS.md (Unattended runs); docs/LICENSING.md says which licences to accept yourself. Copy first: find this issue's rows in docs/PRIOR-ART.md and start from those files (clones in ~/agent-work/prior-art/), ported to our latest versions.
 
 ${skillsFor(issue)}
 
@@ -221,9 +221,9 @@ async function runIssue(issue) {
   if (!impl) return { issue: issue.number, result: 'stopped: implementer died' }
   if (impl.status === 'stopped' && impl.condition === 'deadline') return { issue: issue.number, deadline: true, result: 'not started: deadline' }
 
-  // Small, contained changes skip the simplifier and the reviewer: the gate script and the checker cover them.
-  const wantsReview = size !== 'S' || (impl.linesChanged || 0) > 150
-  if (wantsReview && impl.status === 'done') {
+  // Every change gets a fresh reviewer; small ones skip only the simplifier.
+  const wantsSimplify = size !== 'S' || (impl.linesChanged || 0) > 150
+  if (wantsSimplify && impl.status === 'done') {
     const simp = await agent(simplifyPrompt(issue, impl), {
       label: `simplify ${tag}`, phase: 'Simplify', schema: IMPL_SCHEMA, model: 'sonnet', effort: 'medium',
     })
@@ -237,11 +237,9 @@ async function runIssue(issue) {
       () => agent(checkPrompt(issue, impl), {
         label: `check ${tag}${suffix}`, phase: 'Check', schema: CHECK_SCHEMA, model: 'sonnet', effort: 'medium',
       }),
-      () => wantsReview
-        ? agent(reviewPrompt(issue, impl), {
-            label: `review ${tag}${suffix}`, phase: 'Check', schema: REVIEW_SCHEMA, model: 'opus', effort: size === 'L' ? 'xhigh' : 'high',
-          })
-        : Promise.resolve({ findings: [] }),
+      () => agent(reviewPrompt(issue, impl), {
+        label: `review ${tag}${suffix}`, phase: 'Check', schema: REVIEW_SCHEMA, model: size === 'S' ? 'sonnet' : 'opus', effort: size === 'L' ? 'xhigh' : 'high',
+      }),
     ])
     if (!check) { impl = { ...impl, status: 'stopped', condition: 'checker died' }; break }
     const gatePassed = /"pass":\s*true/.test(check.gateJson || '')
