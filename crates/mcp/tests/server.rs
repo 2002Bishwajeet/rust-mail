@@ -8,12 +8,12 @@ use common::{call, connect, failed, text, unfenced};
 use engine::testing::{FakeServer, FakeSession};
 use engine::{
     Account, AccountId, Address, Envelope, Flags, Identities, Identity, ImapSession, Mailbox, MailboxRole,
-    MessageSummary, TlsMode, Uid,
+    MessageId, MessageSummary, TlsMode, Uid,
 };
 use mail_mcp::{Connect, MailServer};
 use mail_mime::{Draft, build_message};
 use mail_pgp::{Fingerprint, Protection, SecretKeyStore, generate_key, protect};
-use mail_store::{Key, Store};
+use mail_store::{AgentCall, Key, Store};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -101,18 +101,22 @@ fn raw(subject: &str, body: &str) -> Vec<u8> {
     build_message(&draft)
 }
 
-fn setup() -> Setup {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("mail.db");
-    let mut store = Store::open(&path, &Key::from_bytes(KEY)).unwrap();
-    let account = Account {
+fn account() -> Account {
+    Account {
         id: AccountId(1),
         host: "imap.example.com".into(),
         port: 993,
         tls: TlsMode::Implicit,
         username: "ada".into(),
         identities: Identities::new(identity()),
-    };
+    }
+}
+
+fn setup() -> Setup {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("mail.db");
+    let mut store = Store::open(&path, &Key::from_bytes(KEY)).unwrap();
+    let account = account();
     store.save_account(&account).unwrap();
     let inbox = Mailbox {
         name: "INBOX".into(),
@@ -166,23 +170,36 @@ fn setup() -> Setup {
 }
 
 impl Setup {
+    fn store(&self) -> Store {
+        Store::open(&self.path, &Key::from_bytes(KEY)).unwrap()
+    }
+
     fn server(&self) -> MailServer<Fake> {
-        let store = Store::open(&self.path, &Key::from_bytes(KEY)).unwrap();
-        MailServer::new(store, Fake(self.imap.clone()))
+        MailServer::new(self.store(), Fake(self.imap.clone()))
+    }
+
+    fn add(&self, messages: &[MessageSummary]) -> Vec<MessageId> {
+        let mut store = self.store();
+        let (inbox, _) = store.mailboxes(AccountId(1)).unwrap().remove(0);
+        store.add_messages(inbox, messages).unwrap()
+    }
+
+    /// Every logged call, oldest first.
+    fn log(&self) -> Vec<AgentCall> {
+        let mut log = self.store().agent_log(100).unwrap();
+        log.reverse();
+        log
     }
 
     fn logged_tools(&self) -> Vec<(String, String)> {
-        let store = Store::open(&self.path, &Key::from_bytes(KEY)).unwrap();
-        store
-            .agent_log()
-            .unwrap()
+        self.log()
             .into_iter()
             .map(|call| (call.tool, call.outcome))
             .collect()
     }
 
     async fn drafts(&self) -> Vec<String> {
-        let mut session = Fake(self.imap.clone()).connect(&dummy_account()).await.unwrap();
+        let mut session = Fake(self.imap.clone()).connect(&account()).await.unwrap();
         session.select("Drafts").await.unwrap();
         let mut drafts = Vec::new();
         for uid in session.list_uids().await.unwrap() {
@@ -190,17 +207,6 @@ impl Setup {
             drafts.push(String::from_utf8(raw).unwrap());
         }
         drafts
-    }
-}
-
-fn dummy_account() -> Account {
-    Account {
-        id: AccountId(1),
-        host: String::new(),
-        port: 0,
-        tls: TlsMode::Implicit,
-        username: String::new(),
-        identities: Identities::new(identity()),
     }
 }
 
@@ -330,6 +336,30 @@ async fn read_thread_returns_the_conversation_oldest_first() {
 }
 
 #[tokio::test]
+async fn read_thread_of_a_long_conversation_keeps_the_newest_messages() {
+    let setup = setup();
+    let replies: Vec<MessageSummary> = (1..=31)
+        .map(|n| {
+            let id = format!("r{n}@example.com");
+            message(10 + n, "Re: Quarterly report", &id, Some("q1@example.com"))
+        })
+        .collect();
+    setup.add(&replies);
+    let client = connect(setup.server()).await;
+    let result = call(&client, "read_thread", json!({"id": 1})).await;
+    let thread = unfenced(&result);
+    let messages = thread["messages"].as_array().unwrap();
+    assert_eq!(
+        (
+            messages.len(),
+            messages.last().unwrap()["message_id"].as_str(),
+            thread["truncated"].as_bool()
+        ),
+        (30, Some("r31@example.com"), Some(true))
+    );
+}
+
+#[tokio::test]
 async fn encrypted_message_is_a_placeholder_without_permission() {
     let setup = setup();
     let client = connect(setup.server()).await;
@@ -404,6 +434,63 @@ async fn reply_draft_threads_under_its_parent() {
         draft.contains("In-Reply-To: <q2@example.com>")
             && draft.contains("References: <q1@example.com> <q2@example.com>"),
         "{draft}"
+    );
+}
+
+#[tokio::test]
+async fn reply_draft_threads_through_a_parent_without_references() {
+    let setup = setup();
+    let mut parent = message(
+        4,
+        "Re: Quarterly report",
+        "q3@example.com",
+        Some("q1@example.com"),
+    );
+    parent.envelope.references.clear();
+    let id = setup.add(&[parent])[0];
+    let client = connect(setup.server()).await;
+    let args = json!({"to": ["bob@example.com"], "subject": "Re: Quarterly report", "body": "Got it.", "in_reply_to": id.0});
+    call(&client, "create_draft", args).await;
+    let draft = &setup.drafts().await[0];
+    assert!(
+        draft.contains("References: <q1@example.com> <q3@example.com>"),
+        "{draft}"
+    );
+}
+
+#[tokio::test]
+async fn reply_draft_comes_from_the_identity_the_parent_was_sent_to() {
+    let setup = setup();
+    let mut account = account();
+    account.identities.add(Identity {
+        name: Some("Support".into()),
+        email: "support@example.com".into(),
+        ..identity()
+    });
+    setup.store().save_account(&account).unwrap();
+    let mut parent = message(4, "Help", "h1@example.com", None);
+    parent.envelope.to = vec![address("support@example.com")];
+    let id = setup.add(&[parent])[0];
+    let client = connect(setup.server()).await;
+    let args =
+        json!({"to": ["bob@example.com"], "subject": "Re: Help", "body": "On it.", "in_reply_to": id.0});
+    call(&client, "create_draft", args).await;
+    let draft = &setup.drafts().await[0];
+    let from = draft.lines().find(|l| l.starts_with("From:")).unwrap();
+    assert!(from.contains("support@example.com"), "{from}");
+}
+
+#[tokio::test]
+async fn draft_body_is_not_logged() {
+    let setup = setup();
+    let client = connect(setup.server()).await;
+    let args =
+        json!({"to": ["bob@example.com"], "subject": "Lunch?", "body": "Meet at noon by the fountain."});
+    call(&client, "create_draft", args).await;
+    let logged = &setup.log()[0].arguments;
+    assert!(
+        !logged.contains("fountain") && logged.contains(r#""body_chars":29"#),
+        "{logged}"
     );
 }
 

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use engine::{Account, AccountId, Address, ImapSession, MessageId, save_draft};
-use mail_mime::{Draft, ParsedMessage, Pgp, build_message, display_address, parse};
+use mail_mime::{Draft, ParsedMessage, Pgp, build_message, display_address, parse, references};
 use mail_pgp::SecretKeyStore;
 use mail_store::{MailboxId, Store, StoredMessage};
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -31,6 +31,9 @@ const DRAFT_BODY_MAX_CHARS: usize = 500_000;
 /// IMAP sessions the server opens at once; servers limit connections per user.
 const IMAP_SESSIONS: usize = 2;
 const IMAP_WAIT: Duration = Duration::from_secs(30);
+/// Longest text, in characters, and longest list the activity log keeps of a call.
+const LOG_TEXT_MAX_CHARS: usize = 256;
+const LOG_LIST_MAX: usize = RECIPIENTS_MAX;
 
 const ENCRYPTED_PLACEHOLDER: &str = "[This message is encrypted with OpenPGP. Agents may not read \
     encrypted mail of this account; the user can allow it in the app.]";
@@ -130,17 +133,12 @@ impl<C: Connect> MailServer<C> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Logs the call, then hands its reply to the agent.
-    fn finish(
-        &self,
-        tool: &str,
-        arguments: &impl Serialize,
-        reply: Reply,
-    ) -> Result<CallToolResult, ErrorData> {
+    fn finish(&self, tool: &str, arguments: Value, reply: Reply) -> Result<CallToolResult, ErrorData> {
         let outcome = reply.as_ref().map_or_else(String::as_str, |_| "ok");
-        let arguments = serde_json::to_string(arguments).unwrap_or_default();
+        let (outcome, _) = cut(outcome.to_owned(), LOG_TEXT_MAX_CHARS);
+        let arguments = bounded(arguments).to_string();
         self.store()
-            .log_agent_call(tool, &arguments, outcome)
+            .log_agent_call(tool, &arguments, &outcome)
             .map_err(|_| ErrorData::internal_error("the agent activity log could not be written", None))?;
         Ok(match reply {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
@@ -175,7 +173,7 @@ impl<C: Connect> MailServer<C> {
         let thread = store.thread(stored(&store, id)?.thread).map_err(store_failed)?;
         let messages = thread
             .iter()
-            .take(THREAD_MAX_MESSAGES)
+            .skip(thread.len().saturating_sub(THREAD_MAX_MESSAGES))
             .map(|m| self.message(&store, m, &places, THREAD_BODY_MAX_CHARS))
             .collect::<Result<Vec<Value>, String>>()?;
         Ok(fenced(&json!({
@@ -257,7 +255,6 @@ impl<C: Connect> MailServer<C> {
         }
     }
 
-    /// The account and the RFC 5322 message to save, from the store; no lock is held after.
     fn compose(&self, args: &DraftArgs) -> Result<(Account, Vec<u8>), String> {
         check_recipients(&args.to, 1)?;
         check_recipients(args.cc.as_deref().unwrap_or_default(), 0)?;
@@ -284,7 +281,11 @@ impl<C: Connect> MailServer<C> {
             None => accounts.into_iter().next(),
         }
         .ok_or("There is no such account. list_mailboxes shows them.")?;
-        let mut draft = Draft::new(&account.identities.default_identity());
+        let identity = match &parent {
+            Some(parent) => account.identities.for_reply(&parent.summary.envelope),
+            None => account.identities.default_identity(),
+        };
+        let mut draft = Draft::new(&identity);
         draft.to = args.to.iter().map(|email| plain_address(email)).collect();
         draft.cc = args
             .cc
@@ -295,8 +296,7 @@ impl<C: Connect> MailServer<C> {
         draft.subject = args.subject.clone();
         draft.text = args.body.clone();
         if let Some(parent) = parent.map(|p| p.summary.envelope) {
-            let ids = parent.references.iter().chain(&parent.message_id);
-            draft.references = ids.map(|id| bare(id)).collect();
+            draft.references = references(&parent).iter().map(|id| bare(id)).collect();
             draft.in_reply_to = parent.message_id.as_deref().map(bare);
         }
         Ok((account, build_message(&draft)))
@@ -330,7 +330,7 @@ impl<C: Connect> MailServer<C> {
     )]
     async fn list_mailboxes(&self) -> Result<CallToolResult, ErrorData> {
         let reply = list_mailboxes(&self.store()).map_err(store_failed);
-        self.finish("list_mailboxes", &json!({}), reply)
+        self.finish("list_mailboxes", json!({}), reply)
     }
 
     #[tool(
@@ -339,7 +339,7 @@ impl<C: Connect> MailServer<C> {
     )]
     async fn search(&self, Parameters(args): Parameters<SearchArgs>) -> Result<CallToolResult, ErrorData> {
         let reply = self.search_messages(&args);
-        self.finish("search", &args, reply)
+        self.finish("search", json!(args), reply)
     }
 
     #[tool(
@@ -351,7 +351,7 @@ impl<C: Connect> MailServer<C> {
         Parameters(args): Parameters<MessageArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let reply = self.read_one(args.id);
-        self.finish("read_message", &args, reply)
+        self.finish("read_message", json!(args), reply)
     }
 
     #[tool(
@@ -363,7 +363,7 @@ impl<C: Connect> MailServer<C> {
         Parameters(args): Parameters<MessageArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let reply = self.read_conversation(args.id);
-        self.finish("read_thread", &args, reply)
+        self.finish("read_thread", json!(args), reply)
     }
 
     #[tool(
@@ -380,7 +380,7 @@ impl<C: Connect> MailServer<C> {
         Parameters(args): Parameters<DraftArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let reply = self.save(&args).await;
-        self.finish("create_draft", &args, reply)
+        self.finish("create_draft", draft_summary(&args), reply)
     }
 }
 
@@ -486,6 +486,28 @@ fn date(date: Option<SystemTime>) -> Option<String> {
     jiff::Timestamp::try_from(date?).ok().map(|t| t.to_string())
 }
 
+/// A draft's arguments as the activity log keeps them: its body only by length.
+fn draft_summary(args: &DraftArgs) -> Value {
+    json!({
+        "to": args.to,
+        "cc": args.cc,
+        "subject": args.subject,
+        "body_chars": args.body.chars().count(),
+        "in_reply_to": args.in_reply_to,
+        "account": args.account,
+    })
+}
+
+/// `value` with every text cut to `LOG_TEXT_MAX_CHARS` and every list to `LOG_LIST_MAX`.
+fn bounded(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(cut(text, LOG_TEXT_MAX_CHARS).0),
+        Value::Array(items) => items.into_iter().take(LOG_LIST_MAX).map(bounded).collect(),
+        Value::Object(fields) => fields.into_iter().map(|(k, v)| (k, bounded(v))).collect(),
+        other => other,
+    }
+}
+
 fn cut(text: String, max_chars: usize) -> (String, bool) {
     match text.char_indices().nth(max_chars) {
         Some((end, _)) => (text[..end].to_owned(), true),
@@ -554,6 +576,19 @@ mod tests {
     #[test]
     fn cut_counts_characters_not_bytes() {
         assert_eq!(cut("héllo".into(), 2), ("hé".into(), true));
+    }
+
+    #[test]
+    fn logged_arguments_are_bounded() {
+        let long = "x".repeat(LOG_TEXT_MAX_CHARS + 1);
+        let logged = bounded(json!({ "query": long, "to": vec!["a"; LOG_LIST_MAX + 1] }));
+        assert_eq!(
+            (
+                logged["query"].as_str().unwrap().len(),
+                logged["to"].as_array().unwrap().len()
+            ),
+            (LOG_TEXT_MAX_CHARS, LOG_LIST_MAX)
+        );
     }
 
     #[test]

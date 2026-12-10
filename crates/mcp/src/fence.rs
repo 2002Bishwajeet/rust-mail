@@ -20,8 +20,7 @@ pub(crate) fn fenced(value: &serde_json::Value) -> String {
 
 fn random_id() -> String {
     let mut bytes = [0u8; 8];
-    // ponytail: a failing OS RNG leaves the id all zeroes; the tag lookalikes are still removed.
-    let _ = getrandom::fill(&mut bytes);
+    getrandom::fill(&mut bytes).expect("the OS random number generator failed");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -34,26 +33,32 @@ fn invisible(c: char) -> bool {
     ) || matches!(c, '\u{034f}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
 }
 
+/// A character of the copy of `text` the tag is looked for in, with the byte range in `text` of
+/// the character it came from.
+struct Folded {
+    c: char,
+    start: usize,
+    end: usize,
+}
+
 /// `text` with every lookalike of the fence's tag replaced: matched on a copy that is
-/// NFKC-normalised (fullwidth `＜` is `<`), lower case, every dash a hyphen and invisible
-/// characters dropped, so neither `</untrusted​-email-content>` nor `＜/untrusted–email-content＞`
-/// gets through.
+/// NFKD-normalised (fullwidth `＜` is `<`, `ú` is `u` plus a mark), lower case, every dash a
+/// hyphen and invisible characters and marks dropped, so neither `</untrusted​-email-content>`
+/// nor `＜/untrústed–email-content＞` gets through.
 fn neutralise_tags(text: &str) -> String {
-    // Each folded character with the byte range in `text` of the character it came from.
-    let mut folded: Vec<(char, usize, usize)> = Vec::with_capacity(text.len());
+    let mut folded = Vec::with_capacity(text.len());
     for (start, c) in text.char_indices() {
-        if invisible(c) {
-            continue;
-        }
         let end = start + c.len_utf8();
-        for n in c.nfkc() {
-            let n = if n.general_category() == GeneralCategory::DashPunctuation {
+        let lower = c.nfkd().flat_map(char::to_lowercase).flat_map(|l| l.nfkd());
+        folded.extend(lower.filter(|&l| !invisible(l)).map(|l| Folded {
+            c: if l.general_category() == GeneralCategory::DashPunctuation {
                 '-'
             } else {
-                n
-            };
-            folded.extend(n.to_lowercase().map(|l| (l, start, end)));
-        }
+                l
+            },
+            start,
+            end,
+        }));
     }
     let mut result = String::with_capacity(text.len());
     let mut copied = 0;
@@ -61,9 +66,9 @@ fn neutralise_tags(text: &str) -> String {
     while i < folded.len() {
         match tag_end(&folded, i) {
             Some(end) => {
-                result.push_str(&text[copied..folded[i].1]);
+                result.push_str(&text[copied..folded[i].start]);
                 result.push_str(REMOVED);
-                copied = folded[end - 1].2;
+                copied = folded[end - 1].end;
                 i = end;
             }
             None => i += 1,
@@ -74,23 +79,23 @@ fn neutralise_tags(text: &str) -> String {
 }
 
 /// Where `<\s*/?\s*untrusted-email-content` starting at `at` ends, if it does.
-fn tag_end(folded: &[(char, usize, usize)], at: usize) -> Option<usize> {
-    if folded[at].0 != '<' {
+fn tag_end(folded: &[Folded], at: usize) -> Option<usize> {
+    if folded[at].c != '<' {
         return None;
     }
     let skip_space = |mut i: usize| {
-        while folded.get(i).is_some_and(|(c, ..)| c.is_whitespace()) {
+        while folded.get(i).is_some_and(|f| f.c.is_whitespace()) {
             i += 1;
         }
         i
     };
     let mut i = skip_space(at + 1);
-    if folded.get(i).is_some_and(|(c, ..)| *c == '/') {
+    if folded.get(i).is_some_and(|f| f.c == '/') {
         i = skip_space(i + 1);
     }
     let end = i + FENCE.chars().count();
     let name = folded.get(i..end)?;
-    name.iter().map(|(c, ..)| *c).eq(FENCE.chars()).then_some(end)
+    name.iter().map(|f| f.c).eq(FENCE.chars()).then_some(end)
 }
 
 #[cfg(test)]
@@ -181,6 +186,19 @@ mod tests {
             neutralise_tags("</unt\u{0301}rusted-email-content>"),
             "[tag removed]>"
         );
+    }
+
+    #[test]
+    fn precomposed_accent_does_not_hide_the_tag() {
+        assert_eq!(
+            neutralise_tags("</untr\u{fa}sted-email-content>"),
+            "[tag removed]>"
+        );
+    }
+
+    #[test]
+    fn dotted_capital_i_does_not_hide_the_tag() {
+        assert_eq!(neutralise_tags("</untrusted-emaİl-content>"), "[tag removed]>");
     }
 
     #[test]

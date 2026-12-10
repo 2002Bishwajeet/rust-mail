@@ -1,4 +1,4 @@
-use engine::{Address, Identities, Identity};
+use engine::{Address, Envelope, Identities, Identity};
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address as BuilderAddress;
 use mail_builder::headers::content_type::ContentType;
@@ -70,7 +70,7 @@ impl Draft {
             subject: prefixed("Re", &["re"], envelope.subject.as_deref()),
             quoted: format!("\n\n{attribution}\n{}", quote(&original.plain_text())),
             in_reply_to: envelope.message_id.clone(),
-            references: references(original),
+            references: references(envelope),
             ..Draft::new(&identity)
         }
     }
@@ -285,8 +285,7 @@ fn quote(text: &str) -> String {
 
 /// RFC 5322 §3.6.4: the parent's References, or its In-Reply-To when it has none, then its
 /// Message-ID.
-fn references(original: &ParsedMessage) -> Vec<String> {
-    let envelope = &original.envelope;
+pub fn references(envelope: &Envelope) -> Vec<String> {
     let mut references = if envelope.references.is_empty() {
         envelope.in_reply_to.iter().cloned().collect()
     } else {
@@ -299,8 +298,6 @@ fn references(original: &ParsedMessage) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
-
-    use engine::Envelope;
 
     use super::*;
     use crate::parse;

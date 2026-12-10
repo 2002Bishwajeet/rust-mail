@@ -9,7 +9,7 @@ use crate::{Result, Store};
 pub struct AgentCall {
     pub at: SystemTime,
     pub tool: String,
-    /// The call's arguments as JSON.
+    /// The call's arguments as JSON, with long text cut and a draft's body left out.
     pub arguments: String,
     pub outcome: String,
 }
@@ -27,12 +27,12 @@ impl Store {
         Ok(())
     }
 
-    /// Every logged call, oldest first.
-    pub fn agent_log(&self) -> Result<Vec<AgentCall>> {
+    /// The newest `limit` logged calls, newest first.
+    pub fn agent_log(&self, limit: usize) -> Result<Vec<AgentCall>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT at, tool, arguments, outcome FROM agent_log ORDER BY id")?;
-        let rows = stmt.query_map([], |row| {
+            .prepare("SELECT at, tool, arguments, outcome FROM agent_log ORDER BY id DESC LIMIT ?1")?;
+        let rows = stmt.query_map([limit], |row| {
             Ok(AgentCall {
                 at: UNIX_EPOCH + Duration::from_secs(row.get(0)?),
                 tool: row.get(1)?,

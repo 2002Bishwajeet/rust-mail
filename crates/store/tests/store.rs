@@ -413,7 +413,7 @@ fn first_opens_at_once_agree_on_the_key() {
 }
 
 #[test]
-fn agent_calls_are_logged_in_order() {
+fn agent_log_shows_the_newest_calls_first() {
     let mut fixture = open();
     fixture
         .store
@@ -425,7 +425,7 @@ fn agent_calls_are_logged_in_order() {
         .unwrap();
     let log: Vec<(String, String, String)> = fixture
         .store
-        .agent_log()
+        .agent_log(10)
         .unwrap()
         .into_iter()
         .map(|call| (call.tool, call.arguments, call.outcome))
@@ -433,10 +433,29 @@ fn agent_calls_are_logged_in_order() {
     assert_eq!(
         log,
         [
-            ("search".into(), r#"{"query":"x"}"#.into(), "ok".into()),
             ("read_message".into(), r#"{"id":1}"#.into(), "not found".into()),
+            ("search".into(), r#"{"query":"x"}"#.into(), "ok".into()),
         ]
     );
+}
+
+#[test]
+fn agent_log_returns_at_most_the_limit() {
+    let mut fixture = open();
+    for id in 0..3 {
+        fixture
+            .store
+            .log_agent_call("read_message", &format!(r#"{{"id":{id}}}"#), "ok")
+            .unwrap();
+    }
+    let log: Vec<String> = fixture
+        .store
+        .agent_log(2)
+        .unwrap()
+        .into_iter()
+        .map(|call| call.arguments)
+        .collect();
+    assert_eq!(log, [r#"{"id":2}"#, r#"{"id":1}"#]);
 }
 
 #[test]
@@ -444,5 +463,5 @@ fn agent_call_records_when_it_happened() {
     let mut fixture = open();
     let before = std::time::SystemTime::now() - Duration::from_secs(1);
     fixture.store.log_agent_call("search", "{}", "ok").unwrap();
-    assert!(fixture.store.agent_log().unwrap()[0].at >= before);
+    assert!(fixture.store.agent_log(1).unwrap()[0].at >= before);
 }
