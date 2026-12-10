@@ -1105,6 +1105,7 @@ async fn restart_does_not_make_a_reused_draft_id_replace_another_drafts_copy() {
     replay(&mut session(&server).await, &mut store, ACCOUNT).await;
     drop(store);
     let mut store = Store::open(&path, &mail_store::Key::from_bytes([0x11; 32])).unwrap();
+    store.detach_drafts().unwrap();
     store.queue(ACCOUNT, &draft_save(2)).unwrap();
     replay(&mut session(&server).await, &mut store, ACCOUNT).await;
     assert_eq!(drafts_on_server(&server).await, [raw(1), raw(2)]);
@@ -1120,9 +1121,43 @@ async fn restart_keeps_a_queued_save_apart_from_a_reused_draft_id() {
     store.queue(ACCOUNT, &draft_save(1)).unwrap();
     drop(store);
     let mut store = Store::open(&path, &mail_store::Key::from_bytes([0x11; 32])).unwrap();
+    store.detach_drafts().unwrap();
     store.queue(ACCOUNT, &draft_save(2)).unwrap();
     replay(&mut session(&server).await, &mut store, ACCOUNT).await;
     assert_eq!(drafts_on_server(&server).await, [raw(1), raw(2)]);
+}
+
+#[tokio::test]
+async fn restart_keeps_the_versions_of_a_queued_save_and_apart_from_a_reused_draft_id() {
+    let server = server();
+    let fixture = open();
+    let (path, _dir) = (fixture.path.clone(), fixture.dir);
+    let mut store = fixture.store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    store.queue(ACCOUNT, &draft_save(2)).unwrap();
+    drop(store);
+    let mut store = Store::open(&path, &mail_store::Key::from_bytes([0x11; 32])).unwrap();
+    store.detach_drafts().unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    assert_eq!(drafts_on_server(&server).await, [raw(2)]);
+}
+
+#[tokio::test]
+async fn a_second_handle_does_not_detach_the_queued_saves_of_the_running_app() {
+    let server = server();
+    let fixture = open();
+    let (path, _dir) = (fixture.path.clone(), fixture.dir);
+    let mut store = fixture.store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    store.queue(ACCOUNT, &draft_save(2)).unwrap();
+    drop(Store::open(&path, &mail_store::Key::from_bytes([0x11; 32])).unwrap());
+    store.queue(ACCOUNT, &draft_save(3)).unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    assert_eq!(drafts_on_server(&server).await, [raw(3)]);
 }
 
 #[tokio::test]

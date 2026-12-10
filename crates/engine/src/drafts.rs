@@ -1,5 +1,5 @@
 use crate::imap::{delete_messages, mailbox_with_role};
-use crate::{Flags, ImapSession, MailboxRole, Result, Uid, UidValidity};
+use crate::{Error, Flags, ImapSession, MailboxRole, Result, Uid, UidValidity};
 
 /// Where a saved draft lives on the server, so the next save can replace it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,7 @@ pub async fn save_draft(
         draft: true,
         ..Flags::default()
     };
-    let uid = match already_saved(imap, message).await? {
+    let uid = match already_saved(imap, message, newer_than(uid_validity, replaces)).await? {
         Some(uid) => Some(uid),
         None => imap.append(&drafts, message, &flags).await?,
     };
@@ -60,15 +60,35 @@ pub async fn save_draft(
 
 const HEADER_PEEK: u32 = 8192;
 
+/// The newest UID among `replaces` that is still valid: an earlier try of a save appended after it.
+fn newer_than(uid_validity: UidValidity, replaces: &[SavedDraft]) -> Option<Uid> {
+    current_versions(uid_validity, replaces)
+        .iter()
+        .map(|d| d.uid)
+        .max()
+}
+
 /// The UID in the selected Drafts mailbox of a message with the Message-ID of `message`: an
-/// earlier try of this save that appended before its connection or the app died. `None` when
-/// `message` has no Message-ID.
-async fn already_saved(imap: &mut impl ImapSession, message: &[u8]) -> Result<Option<Uid>> {
+/// earlier try of this save that appended before its connection or the app died. Only UIDs above
+/// `newer_than` are looked at, as such a try is newer than every version it replaces. `None`
+/// when `message` has no Message-ID.
+async fn already_saved(
+    imap: &mut impl ImapSession,
+    message: &[u8],
+    newer_than: Option<Uid>,
+) -> Result<Option<Uid>> {
     let Some(id) = message_id(message) else {
         return Ok(None);
     };
     for uid in imap.list_uids().await? {
-        let head = imap.fetch_body_chunk(uid, 0, HEADER_PEEK).await?;
+        if newer_than.is_some_and(|known| uid <= known) {
+            continue;
+        }
+        let head = match imap.fetch_body_chunk(uid, 0, HEADER_PEEK).await {
+            Ok(head) => head,
+            Err(Error::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
         if message_id(&head).as_deref() == Some(id.as_str()) {
             return Ok(Some(uid));
         }
@@ -122,7 +142,6 @@ async fn expunge(imap: &mut impl ImapSession, drafts: &[SavedDraft]) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Error;
     use crate::testing::{FakeServer, FakeSession};
 
     fn server() -> FakeServer {
@@ -226,6 +245,21 @@ mod tests {
         let again = save_draft(&mut imap, message, &[]).await.unwrap().saved.unwrap();
         assert_eq!(again, first);
         assert_eq!(drafts(&mut imap).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_listed_uid_expunged_before_its_fetch_does_not_lose_the_save() {
+        let server = server();
+        let mut imap = session(&server).await;
+        save_draft(&mut imap, b"Message-ID: <o@example.org>\r\n\r\nx", &[])
+            .await
+            .unwrap();
+        server.fail_next("fetch_body_chunk", Error::NotFound("UID 1".into()));
+        let saved = save_draft(&mut imap, b"Message-ID: <a@example.org>\r\n\r\ny", &[])
+            .await
+            .unwrap();
+        assert!(saved.saved.is_some());
+        assert_eq!(drafts(&mut imap).await.len(), 2);
     }
 
     #[tokio::test]

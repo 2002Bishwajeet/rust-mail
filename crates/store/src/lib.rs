@@ -81,7 +81,6 @@ impl Store {
         ))?;
         let mut store = Store { conn };
         store.migrate()?;
-        store.detach_drafts()?;
         Ok(store)
     }
 
