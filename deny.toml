@@ -24,6 +24,8 @@ private = { ignore = true }
 # SQLite's public-domain "blessing" and libtomcrypt's WTFPL carry no conditions; scoped to the SQLCipher sources only (#6).
 exceptions = [
     { crate = "sqlcipher-src", allow = ["blessing", "WTFPL"] },
+    # The Unlicense puts ksni in the public domain, with no conditions at all (#22).
+    { crate = "ksni", allow = ["Unlicense"] },
 ]
 
 [bans]

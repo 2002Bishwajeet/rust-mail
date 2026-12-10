@@ -5,6 +5,7 @@ mod drafts;
 mod error;
 mod identity;
 mod imap;
+mod notifications;
 mod send;
 mod sync;
 #[cfg(any(test, feature = "testing"))]
@@ -16,6 +17,9 @@ pub use drafts::{DraftSave, SavedDraft, delete_draft, save_draft};
 pub use error::{Error, Result};
 pub use identity::{Identities, Identity};
 pub use imap::{IdleEvent, ImapSession};
+pub use notifications::{
+    Alert, AlertId, AlertKind, InboxChange, InboxChanges, MailKey, NewMail, Notifier, SUMMARY_OVER,
+};
 pub use send::{Delivery, Outbox, Outgoing, Rejected, Transport};
 pub use sync::{LocalStore, SyncEvent, fetch_body, sync_account, sync_mailbox, watch_inbox};
 pub use types::{
