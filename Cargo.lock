@@ -5681,6 +5681,7 @@ dependencies = [
  "engine",
  "fixture",
  "md-5",
+ "proptest",
  "tokio",
  "tokio-rustls",
 ]

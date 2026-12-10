@@ -1,6 +1,8 @@
 //! [`engine::Pop3Session`] over tokio and rustls: POP3 (RFC 1939) with CAPA (RFC 2449) and
 //! STLS (RFC 2595).
 
+#[cfg(test)]
+mod fuzz;
 mod response;
 
 use std::collections::HashMap;
@@ -172,7 +174,7 @@ fn apop_digest(timestamp: &str, password: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{Join, Sink, join, sink};
+    use tokio::io::{Join, join};
 
     use super::*;
 
@@ -341,80 +343,5 @@ mod tests {
         session.delete(3).await.unwrap();
         session.quit().await.unwrap();
         assert_eq!(sent(&session), "DELE 3\r\nQUIT\r\n");
-    }
-
-    async fn run_session(replies: &[u8]) -> Result<()> {
-        let mut session = Session::<Join<&[u8], Sink>>::start(join(replies, sink())).await?;
-        session.login("alice", "secret").await?;
-        for listed in session.list().await? {
-            session.retrieve(listed.number).await?;
-            session.delete(listed.number).await?;
-        }
-        session.quit().await
-    }
-
-    const TRANSCRIPT: &[u8] =
-        b"+OK ready <1.2@host>\r\n-ERR no\r\n+OK\r\n+OK\r\n+OK\r\nLOGIN-DELAY 60\r\n.\r\n\
-        +OK\r\n1 a\r\n2 b\r\n.\r\n+OK\r\n1 20\r\n2 30\r\n.\r\n\
-        +OK\r\nSubject: one\r\n\r\n..x\r\n.\r\n+OK\r\n+OK\r\nSubject: two\r\n\r\nbody\r\n.\r\n+OK\r\n+OK\r\n";
-
-    #[tokio::test]
-    async fn the_fuzz_transcript_is_a_valid_session() {
-        run_session(TRANSCRIPT).await.unwrap();
-    }
-
-    /// Fuzzes the response parser: mutated and random server output must end every session in
-    /// `Ok` or an error, never a panic or a hang. Deterministic, so a failure reproduces.
-    #[tokio::test]
-    async fn fuzzed_server_output_never_panics() {
-        let mut random = Xorshift(0x9e37_79b9_7f4a_7c15);
-        let tokens: [&[u8]; 8] = [
-            b"\r\n",
-            b".\r\n",
-            b"+OK ",
-            b"-ERR [IN-USE] ",
-            b"..",
-            b"\n",
-            b"4294967296 x\r\n",
-            b"\xff\xfe",
-        ];
-        for _ in 0..20_000 {
-            let mut input = TRANSCRIPT.to_vec();
-            for _ in 0..=random.below(8) {
-                let at = random.below(input.len() + 1);
-                match random.below(5) {
-                    0 if at < input.len() => input[at] = random.step() as u8,
-                    1 => input.truncate(at),
-                    2 => {
-                        let end = (at + random.below(16)).min(input.len());
-                        input.drain(at..end);
-                    }
-                    3 => {
-                        let token = tokens[random.below(tokens.len())];
-                        input.splice(at..at, token.iter().copied());
-                    }
-                    _ => {
-                        let noise: Vec<u8> = (0..random.below(32)).map(|_| random.step() as u8).collect();
-                        input.splice(at..at, noise);
-                    }
-                }
-            }
-            let _ = run_session(&input).await;
-        }
-    }
-
-    struct Xorshift(u64);
-
-    impl Xorshift {
-        fn step(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        fn below(&mut self, n: usize) -> usize {
-            (self.step() % n.max(1) as u64) as usize
-        }
     }
 }
