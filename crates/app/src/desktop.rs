@@ -146,7 +146,9 @@ fn handle(request: Request, cx: &mut App) {
         }
         Request::Shown(alert, id) => {
             let desktop = cx.global_mut::<Desktop>();
-            desktop.notifier.shown(alert);
+            if !desktop.notifier.shown(alert) {
+                return close(vec![id], cx);
+            }
             desktop.shown.insert(alert, id);
             let excess = desktop.shown.len().saturating_sub(MAX_SHOWN);
             let oldest = (0..excess)

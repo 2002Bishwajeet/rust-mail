@@ -140,11 +140,15 @@ impl Notifier {
         alerts
     }
 
-    /// Records that `alert` is on screen, so a restart won't show it again.
-    pub fn shown(&mut self, alert: AlertId) {
+    /// Records that `alert` is on screen, so a restart won't show it again. Returns `false`
+    /// when its mail went while it was on its way, and it should be closed.
+    pub fn shown(&mut self, alert: AlertId) -> bool {
+        let mut wanted = false;
         for queued in self.queue.iter_mut().filter(|q| q.alert == alert) {
             queued.shown = true;
+            wanted = true;
         }
+        wanted
     }
 
     /// Forgets `gone` mail; returns the alerts left with no mail, which should be closed.
@@ -594,6 +598,21 @@ mod tests {
         let some_read = notifier.withdraw(&[key(ADA, 1), key(ADA, 2), key(ADA, 3)]);
         let all_read = notifier.withdraw(&[key(ADA, 4)]);
         assert_eq!((some_read, all_read), (vec![], vec![summary]));
+    }
+
+    #[test]
+    fn an_alert_whose_mail_went_before_it_was_shown_is_unwanted() {
+        let mut notifier = Notifier::default();
+        let alert = notifier.arrived(&batch(ADA, 1..=1), None)[0].id;
+        notifier.withdraw(&[key(ADA, 1)]);
+        assert!(!notifier.shown(alert));
+    }
+
+    #[test]
+    fn a_shown_alert_with_mail_left_is_wanted() {
+        let mut notifier = Notifier::default();
+        let alert = notifier.arrived(&batch(ADA, 1..=1), None)[0].id;
+        assert!(notifier.shown(alert));
     }
 
     #[test]
