@@ -149,6 +149,9 @@ impl Reader {
         match (self.remote, loaded) {
             (Remote::Blocked, _) => RemoteState::Blocked,
             (Remote::Allowed, None) => RemoteState::Loading,
+            (Remote::Allowed, Some(page)) if page.failed_remote > 0 && self.render_in_flight.is_some() => {
+                RemoteState::Loading
+            }
             (Remote::Allowed, Some(page)) if page.failed_remote > 0 => {
                 RemoteState::Failed(page.failed_remote)
             }
@@ -844,11 +847,28 @@ mod tests {
         let first = requests.load(Ordering::SeqCst);
         reader.update(cx, |reader, cx| reader.retry_remote_content(cx));
         let page_kept = cx.update(|cx| reader.read(cx).page.is_some());
+        let retrying = cx.update(|cx| matches!(reader.read(cx).remote_content_state(), RemoteState::Loading));
         cx.run_until_parked();
         assert_eq!(
-            (failed, page_kept, first, requests.load(Ordering::SeqCst)),
-            (true, true, 1, 2)
+            (
+                failed,
+                page_kept,
+                retrying,
+                first,
+                requests.load(Ordering::SeqCst)
+            ),
+            (true, true, true, 1, 2)
         );
+    }
+
+    #[gpui_kit::test]
+    async fn a_failed_render_has_no_bar_so_the_toggle_is_ignored(cx: &mut TestAppContext) {
+        let (reader, _) = reader_with_remote_image(cx);
+        reader.update(cx, |reader, cx| {
+            reader.failure = Some(mail_render::Error("boom".to_owned()));
+            reader.toggle_remote_content(cx);
+        });
+        assert_eq!(cx.update(|cx| reader.read(cx).remote()), Remote::Blocked);
     }
 
     #[gpui_kit::test]
