@@ -1,5 +1,5 @@
-use crate::imap::mailbox_with_role;
-use crate::{Flags, ImapSession, MailboxRole, Result, StoreMode, Uid, UidValidity};
+use crate::imap::{delete_messages, mailbox_with_role};
+use crate::{Flags, ImapSession, MailboxRole, Result, Uid, UidValidity};
 
 /// Where a saved draft lives on the server, so the next save can replace it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +17,13 @@ pub struct DraftSave {
     /// Earlier versions that are still there because deleting them failed. The next save
     /// should replace them along with `saved`.
     pub stale: Vec<SavedDraft>,
+}
+
+impl DraftSave {
+    /// Every version the save left in the Drafts mailbox: the next save should replace them.
+    pub fn versions(&self) -> Vec<SavedDraft> {
+        self.saved.iter().chain(&self.stale).copied().collect()
+    }
 }
 
 /// Appends `message` to the Drafts mailbox and deletes `replaces`, its earlier versions. Once
@@ -67,12 +74,7 @@ async fn expunge(imap: &mut impl ImapSession, drafts: &[SavedDraft]) -> Result<(
         return Ok(());
     }
     let uids: Vec<Uid> = drafts.iter().map(|d| d.uid).collect();
-    let deleted = Flags {
-        deleted: true,
-        ..Flags::default()
-    };
-    imap.store_flags(&uids, StoreMode::Add, &deleted).await?;
-    imap.expunge(&uids).await
+    delete_messages(imap, &uids).await
 }
 
 #[cfg(test)]
@@ -154,8 +156,7 @@ mod tests {
         let v1 = save_draft(&mut imap, b"v1", &[]).await.unwrap().saved.unwrap();
         server.fail_next("expunge", Error::Network("connection reset".into()));
         let v2 = save_draft(&mut imap, b"v2", &[v1]).await.unwrap();
-        let replaces: Vec<SavedDraft> = v2.stale.into_iter().chain(v2.saved).collect();
-        let v3 = save_draft(&mut imap, b"v3", &replaces)
+        let v3 = save_draft(&mut imap, b"v3", &v2.versions())
             .await
             .unwrap()
             .saved

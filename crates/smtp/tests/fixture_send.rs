@@ -127,7 +127,20 @@ impl ImapSession for Imap {
         })
     }
 
+    async fn select_qresync(
+        &mut self,
+        _mailbox: &str,
+        _uid_validity: UidValidity,
+        _modseq: ModSeq,
+    ) -> Result<(SyncState, Option<Vec<UidRange>>)> {
+        not_needed()
+    }
+
     async fn fetch_summaries(&mut self, _uids: UidRange) -> Result<Vec<MessageSummary>> {
+        not_needed()
+    }
+
+    async fn fetch_flags(&mut self, _uids: UidRange) -> Result<Vec<FlagUpdate>> {
         not_needed()
     }
 
@@ -186,7 +199,15 @@ impl ImapSession for Imap {
         Ok(uid)
     }
 
-    async fn idle(&mut self, _timeout: Duration) -> Result<IdleEvent> {
+    fn can_idle(&self) -> bool {
+        false
+    }
+
+    async fn idle(
+        &mut self,
+        _timeout: Duration,
+        _wake: impl Future<Output = ()> + Send,
+    ) -> Result<IdleEvent> {
         not_needed()
     }
 }

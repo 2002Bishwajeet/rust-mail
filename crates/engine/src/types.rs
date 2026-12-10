@@ -11,6 +11,10 @@ pub struct AccountId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MessageId(pub u64);
 
+/// Local identifier of a stored mailbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MailboxId(pub u64);
+
 /// Local identifier of a conversation thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ThreadId(pub u64);
@@ -246,12 +250,13 @@ pub struct MessageSummary {
     pub modseq: Option<ModSeq>,
 }
 
-/// New flags of one message, from a CHANGEDSINCE fetch.
+/// Current flags of one message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlagUpdate {
     pub uid: Uid,
     pub flags: Flags,
-    pub modseq: ModSeq,
+    /// `None` when the server lacks CONDSTORE.
+    pub modseq: Option<ModSeq>,
 }
 
 #[cfg(test)]

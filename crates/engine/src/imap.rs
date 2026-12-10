@@ -3,13 +3,15 @@ use std::time::Duration;
 
 use crate::{
     Error, FlagUpdate, Flags, Mailbox, MailboxRole, MessageSummary, ModSeq, Result, StoreMode, SyncState,
-    Uid, UidRange,
+    Uid, UidRange, UidValidity,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdleEvent {
     Changed,
     TimedOut,
+    /// The `wake` future given to [`ImapSession::idle`] completed first.
+    Woken,
 }
 
 /// One IMAP connection. Commands after `select` act on the selected mailbox.
@@ -21,9 +23,23 @@ pub trait ImapSession: Send {
 
     fn select(&mut self, mailbox: &str) -> impl Future<Output = Result<SyncState>> + Send;
 
+    /// SELECT that also reports the UID ranges expunged since `modseq` under `uid_validity`
+    /// (QRESYNC, RFC 7162 §3.2.5). The ranges may span UIDs the caller never had, up to
+    /// `1:4294967295`, and a changed UIDVALIDITY reports none. `None` instead of ranges when
+    /// the server lacks QRESYNC.
+    fn select_qresync(
+        &mut self,
+        mailbox: &str,
+        uid_validity: UidValidity,
+        modseq: ModSeq,
+    ) -> impl Future<Output = Result<(SyncState, Option<Vec<UidRange>>)>> + Send;
+
     /// Envelopes and flags of the messages in `uids` that still exist, in UID order.
     fn fetch_summaries(&mut self, uids: UidRange)
     -> impl Future<Output = Result<Vec<MessageSummary>>> + Send;
+
+    /// Flags of the messages in `uids` that still exist, in UID order.
+    fn fetch_flags(&mut self, uids: UidRange) -> impl Future<Output = Result<Vec<FlagUpdate>>> + Send;
 
     /// Flags of every message whose mod-sequence is above `modseq` (RFC 7162 CHANGEDSINCE).
     fn fetch_flags_changed_since(
@@ -65,8 +81,26 @@ pub trait ImapSession: Send {
         flags: &Flags,
     ) -> impl Future<Output = Result<Option<Uid>>> + Send;
 
-    /// Waits until the selected mailbox changes or `timeout` passes.
-    fn idle(&mut self, timeout: Duration) -> impl Future<Output = Result<IdleEvent>> + Send;
+    /// Whether the server offers [`idle`](Self::idle) (RFC 2177; part of IMAP4rev2, RFC 9051).
+    fn can_idle(&self) -> bool;
+
+    /// Waits until the selected mailbox changes, `timeout` passes or `wake` completes, and leaves
+    /// the connection ready for the next command.
+    fn idle(
+        &mut self,
+        timeout: Duration,
+        wake: impl Future<Output = ()> + Send,
+    ) -> impl Future<Output = Result<IdleEvent>> + Send;
+}
+
+/// Sets `\Deleted` on `uids` in the selected mailbox and expunges them (RFC 4315 UID EXPUNGE).
+pub(crate) async fn delete_messages(imap: &mut impl ImapSession, uids: &[Uid]) -> Result<()> {
+    let deleted = Flags {
+        deleted: true,
+        ..Flags::default()
+    };
+    imap.store_flags(uids, StoreMode::Add, &deleted).await?;
+    imap.expunge(uids).await
 }
 
 /// Name of the mailbox with `role`; `NotFound` when the server has none.

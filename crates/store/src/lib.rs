@@ -3,7 +3,9 @@
 mod agent_log;
 mod contacts;
 mod key;
+mod local;
 mod messages;
+mod outbox;
 mod thread;
 
 use std::fs::File;
@@ -16,7 +18,7 @@ pub use agent_log::AgentCall;
 #[cfg(any(test, feature = "testing"))]
 pub use key::TestKey;
 pub use key::{Key, KeySource, KeyringKey};
-pub use messages::{MailboxId, StoredMessage};
+pub use messages::StoredMessage;
 
 /// Store errors. Messages are owned strings so the enum crosses FFI unchanged (ADR-0005).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -29,6 +31,8 @@ pub enum Error {
     Database(String),
     #[error("no stored message {0}")]
     NoSuchMessage(u64),
+    #[error("no stored mailbox {0:?}")]
+    NoSuchMailbox(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -42,6 +46,7 @@ impl From<rusqlite::Error> for Error {
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_contacts.sql"),
+    include_str!("../migrations/0003_outbox_actions.sql"),
 ];
 
 /// One profile's database. Not `Sync`: give each thread its own `Store`.
@@ -135,6 +140,7 @@ fn enable_wal(conn: &Connection) -> Result<()> {
 mod tests {
     use std::fs;
 
+    use engine::{MailboxId, Uid};
     use tempfile::TempDir;
 
     use super::*;
@@ -204,6 +210,51 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn migrations_run_in_the_order_of_their_numbered_files() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/migrations");
+        let mut files: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        let numbers: Vec<String> = files.iter().map(|name| name[..4].to_owned()).collect();
+        let contents: Vec<String> = files
+            .iter()
+            .map(|name| fs::read_to_string(format!("{dir}/{name}")).unwrap())
+            .collect();
+        let expected: Vec<String> = (1..=MIGRATIONS.len()).map(|n| format!("{n:04}")).collect();
+        let migrations: Vec<String> = MIGRATIONS.iter().map(|sql| sql.to_string()).collect();
+        assert_eq!((numbers, contents), (expected, migrations));
+    }
+
+    #[test]
+    fn profile_at_any_earlier_schema_version_upgrades_with_its_messages() {
+        for applied in 1..MIGRATIONS.len() {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("mail.db");
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", test_key().hex()))
+                .unwrap();
+            for sql in &MIGRATIONS[..applied] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", applied).unwrap();
+            conn.execute_batch(
+                "INSERT INTO accounts (id, host, port, tls, username) VALUES (1, 'h', 993, 'implicit', 'u');
+                 INSERT INTO mailboxes (id, account_id, name) VALUES (1, 1, 'INBOX');
+                 INSERT INTO messages (id, account_id, sender, recipients, cc, refs) VALUES (1, 1, '', '', '', '');
+                 INSERT INTO mailbox_messages (message_id, mailbox_id, uid, flags, keywords)
+                     VALUES (1, 1, 7, 0, '');",
+            )
+            .unwrap();
+            drop(conn);
+            let store = Store::open(&path, &test_key()).unwrap();
+            let uids = store.uids(MailboxId(1)).unwrap();
+            assert_eq!(uids, [Uid::new(7).unwrap()], "from version {applied}");
+        }
     }
 
     #[test]

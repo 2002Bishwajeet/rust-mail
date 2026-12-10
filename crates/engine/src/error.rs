@@ -19,6 +19,9 @@ pub enum Error {
     /// The server renumbered the mailbox; every cached UID in it is void (RFC 9051 §2.3.1.1).
     #[error("UIDVALIDITY of {mailbox} changed")]
     UidValidityChanged { mailbox: String },
+    /// The local store failed to read or write.
+    #[error("store: {0}")]
+    Store(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

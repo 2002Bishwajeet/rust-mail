@@ -191,11 +191,13 @@ fn record(tx: &Transaction, address: &Address, direction: Direction, at: SystemT
 mod tests {
     use std::time::Duration;
 
-    use engine::{Account, AccountId, Flags, Identities, Identity, Mailbox, MessageSummary, TlsMode, Uid};
+    use engine::{
+        Account, AccountId, Flags, Identities, Identity, Mailbox, MailboxId, MessageSummary, TlsMode, Uid,
+    };
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{KeySource, MailboxId, TestKey};
+    use crate::{KeySource, TestKey};
 
     fn store(dir: &TempDir) -> Store {
         Store::open(&dir.path().join("mail.db"), &TestKey.key().unwrap()).unwrap()
