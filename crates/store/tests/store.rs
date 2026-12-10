@@ -21,12 +21,32 @@ fn account_round_trips_with_its_identities() {
             name: Some("Team".into()),
             email: "team@example.com".into(),
         }),
-        signature: "Alice\nExample Ltd".into(),
+        signature: "Alice\nExample Ltd \u{2014} s\u{fc}\u{df}".into(),
     });
     saved.identities.set_default("work@example.com");
     fixture.store.save_account(&saved).unwrap();
     let accounts = fixture.store.accounts().unwrap();
-    assert_eq!(accounts, [account(1), saved]);
+    assert_eq!(accounts, [account(1), saved.clone()]);
+
+    let reopened = Store::open(&fixture.path, &common::key()).unwrap();
+    assert_eq!(reopened.accounts().unwrap(), [account(1), saved]);
+}
+
+#[test]
+fn saving_an_account_again_drops_removed_identities() {
+    let mut fixture = open();
+    let mut saved = account(1);
+    saved.identities.add(Identity {
+        name: None,
+        email: "work@example.com".into(),
+        reply_to: None,
+        signature: String::new(),
+    });
+    fixture.store.save_account(&saved).unwrap();
+    saved.identities.set_default("work@example.com");
+    saved.identities.remove("alice1@example.com");
+    fixture.store.save_account(&saved).unwrap();
+    assert_eq!(fixture.store.accounts().unwrap(), [saved]);
 }
 
 #[test]
