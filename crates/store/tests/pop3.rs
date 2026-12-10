@@ -5,8 +5,8 @@ mod common;
 
 use common::{account, key};
 use engine::{
-    Account, AccountId, Action, Flags, Listed, MailboxId, MailboxRole, Messages, Protocol, StoreMode, Uid,
-    UidValidity,
+    Account, AccountId, Action, Delivery, Flags, Listed, LocalSent, MailboxId, MailboxRole, Messages, Outbox,
+    Outgoing, Protocol, StoreMode, Transport, Uid, UidValidity,
 };
 use mail_store::Store;
 use tempfile::TempDir;
@@ -266,6 +266,86 @@ fn a_draft_of_a_pop3_account_is_saved_locally_in_place_of_its_last_version() {
         ),
         (vec!["second".to_owned()], None)
     );
+}
+
+fn count(store: &Store, role: MailboxRole) -> u32 {
+    let mailboxes = store.mailboxes(ACCOUNT).unwrap();
+    let (_, mailbox) = mailboxes.into_iter().find(|(_, m)| m.role == Some(role)).unwrap();
+    mailbox.sync.unwrap().message_count
+}
+
+#[test]
+fn local_mailboxes_count_the_messages_downloaded_moved_and_deleted() {
+    let (_dir, mut store) = open();
+    for subject in ["lunch", "dinner", "breakfast"] {
+        download(&mut store, subject);
+    }
+    let archive = Action::Move {
+        messages: in_mailbox("INBOX", &[1]),
+        to: "Archive".into(),
+    };
+    let delete = Action::Delete {
+        messages: in_mailbox("INBOX", &[2]),
+    };
+    store.queue(ACCOUNT, &archive).unwrap();
+    store.queue(ACCOUNT, &delete).unwrap();
+    assert_eq!(
+        (
+            count(&store, MailboxRole::Inbox),
+            count(&store, MailboxRole::Archive),
+            count(&store, MailboxRole::Trash)
+        ),
+        (1, 1, 0)
+    );
+}
+
+struct Accepting;
+
+impl Transport for Accepting {
+    async fn send(&mut self, _: &Outgoing) -> engine::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn mail_sent_from_a_pop3_account_is_filed_read_in_its_local_sent() {
+    let (_dir, mut store) = open();
+    let outgoing = Outgoing {
+        from: "alice1@example.com".into(),
+        recipients: vec!["bob@example.com".into()],
+        message: raw("lunch"),
+    };
+    let mut sent = LocalSent {
+        store: &mut store,
+        account: ACCOUNT,
+    };
+    let delivery = Outbox::new(false)
+        .send(&mut sent, &mut Accepting, outgoing)
+        .await
+        .unwrap();
+    let copy = store
+        .message_at(mailbox(&store, MailboxRole::Sent), uid(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (delivery, subjects(&store, MailboxRole::Sent), copy.flags.seen),
+        (Delivery::Sent, vec!["lunch".to_owned()], true)
+    );
+}
+
+#[test]
+fn an_imap_account_has_no_local_mailbox_to_append_to() {
+    let (_dir, mut store) = open();
+    store.save_account(&account(2)).unwrap();
+    let sent = engine::Mailbox {
+        name: "Sent".into(),
+        delimiter: None,
+        role: Some(MailboxRole::Sent),
+        sync: None,
+    };
+    store.save_mailbox(AccountId(2), &sent).unwrap();
+    let appended = store.append_local(AccountId(2), MailboxRole::Sent, &raw("lunch"), Flags::default());
+    assert!(appended.is_err());
 }
 
 #[test]

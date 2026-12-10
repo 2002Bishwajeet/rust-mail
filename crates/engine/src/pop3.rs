@@ -77,6 +77,9 @@ pub trait Pop3Store {
 
     /// Drops the download records of `uidls`, which the server no longer lists.
     fn forget_downloads(&mut self, account: AccountId, uidls: &[String]) -> Result<()>;
+
+    /// Files a copy of `message`, which was just sent, in the local Sent mailbox of `account`.
+    fn file_sent(&mut self, account: AccountId, message: &[u8]) -> Result<()>;
 }
 
 /// Downloads the new messages of a POP3 maildrop into the local Inbox of `account`, newest first,
@@ -443,6 +446,10 @@ mod tests {
 
         fn forget_downloads(&mut self, _: AccountId, uidls: &[String]) -> Result<()> {
             self.downloads.retain(|d| !uidls.contains(&d.uidl));
+            Ok(())
+        }
+
+        fn file_sent(&mut self, _: AccountId, _: &[u8]) -> Result<()> {
             Ok(())
         }
     }

@@ -56,22 +56,38 @@ pub(crate) fn status(line: &[u8]) -> Result<Reply> {
     }
 }
 
-/// `n arg` from a UIDL or LIST listing (RFC 1939 §5, §7).
-pub(crate) fn listing_line(line: &[u8]) -> Result<(u32, String)> {
-    let text = std::str::from_utf8(trim_end(line)).ok();
-    text.and_then(|text| {
+/// `n unique-id` from a UIDL listing; the unique-id is printable ASCII (RFC 1939 §7).
+pub(crate) fn unique_id_line(line: &[u8]) -> Result<(u32, String)> {
+    let parsed = std::str::from_utf8(trim_end(line)).ok().and_then(|text| {
         let (number, arg) = text.split_once(' ')?;
         let arg = arg.trim();
         let printable = !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_graphic());
-        let number: u32 = number.parse().ok()?;
-        (printable && number > 0).then(|| (number, arg.to_owned()))
-    })
-    .ok_or_else(|| {
-        Error::Protocol(format!(
-            "not a POP3 listing line: {:?}",
-            String::from_utf8_lossy(line)
-        ))
-    })
+        let number = message_number(number)?;
+        printable.then(|| (number, arg.to_owned()))
+    });
+    parsed.ok_or_else(|| not_a_listing(line))
+}
+
+/// `n size` from a LIST scan listing. Whatever follows the size is ignored: RFC 1939 §5 makes
+/// no requirement on it.
+pub(crate) fn scan_line(line: &[u8]) -> Result<(u32, u64)> {
+    let parsed = std::str::from_utf8(trim_end(line)).ok().and_then(|text| {
+        let mut words = text.split_ascii_whitespace();
+        let number = message_number(words.next()?)?;
+        Some((number, words.next()?.parse().ok()?))
+    });
+    parsed.ok_or_else(|| not_a_listing(line))
+}
+
+fn message_number(text: &str) -> Option<u32> {
+    text.parse().ok().filter(|&n| n > 0)
+}
+
+fn not_a_listing(line: &[u8]) -> Error {
+    Error::Protocol(format!(
+        "not a POP3 listing line: {:?}",
+        String::from_utf8_lossy(line)
+    ))
 }
 
 /// The APOP timestamp in a greeting, `<...>` with its brackets (RFC 1939 §7).
@@ -237,31 +253,48 @@ mod tests {
     }
 
     #[test]
-    fn listing_lines_have_a_number_and_an_argument() {
+    fn unique_id_lines_have_a_number_and_a_unique_id() {
         assert_eq!(
-            listing_line(b"3 QhdPYR:00WBw1Ph7x7\r\n").unwrap(),
+            unique_id_line(b"3 QhdPYR:00WBw1Ph7x7\r\n").unwrap(),
             (3, "QhdPYR:00WBw1Ph7x7".into())
         );
     }
 
     #[test]
-    fn a_listing_line_without_argument_is_refused() {
-        assert!(listing_line(b"3\r\n").is_err());
+    fn a_unique_id_line_without_unique_id_is_refused() {
+        assert!(unique_id_line(b"3\r\n").is_err());
     }
 
     #[test]
-    fn a_listing_argument_with_control_characters_is_refused() {
-        assert!(listing_line(b"3 a\x01b\r\n").is_err());
+    fn a_unique_id_with_control_characters_is_refused() {
+        assert!(unique_id_line(b"3 a\x01b\r\n").is_err());
     }
 
     #[test]
     fn message_number_zero_is_refused() {
-        assert!(listing_line(b"0 abc\r\n").is_err());
+        assert!(unique_id_line(b"0 abc\r\n").is_err());
+        assert!(scan_line(b"0 120\r\n").is_err());
     }
 
     #[test]
     fn a_negative_message_number_is_refused() {
-        assert!(listing_line(b"-1 abc\r\n").is_err());
+        assert!(unique_id_line(b"-1 abc\r\n").is_err());
+    }
+
+    #[test]
+    fn scan_lines_have_a_number_and_a_size() {
+        assert_eq!(scan_line(b"2 200\r\n").unwrap(), (2, 200));
+    }
+
+    #[test]
+    fn whatever_follows_the_size_in_a_scan_line_is_ignored() {
+        assert_eq!(scan_line(b"1 120 extra-info here\r\n").unwrap(), (1, 120));
+    }
+
+    #[test]
+    fn a_scan_line_without_a_numeric_size_is_refused() {
+        assert!(scan_line(b"1 big\r\n").is_err());
+        assert!(scan_line(b"1\r\n").is_err());
     }
 
     #[test]

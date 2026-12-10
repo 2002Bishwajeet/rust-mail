@@ -16,7 +16,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
 
-use crate::response::{Connection, Reply, listing_line, network, refusal};
+use crate::response::{Connection, Reply, network, refusal, scan_line, unique_id_line};
 
 /// Largest message or listing read. A larger one ends the session, since the rest of it is still
 /// on the wire.
@@ -111,21 +111,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         Ok(())
     }
 
-    async fn listing(&mut self, command: &str) -> Result<Vec<(u32, String)>> {
+    async fn listing<T>(&mut self, command: &str, line: fn(&[u8]) -> Result<T>) -> Result<Vec<T>> {
         self.conn.command(command).await?.ok()?;
         let body = self.conn.multiline(MAX_RESPONSE).await?;
-        body.split_inclusive(|&b| b == b'\n').map(listing_line).collect()
+        body.split_inclusive(|&b| b == b'\n').map(line).collect()
     }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Pop3Session for Session<S> {
     async fn list(&mut self) -> Result<Vec<Listed>> {
-        let uidls = self.listing("UIDL").await?;
-        let sizes: HashMap<u32, String> = self.listing("LIST").await?.into_iter().collect();
+        let uidls = self.listing("UIDL", unique_id_line).await?;
+        let sizes: HashMap<u32, u64> = self.listing("LIST", scan_line).await?.into_iter().collect();
         uidls
             .into_iter()
             .map(|(number, uidl)| {
-                let size = sizes.get(&number).and_then(|size| size.parse().ok());
+                let size = sizes.get(&number).copied();
                 let size =
                     size.ok_or_else(|| Error::Protocol(format!("no size listed for message {number}")))?;
                 Ok(Listed { number, uidl, size })
@@ -253,6 +253,20 @@ mod tests {
                     size: 200
                 }
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_ignores_what_follows_the_size_in_a_scan_line() {
+        let mut session = scripted("+OK\r\n+OK\r\n1 a\r\n.\r\n+OK\r\n1 120 extra-info\r\n.\r\n").await;
+        let listed = session.list().await.unwrap();
+        assert_eq!(
+            listed,
+            [Listed {
+                number: 1,
+                uidl: "a".into(),
+                size: 120
+            }]
         );
     }
 

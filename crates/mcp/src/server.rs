@@ -3,7 +3,9 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use engine::{Account, AccountId, Address, ImapSession, MailboxId, MessageId, save_draft};
+use engine::{
+    Account, AccountId, Address, Flags, ImapSession, MailboxId, MailboxRole, MessageId, Protocol, save_draft,
+};
 use mail_mime::{Draft, ParsedMessage, Pgp, build_message, display_address, parse, references};
 use mail_pgp::SecretKeyStore;
 use mail_store::{Store, StoredMessage};
@@ -55,8 +57,8 @@ pub trait Connect: Clone + Send + Sync + 'static {
 }
 
 /// The MCP server (ADR-0006): reads come from the local store, drafts go to the account's
-/// Drafts mailbox over IMAP. It has no send, delete or move tools. Every call is appended to the
-/// store's agent activity log.
+/// Drafts mailbox over IMAP, or to the local one of a POP3 account. It has no send, delete or
+/// move tools. Every call is appended to the store's agent activity log.
 #[derive(Clone)]
 pub struct MailServer<C> {
     store: Arc<Mutex<Store>>,
@@ -296,26 +298,47 @@ impl<C: Connect> MailServer<C> {
 
     async fn save(&self, args: &DraftArgs) -> Reply {
         let (account, raw) = self.compose(args)?;
+        let uid = match account.protocol {
+            Protocol::Pop3 { .. } => Some(self.save_locally(&account, &raw)?),
+            Protocol::Imap => self.save_on_server(&account, &raw).await?,
+        };
+        Ok(serde_json::to_string_pretty(&json!({
+            "saved": true,
+            "sent": false,
+            "account": account.id.0,
+            "uid": uid,
+            "message_id": parse(&raw).envelope.message_id,
+        }))
+        .unwrap_or_default())
+    }
+
+    fn save_locally(&self, account: &Account, raw: &[u8]) -> Result<u32, String> {
+        let flags = Flags {
+            seen: true,
+            draft: true,
+            ..Flags::default()
+        };
+        let uid = self
+            .store()
+            .append_local(account.id, MailboxRole::Drafts, raw, flags)
+            .map_err(|_| "The draft could not be saved in the local Drafts mailbox.")?;
+        Ok(uid.get())
+    }
+
+    async fn save_on_server(&self, account: &Account, raw: &[u8]) -> Result<Option<u32>, String> {
         let _slot = tokio::time::timeout(IMAP_WAIT, self.imap_sessions.acquire())
             .await
             .ok()
             .and_then(Result::ok)
             .ok_or("Mail is already running as many requests as it can. Wait for them, then try again.")?;
         let saved = tokio::time::timeout(IMAP_WORK, async {
-            let mut session = self.connect.connect(&account).await?;
-            save_draft(&mut session, &raw, &[]).await
+            let mut session = self.connect.connect(account).await?;
+            save_draft(&mut session, raw, &[]).await
         })
         .await
         .map_err(|_| IMAP_TIMED_OUT.to_string())?
         .map_err(imap_failed)?;
-        Ok(serde_json::to_string_pretty(&json!({
-            "saved": true,
-            "sent": false,
-            "account": account.id.0,
-            "uid": saved.saved.map(|s| s.uid.get()),
-            "message_id": parse(&raw).envelope.message_id,
-        }))
-        .unwrap_or_default())
+        Ok(saved.saved.map(|s| s.uid.get()))
     }
 }
 

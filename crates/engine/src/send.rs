@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 
 use crate::imap::mailbox_with_role;
-use crate::{Error, Flags, ImapSession, MailboxRole, Result};
+use crate::{AccountId, Error, Flags, ImapSession, MailboxRole, Pop3Store, Result};
 
 /// A message ready for submission: the SMTP envelope and the RFC 5322 bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +20,31 @@ pub trait Transport: Send {
     /// now. `Rejected`: it refused this message for good. Any other error, such as `Auth`, is
     /// about the account rather than the message.
     fn send(&mut self, message: &Outgoing) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Where the copy of a sent message is filed: the server's Sent mailbox through any
+/// [`ImapSession`], or a POP3 account's local Sent through [`LocalSent`].
+pub trait SentMailbox: Send {
+    /// `Network`: the mailbox can't be reached now, so the copy stays due.
+    fn file(&mut self, message: &[u8]) -> impl Future<Output = Result<()>> + Send;
+}
+
+impl<S: ImapSession> SentMailbox for S {
+    async fn file(&mut self, message: &[u8]) -> Result<()> {
+        copy_to_sent(self, message).await
+    }
+}
+
+/// The local Sent mailbox of a POP3 account (SPEC §3.2a).
+pub struct LocalSent<'a, S> {
+    pub store: &'a mut S,
+    pub account: AccountId,
+}
+
+impl<S: Pop3Store + Send> SentMailbox for LocalSent<'_, S> {
+    async fn file(&mut self, message: &[u8]) -> Result<()> {
+        self.store.file_sent(self.account, message)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +119,7 @@ impl Outbox {
     /// is queued.
     pub async fn send(
         &mut self,
-        imap: &mut impl ImapSession,
+        sent: &mut impl SentMailbox,
         smtp: &mut impl Transport,
         message: Outgoing,
     ) -> Result<Delivery> {
@@ -108,7 +133,7 @@ impl Outbox {
             return Ok(Delivery::Queued);
         }
         let earlier_rejections = self.rejected.len();
-        if let Err(error) = self.flush(imap, smtp).await {
+        if let Err(error) = self.flush(sent, smtp).await {
             self.pending.pop_back();
             return Err(error);
         }
@@ -126,10 +151,10 @@ impl Outbox {
     /// Sent. Stops sending when the server can't be reached; Sent copies that fail for that
     /// reason stay queued. Messages given up on go to [`Outbox::take_rejected`]. An error, such
     /// as a refused login, stops the flush and leaves the rest queued.
-    pub async fn flush(&mut self, imap: &mut impl ImapSession, smtp: &mut impl Transport) -> Result<()> {
+    pub async fn flush(&mut self, sent: &mut impl SentMailbox, smtp: &mut impl Transport) -> Result<()> {
         let mut i = 0;
         while let Some(entry) = self.pending.get_mut(i) {
-            match attempt(imap, smtp, self.server_saves_sent, entry).await {
+            match attempt(sent, smtp, self.server_saves_sent, entry).await {
                 Step::Done => {
                     self.pending.remove(i);
                 }
@@ -156,7 +181,7 @@ impl Outbox {
 }
 
 async fn attempt(
-    imap: &mut impl ImapSession,
+    sent: &mut impl SentMailbox,
     smtp: &mut impl Transport,
     server_saves_sent: bool,
     entry: &mut Pending,
@@ -180,7 +205,7 @@ async fn attempt(
     if server_saves_sent {
         return Step::Done;
     }
-    match copy_to_sent(imap, &entry.message.message).await {
+    match sent.file(&entry.message.message).await {
         Ok(()) => Step::Done,
         Err(Error::Network(_)) => Step::Keep,
         Err(error) => Step::GiveUp(error),

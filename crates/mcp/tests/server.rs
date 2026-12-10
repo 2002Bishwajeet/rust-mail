@@ -478,6 +478,41 @@ async fn draft_lands_in_drafts_unsent() {
 }
 
 #[tokio::test]
+async fn draft_of_a_pop3_account_lands_in_its_local_drafts_not_on_a_server() {
+    let setup = setup();
+    let pop3 = Account {
+        id: AccountId(2),
+        protocol: Protocol::Pop3 {
+            delete_after_days: None,
+        },
+        ..account()
+    };
+    setup.store().save_account(&pop3).unwrap();
+    let client = connect(setup.server()).await;
+    let args = json!({"to": ["bob@example.com"], "subject": "Lunch?", "body": "Noon?", "account": 2});
+    let result = call(&client, "create_draft", args).await;
+    let reply: Value = serde_json::from_str(text(&result)).unwrap();
+    let store = setup.store();
+    let drafts = store
+        .mailboxes(pop3.id)
+        .unwrap()
+        .into_iter()
+        .find(|(_, m)| m.role == Some(MailboxRole::Drafts))
+        .unwrap()
+        .0;
+    let local = store.message_at(drafts, Uid::new(1).unwrap()).unwrap().unwrap();
+    assert_eq!(
+        (
+            reply["uid"].as_u64(),
+            local.envelope.subject.as_deref(),
+            local.flags.draft,
+            setup.drafts().await.len()
+        ),
+        (Some(1), Some("Lunch?"), true, 0)
+    );
+}
+
+#[tokio::test]
 async fn reply_draft_threads_under_its_parent() {
     let setup = setup();
     let client = connect(setup.server()).await;

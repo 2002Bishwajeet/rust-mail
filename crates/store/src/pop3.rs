@@ -65,6 +65,26 @@ impl Store {
         Ok(())
     }
 
+    /// Files `raw` in the local mailbox with `role` of `account` under its next UID. Only a POP3
+    /// account has local mailboxes: the mailboxes of any other number their messages by the
+    /// server's UIDs, so it is refused.
+    pub fn append_local(
+        &mut self,
+        account: AccountId,
+        role: MailboxRole,
+        raw: &[u8],
+        flags: Flags,
+    ) -> Result<Uid> {
+        let tx = self.write()?;
+        if !is_local(&tx, account)? {
+            return Err(Error::NoSuchMailbox(format!("local {role:?}")));
+        }
+        let mailbox = mailbox_with_role(&tx, account, role)?;
+        let uid = append(&tx, mailbox, raw, flags)?;
+        tx.commit()?;
+        Ok(uid)
+    }
+
     /// Drops the download records of `uidls`.
     pub fn forget_downloads(&mut self, account: AccountId, uidls: &[String]) -> Result<()> {
         let tx = self.write()?;
@@ -89,6 +109,15 @@ impl Pop3Store for Store {
 
     fn forget_downloads(&mut self, account: AccountId, uidls: &[String]) -> engine::Result<()> {
         Ok(Store::forget_downloads(self, account, uidls)?)
+    }
+
+    fn file_sent(&mut self, account: AccountId, message: &[u8]) -> engine::Result<()> {
+        let seen = Flags {
+            seen: true,
+            ..Flags::default()
+        };
+        self.append_local(account, MailboxRole::Sent, message, seen)?;
+        Ok(())
     }
 }
 

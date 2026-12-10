@@ -32,8 +32,12 @@ const MESSAGE_COLUMNS: &str = "m.id, c.mailbox_id, m.thread_id, m.body_fetched, 
 const FIRST_COPY: &str = "JOIN mailbox_messages c ON c.rowid = \
     (SELECT min(rowid) FROM mailbox_messages WHERE message_id = m.id)";
 
-const MAILBOX_COLUMNS: &str =
-    "b.id, b.name, b.delimiter, b.role, b.uid_validity, b.uid_next, b.message_count, b.highest_modseq";
+/// A local mailbox, as a POP3 account's are, has no server to report its message count, so it is
+/// counted.
+const MAILBOX_COLUMNS: &str = "b.id, b.name, b.delimiter, b.role, b.uid_validity, b.uid_next, \
+    IIF((SELECT protocol FROM accounts WHERE id = b.account_id) = 'pop3', \
+        (SELECT count(*) FROM mailbox_messages WHERE mailbox_id = b.id), b.message_count), \
+    b.highest_modseq";
 
 impl Store {
     /// Inserts or replaces the account and its identities. A POP3 account gets its local
