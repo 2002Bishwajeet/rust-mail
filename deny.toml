@@ -3,11 +3,28 @@ all-features = true
 
 [advisories]
 yanked = "deny"
+# Unmaintained transitive crates (GPUI, zbus via keyring) are reported only for crates we depend on directly.
+unmaintained = "workspace"
+ignore = [
+    # rPGP 0.22 (the latest) pins these crates to lines without fixes (#10).
+    # Marvin attack: times RSA decryption over the network; we decrypt on the device, and use RSA
+    # only for imported keys (we generate Ed25519/Cv25519).
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 via rPGP; no fix; local decryption only" },
+    # Timing leaks in crypto-bigint 0.5, used for NIST and 448 curves of imported keys only.
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via rPGP; no fix on that line" },
+    # Only the AVX-512 backend, which needs nightly cfgs or AVX-512 target flags we don't set.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4 via rPGP; AVX-512 backend unused" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable; io-imap, imap-codec and the async-imap fallback all depend on it (docs/spikes/io-imap.md)" },
+]
 
 # Permissive and file-level copyleft only: the product may be sold (CLAUDE.md, Dependencies).
 [licenses]
-allow = ["MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "MPL-2.0", "CDLA-Permissive-2.0", "BSL-1.0", "OFL-1.1", "Ubuntu-font-1.0", "bzip2-1.0.6", "CC0-1.0"]
+allow = ["MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "MPL-2.0", "CDLA-Permissive-2.0", "BSL-1.0", "OFL-1.1", "Ubuntu-font-1.0", "bzip2-1.0.6", "CC0-1.0", "0BSD"]
 private = { ignore = true }
+# SQLite's public-domain "blessing" and libtomcrypt's WTFPL carry no conditions; scoped to the SQLCipher sources only (#6).
+exceptions = [
+    { crate = "sqlcipher-src", allow = ["blessing", "WTFPL"] },
+]
 
 [bans]
 multiple-versions = "allow"

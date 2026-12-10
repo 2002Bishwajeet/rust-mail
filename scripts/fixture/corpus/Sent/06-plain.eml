@@ -1,0 +1,10 @@
+From: Alice Example <alice@rust-mail.test>
+To: Carol Jones <carol@example.org>
+Subject: Sent note 63
+Date: Fri, 20 Nov 2026 18:00:00 +0000
+Message-ID: <63@corpus.rust-mail.test>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Alice wrote message 63.

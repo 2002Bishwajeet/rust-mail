@@ -1,0 +1,22 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/21-inline-pgp-encrypted.eml
+---
+from: carol@example.net
+to: dave@example.net
+cc: 
+reply-to: 
+subject: secret
+date: 1734001500
+message-id: inlineenc@example.net
+in-reply-to: -
+references: 
+pgp: Some(InlineEncrypted)
+attachments:
+--- text ---
+-----BEGIN PGP MESSAGE-----
+
+hQEMAexampleexampleexampleexample
+=mnop
+-----END PGP MESSAGE-----

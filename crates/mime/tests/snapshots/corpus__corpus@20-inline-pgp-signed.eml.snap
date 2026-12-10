@@ -1,0 +1,26 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/20-inline-pgp-signed.eml
+---
+from: oldschool@example.net
+to: list@example.net
+cc: 
+reply-to: 
+subject: [ANN] tool 0.9
+date: 1734001200
+message-id: inlinesig@example.net
+in-reply-to: -
+references: 
+pgp: Some(InlineSigned)
+attachments:
+--- text ---
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+tool 0.9 has been released.
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEexampleexampleexample
+=qrst
+-----END PGP SIGNATURE-----

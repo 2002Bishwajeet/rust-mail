@@ -1,0 +1,18 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/05-quoted-printable-utf8.eml
+---
+from: Jürgen Müller <juergen@example.de>
+to: anna@example.org
+cc: 
+reply-to: 
+subject: Grüße
+date: 1733383800
+message-id: qp-1@example.de
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+--- text ---
+Grüße aus München! Das ist eine ziemlich lange Zeile, die vom Mailprogramm mit weichen Zeilenumbrüchen umbrochen werden muss, weil sie länger als sechsundsiebzig Zeichen ist. Ümlaute: äöüß €.

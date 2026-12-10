@@ -1,0 +1,2 @@
+# The corpus is CRLF, as mail is on the wire (RFC 5322 §2.1).
+corpus/** -text

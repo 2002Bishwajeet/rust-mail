@@ -1,0 +1,23 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/26-mailing-list-signed-with-footer.eml
+---
+from: Dev <dev@example.org>
+to: rust-mail-dev@lists.example.org
+cc: 
+reply-to: rust-mail-dev@lists.example.org
+subject: [rust-mail-dev] Patch review
+date: 1734264000
+message-id: list@example.org
+in-reply-to: -
+references: 
+pgp: Some(MimeSigned)
+attachments:
+  - signature.asc | application/pgp-signature | 64 bytes | cid -
+--- text ---
+Please review the attached patch.
+
+_______________________________________________
+rust-mail-dev mailing list
+https://lists.example.org/listinfo/rust-mail-dev

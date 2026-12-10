@@ -24,6 +24,7 @@ struct State {
     username: String,
     password: String,
     mailboxes: Vec<FakeMailbox>,
+    failures: Vec<(&'static str, Error)>,
 }
 
 struct FakeMailbox {
@@ -50,6 +51,7 @@ impl FakeServer {
                 username: username.to_owned(),
                 password: password.to_owned(),
                 mailboxes: Vec::new(),
+                failures: Vec::new(),
             })),
         };
         server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
@@ -78,6 +80,20 @@ impl FakeServer {
             mailbox.uid_next += 1;
         }
         Ok(())
+    }
+
+    /// Makes the next `command` (`"list_mailboxes"`, `"append"` or `"expunge"`) from any
+    /// session fail with `error`.
+    pub fn fail_next(&self, command: &'static str, error: Error) {
+        self.lock().failures.push((command, error));
+    }
+
+    fn injected_failure(&self, command: &str) -> Result<()> {
+        let mut state = self.lock();
+        match state.failures.iter().position(|(c, _)| *c == command) {
+            Some(i) => Err(state.failures.remove(i).1),
+            None => Ok(()),
+        }
     }
 
     pub fn session(&self) -> FakeSession {
@@ -180,6 +196,7 @@ impl ImapSession for FakeSession {
     }
 
     async fn list_mailboxes(&mut self) -> Result<Vec<Mailbox>> {
+        self.server.injected_failure("list_mailboxes")?;
         let state = self.authenticated()?;
         Ok(state
             .mailboxes
@@ -286,6 +303,7 @@ impl ImapSession for FakeSession {
     }
 
     async fn expunge(&mut self, uids: &[Uid]) -> Result<()> {
+        self.server.injected_failure("expunge")?;
         self.with_selected(|mailbox| {
             let before = mailbox.messages.len();
             mailbox
@@ -298,6 +316,7 @@ impl ImapSession for FakeSession {
     }
 
     async fn append(&mut self, mailbox: &str, message: &[u8], flags: &Flags) -> Result<Option<Uid>> {
+        self.server.injected_failure("append")?;
         let mut state = self.authenticated()?;
         let uid = state
             .mailbox_mut(mailbox)?
@@ -345,12 +364,16 @@ fn parse_envelope(raw: &[u8]) -> Envelope {
         cc: parse_addresses(header("Cc")),
         subject: header("Subject"),
         date: None,
-        message_id: header("Message-ID"),
-        in_reply_to: header("In-Reply-To"),
+        message_id: header("Message-ID").map(|v| bare_id(&v)),
+        in_reply_to: header("In-Reply-To").map(|v| bare_id(&v)),
         references: header("References")
-            .map(|v| v.split_whitespace().map(str::to_owned).collect())
+            .map(|v| v.split_whitespace().map(bare_id).collect())
             .unwrap_or_default(),
     }
+}
+
+fn bare_id(id: &str) -> String {
+    id.trim().trim_start_matches('<').trim_end_matches('>').to_owned()
 }
 
 fn parse_addresses(value: Option<String>) -> Vec<Address> {
@@ -439,6 +462,19 @@ Hello.\r\n";
     }
 
     #[tokio::test]
+    async fn injected_failure_fails_only_the_next_command() {
+        let server = FakeServer::new("ada", "secret");
+        let mut session = logged_in(&server).await;
+        server.fail_next("append", Error::Network("reset".into()));
+        let failed = session.append("INBOX", RAW, &Flags::default()).await;
+        let retried = session.append("INBOX", RAW, &Flags::default()).await;
+        assert_eq!(
+            (failed, retried.is_ok()),
+            (Err(Error::Network("reset".into())), true)
+        );
+    }
+
+    #[tokio::test]
     async fn commands_before_login_are_protocol_errors() {
         let server = FakeServer::new("ada", "secret");
         let err = server.session().select("INBOX").await.unwrap_err();
@@ -498,9 +534,9 @@ Hello.\r\n";
             cc: Vec::new(),
             subject: Some("Engines and notes".into()),
             date: None,
-            message_id: Some("<1@example.org>".into()),
-            in_reply_to: Some("<0@example.org>".into()),
-            references: vec!["<a@example.org>".into(), "<0@example.org>".into()],
+            message_id: Some("1@example.org".into()),
+            in_reply_to: Some("0@example.org".into()),
+            references: vec!["a@example.org".into(), "0@example.org".into()],
         };
         assert_eq!(
             summaries.iter().map(|s| &s.envelope).collect::<Vec<_>>(),

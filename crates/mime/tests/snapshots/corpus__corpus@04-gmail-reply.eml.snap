@@ -1,0 +1,35 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/04-gmail-reply.eml
+---
+from: Ravi Kumar <ravi.kumar@gmail.example>
+to: Meera <meera@example.org>
+cc: 
+reply-to: 
+subject: Re: Weekend hike?
+date: 1733287365
+message-id: CAC5678efgh@mail.gmail.com
+in-reply-to: CAB1234abcd@mail.gmail.com
+references: CAB1234abcd@mail.gmail.com
+pgp: None
+attachments:
+--- text ---
+Count me in!
+
+On Tue, Dec 3, 2024 at 9:01 PM Meera <meera@example.org> wrote:
+
+> Anyone up for a hike on Saturday?
+>
+
+--- sanitized html ---
+<div dir="ltr">Count me in!</div><br><div><div dir="ltr">On Tue, Dec 3, 2024 at 9:01 PM Meera &lt;<a href="mailto:meera@example.org" rel="noopener noreferrer">meera@example.org</a>&gt; wrote:<br></div><blockquote style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex"><div dir="ltr">Anyone up for a hike on Saturday?</div>
+</blockquote></div>
+
+--- remote resources ---
+--- html as text ---
+Count me in!
+
+On Tue, Dec 3, 2024 at 9:01 PM Meera <[meera@example.org]> wrote:
+
+> Anyone up for a hike on Saturday?

@@ -1,0 +1,20 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/23-calendar-invite.eml
+---
+from: Organizer <org@example.com>
+to: attendee@example.org
+cc: 
+reply-to: 
+subject: Invitation: Sprint review
+date: 1734084000
+message-id: invite@example.com
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+  - - | text/calendar | 181 bytes | cid -
+  - invite.ics | application/ics | 30 bytes | cid -
+--- text ---
+Sprint review, Monday 16 December 2024, 15:00-16:00 UTC.

@@ -1,0 +1,15 @@
+From: =?ISO-8859-1?Q?Fran=E7ois?= <francois@example.fr>
+To: equipe@example.fr
+Subject: =?ISO-8859-1?Q?Caf=E9_pr=EAt?=
+Date: Fri, 6 Dec 2024 07:15:00 +0100
+Message-ID: <latin1@example.fr>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=ISO-8859-1
+Content-Transfer-Encoding: 8bit
+
+Bonjour à tous,
+
+Le café est prêt dans la cuisine. Ça sent très bon !
+
+-- 
+François

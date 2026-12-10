@@ -1,0 +1,33 @@
+---
+source: crates/mime/tests/corpus.rs
+expression: render(&parse(&raw))
+input_file: crates/mime/tests/corpus/03-apple-mail-attachment.eml
+---
+from: Tim Example <tim@icloud.example>
+to: Ana <ana@example.org>
+cc: 
+reply-to: 
+subject: Boarding pass
+date: 1732902312
+message-id: 8C1D2E3F-4A5B-6C7D-8E9F-0A1B2C3D4E5F@icloud.example
+in-reply-to: -
+references: 
+pgp: None
+attachments:
+  - BoardingPass.pdf | application/pdf | 45 bytes | cid -
+--- text ---
+Hi Ana,
+
+Here is the boarding pass for Saturday.
+
+Tim
+
+--- sanitized html ---
+Hi Ana,<div><br></div><div>Here is the boarding pass for Saturday.</div><div><br></div><div>Tim</div>
+--- remote resources ---
+--- html as text ---
+Hi Ana,
+
+Here is the boarding pass for Saturday.
+
+Tim
