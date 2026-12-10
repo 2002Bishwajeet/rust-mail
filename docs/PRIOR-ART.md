@@ -2,6 +2,8 @@
 
 Reviewed on 2026-12-10. Local clones live in `~/agent-work/prior-art/` on the G14; run `git pull` first. Copy code and port it to **our** versions: the latest GPUI Kit, io-imap, SQLCipher. Never take their pinned or vendored dependencies. Credit every source in `THIRD_PARTY_NOTICES.md`. Never copy from meli (GPL).
 
+**Study only, never copy: [flectar/mail](https://github.com/flectar/mail)** (AGPL-3.0-only, Slint, Blitz). Its licence would end our dual licensing, so take no code, tests or assets from it. Ideas and behaviour are fair to learn from: its feature list (`docs/features.md`) as a parity checklist, its memory method (`docs/performance.md`) as our benchmark target (about 20 MiB private at idle), and its notes on rendering email with Blitz.
+
 None of the three is a full model for us. All of them store mail unencrypted, two of the three mix sync code into the UI crate, and two of the three hold whole mailboxes in RAM. Copy pieces only.
 
 ## Copy (ranked)
