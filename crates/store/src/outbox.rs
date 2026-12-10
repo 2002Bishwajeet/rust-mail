@@ -79,9 +79,8 @@ impl Store {
         Ok(versions)
     }
 
-    /// Cuts the draft ids of saves left over from an earlier run loose from the ids the app hands
-    /// out afresh, so a reused id can't replace another draft's copy. Call it once at app start,
-    /// before any draft is queued, and not from a second handle on a store that is in use.
+    /// Detaches the saves of an earlier run from the draft ids handed out afresh. [`Store::open_with`]
+    /// calls it, so it belongs to the one handle of the running app.
     pub fn detach_drafts(&mut self) -> Result<()> {
         let tx = self.write()?;
         tx.execute(

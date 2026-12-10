@@ -13,7 +13,7 @@ use engine::{
     SavedDraft, StoreMode, SyncEvent, Uid, UidRange, UidValidity, fetch_body, replay, save_draft,
     sync_account, watch_inbox,
 };
-use mail_store::{Store, StoredMessage};
+use mail_store::{Key, KeySource, Store, StoredMessage};
 use tokio::sync::Notify;
 
 const ACCOUNT: AccountId = AccountId(1);
@@ -1185,4 +1185,28 @@ async fn replaying_a_save_that_already_reached_the_server_leaves_one_copy() {
     store.queue(ACCOUNT, &draft_save(1)).unwrap();
     replay(&mut session(&server).await, &mut store, ACCOUNT).await;
     assert_eq!(drafts_on_server(&server).await, [raw(1)]);
+}
+
+struct FixedKey;
+
+impl KeySource for FixedKey {
+    fn key(&self) -> mail_store::Result<Key> {
+        Ok(Key::from_bytes([0x11; 32]))
+    }
+}
+
+#[tokio::test]
+async fn opening_the_app_store_detaches_the_saves_of_the_last_run() {
+    let server = server();
+    let fixture = open();
+    let (path, _dir) = (fixture.path.clone(), fixture.dir);
+    let mut store = fixture.store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    drop(store);
+    let mut store = Store::open_with(&path, &FixedKey).unwrap();
+    store.queue(ACCOUNT, &draft_save(2)).unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    assert_eq!(drafts_on_server(&server).await, [raw(1), raw(2)]);
 }

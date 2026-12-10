@@ -263,10 +263,10 @@ impl Store {
         Ok(copy.optional()?)
     }
 
-    /// Stores new messages of one mailbox. One whose UID the mailbox already has is skipped, as
-    /// when another sync of the mailbox stored it first. A message whose Message-ID the account already has
-    /// becomes another copy of that message and keeps its id, replacing the copy a queued move put
-    /// in the mailbox; any other is threaded and added to the search index.
+    /// Stores new messages of one mailbox. A UID the mailbox already has is skipped: a
+    /// concurrent sync may have stored it first. A message whose Message-ID the account already
+    /// has becomes another copy of that message, replacing the copy a queued move put in the
+    /// mailbox; any other is threaded and added to the search index.
     pub fn add_messages(
         &mut self,
         mailbox: MailboxId,

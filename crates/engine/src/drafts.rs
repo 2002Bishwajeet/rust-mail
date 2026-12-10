@@ -60,6 +60,9 @@ pub async fn save_draft(
 
 const HEADER_PEEK: u32 = 8192;
 
+/// A retry's earlier try is among the newest messages, so a big Drafts mailbox isn't scanned.
+const RETRY_SCAN: usize = 20;
+
 /// The newest UID among `replaces` that is still valid: an earlier try of a save appended after it.
 fn newer_than(uid_validity: UidValidity, replaces: &[SavedDraft]) -> Option<Uid> {
     current_versions(uid_validity, replaces)
@@ -80,7 +83,9 @@ async fn already_saved(
     let Some(id) = message_id(message) else {
         return Ok(None);
     };
-    for uid in imap.list_uids().await? {
+    let uids = imap.list_uids().await?;
+    let start = uids.len().saturating_sub(RETRY_SCAN);
+    for &uid in &uids[start..] {
         if newer_than.is_some_and(|known| uid <= known) {
             continue;
         }
@@ -245,6 +250,33 @@ mod tests {
         let again = save_draft(&mut imap, message, &[]).await.unwrap().saved.unwrap();
         assert_eq!(again, first);
         assert_eq!(drafts(&mut imap).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retrying_a_replacing_save_that_appended_keeps_one_copy() {
+        let server = server();
+        let mut imap = session(&server).await;
+        let m1 = b"Message-ID: <a@example.org>\r\n\r\nv1";
+        let m2 = b"Message-ID: <b@example.org>\r\n\r\nv2";
+        let v1 = save_draft(&mut imap, m1, &[]).await.unwrap().saved.unwrap();
+        let first = save_draft(&mut imap, m2, &[v1]).await.unwrap().saved.unwrap();
+        let again = save_draft(&mut imap, m2, &[v1]).await.unwrap().saved.unwrap();
+        assert_eq!(again, first);
+        assert_eq!(drafts(&mut imap).await, [(first.uid.get(), m2.to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn a_retry_finds_its_copy_among_the_newest_of_a_big_drafts_mailbox() {
+        let server = server();
+        let mut imap = session(&server).await;
+        for i in 0..RETRY_SCAN + 5 {
+            let other = format!("Message-ID: <o{i}@example.org>\r\n\r\nx");
+            save_draft(&mut imap, other.as_bytes(), &[]).await.unwrap();
+        }
+        let message = b"Message-ID: <a@example.org>\r\n\r\ny";
+        let first = save_draft(&mut imap, message, &[]).await.unwrap().saved.unwrap();
+        let again = save_draft(&mut imap, message, &[]).await.unwrap().saved.unwrap();
+        assert_eq!(again, first);
     }
 
     #[tokio::test]
