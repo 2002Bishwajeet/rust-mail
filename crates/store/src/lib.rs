@@ -47,6 +47,12 @@ pub struct Store {
     conn: Connection,
 }
 
+/// Page cache per connection, in KiB. SQLite's default (about 2 MB) is smaller than the
+/// `contacts_rank` index at 20,000 contacts, so autocomplete would re-read and decrypt pages on
+/// every keystroke and miss its 5 ms target. The cost is at most 6 MB more resident memory per
+/// connection, and only after a large table has been scanned.
+const PAGE_CACHE_KIB: u32 = 8000;
+
 impl Store {
     /// Opens or creates the database at `path`, encrypted with `key`, and brings its schema up to
     /// date.
@@ -61,9 +67,9 @@ impl Store {
             other => other?,
         }
         enable_wal(&conn)?;
-        conn.execute_batch(
-            "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -8000;",
-        )?;
+        conn.execute_batch(&format!(
+            "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -{PAGE_CACHE_KIB};"
+        ))?;
         let mut store = Store { conn };
         store.migrate()?;
         Ok(store)
