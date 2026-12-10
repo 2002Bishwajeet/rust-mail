@@ -127,8 +127,7 @@ impl Reader {
 
     fn retry_remote_content(&mut self, cx: &mut Context<Self>) {
         if self.remote_bar_shown() && self.remote == Remote::Allowed {
-            self.drop_page(cx);
-            self.update_body(cx);
+            self.update_body_with(true, cx);
         }
     }
 
@@ -202,6 +201,10 @@ impl Reader {
     }
 
     fn update_body(&mut self, cx: &mut Context<Self>) {
+        self.update_body_with(false, cx);
+    }
+
+    fn update_body_with(&mut self, force: bool, cx: &mut Context<Self>) {
         cx.notify();
         let Some(html) = self.html() else {
             return;
@@ -219,7 +222,7 @@ impl Reader {
         let rendering_this_message = self
             .render_in_flight
             .is_some_and(|rendering| rendering.uid == target.uid);
-        if page_is_current || rendering_this_message {
+        if (page_is_current && !force) || rendering_this_message {
             return;
         }
         self.render_in_flight = Some(target);
@@ -840,8 +843,12 @@ mod tests {
         let failed = cx.update(|cx| matches!(reader.read(cx).remote_content_state(), RemoteState::Failed(1)));
         let first = requests.load(Ordering::SeqCst);
         reader.update(cx, |reader, cx| reader.retry_remote_content(cx));
+        let page_kept = cx.update(|cx| reader.read(cx).page.is_some());
         cx.run_until_parked();
-        assert_eq!((failed, first, requests.load(Ordering::SeqCst)), (true, 1, 2));
+        assert_eq!(
+            (failed, page_kept, first, requests.load(Ordering::SeqCst)),
+            (true, true, 1, 2)
+        );
     }
 
     #[gpui_kit::test]

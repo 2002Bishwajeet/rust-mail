@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -25,13 +25,14 @@ struct Fetcher {
     agent: ureq::Agent,
     queue: Mutex<Queue>,
     image_bytes_left: AtomicU64,
-    failed: AtomicUsize,
 }
 
 #[derive(Default)]
 struct Queue {
     waiting: VecDeque<Fetch>,
     workers: usize,
+    running: usize,
+    failed: usize,
 }
 
 struct Fetch {
@@ -52,19 +53,19 @@ impl RemoteNet {
                 agent,
                 queue: Mutex::default(),
                 image_bytes_left: AtomicU64::new(MAX_IMAGE_BYTES),
-                failed: AtomicUsize::new(0),
             }),
         }
     }
 
     pub(crate) fn in_flight(&self) -> usize {
         let queue = self.fetcher.queue();
-        queue.waiting.len() + queue.workers
+        queue.waiting.len() + queue.running
     }
 
     /// Fetches that errored, plus the ones still unfinished.
     pub(crate) fn failed(&self) -> usize {
-        self.fetcher.failed.load(Ordering::SeqCst) + self.in_flight()
+        let queue = self.fetcher.queue();
+        queue.failed + queue.waiting.len() + queue.running
     }
 
     fn resolve(&self, url: &Url) -> Option<String> {
@@ -96,8 +97,10 @@ impl Fetcher {
     }
 
     fn fail(&self, fetch: Fetch, message: String) {
-        self.failed.fetch_add(1, Ordering::SeqCst);
         fetch.handler.error(fetch.requested, message);
+        let mut queue = self.queue();
+        queue.running -= 1;
+        queue.failed += 1;
     }
 
     fn work(&self) {
@@ -113,7 +116,10 @@ impl Fetcher {
                 Ok(bytes) if !self.take_image_bytes(&bytes) => {
                     self.fail(fetch, "the image is too large".to_owned())
                 }
-                Ok(bytes) => fetch.handler.bytes(fetch.requested, bytes.into()),
+                Ok(bytes) => {
+                    fetch.handler.bytes(fetch.requested, bytes.into());
+                    self.queue().running -= 1;
+                }
                 Err(error) => self.fail(fetch, error.to_string()),
             }
         }
@@ -136,7 +142,9 @@ impl Fetcher {
     fn next_fetch(&self) -> Option<Fetch> {
         let mut queue = self.queue();
         let fetch = queue.waiting.pop_front();
-        if fetch.is_none() {
+        if fetch.is_some() {
+            queue.running += 1;
+        } else {
             queue.workers -= 1;
         }
         fetch
@@ -377,6 +385,22 @@ mod tests {
             (12, true),
             "{peak}"
         );
+    }
+
+    #[test]
+    fn a_failed_fetch_is_never_counted_twice() {
+        let (url, _) = image_server(&png_declaring(20_000, 20_000, 8, 6), Duration::ZERO);
+        let count = 6;
+        let net = RemoteNet::new(&remote_images(count, &url).remote_resources);
+        for index in 0..count {
+            let request = Request::get(Url::parse(&format!("remote:{index}")).unwrap());
+            net.fetch(0, request, Box::new(Ignored));
+        }
+        let mut most = 0;
+        while net.in_flight() > 0 {
+            most = most.max(net.failed());
+        }
+        assert_eq!((most <= count, net.failed()), (true, count), "{most}");
     }
 
     #[test]
