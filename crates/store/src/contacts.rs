@@ -15,7 +15,8 @@ enum Direction {
 impl Store {
     /// Counts `recipients` of the sent message `message_id` as sent-to at `at`. A message is
     /// counted once however often it is recorded or synced, so the copy that later arrives in
-    /// Sent does not count again.
+    /// Sent does not count again. `message_id` is the bare Message-ID, without angle brackets,
+    /// as in `Envelope::message_id`.
     pub fn record_sent(&mut self, message_id: &str, recipients: &[Address], at: SystemTime) -> Result<()> {
         let tx = self.write()?;
         if first_count(&tx, Direction::Sent, Some(message_id), &Envelope::default())? {
@@ -36,10 +37,10 @@ impl Store {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT name, address FROM contacts WHERE instr(words, ?1) > 0
+            "SELECT name, address FROM contacts WHERE words GLOB ?1
              ORDER BY sent_count DESC, last_seen DESC, received_count DESC, address LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![format!(" {prefix}"), limit], |row| {
+        let rows = stmt.query_map(params![glob_containing_word_start(&prefix), limit], |row| {
             Ok(Address {
                 name: row.get(0)?,
                 email: row.get(1)?,
@@ -47,6 +48,24 @@ impl Store {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+/// `words` is lower-cased and every word is preceded by a space, so the pattern's literal space
+/// lets GLOB skip straight to word starts instead of testing every offset.
+fn glob_containing_word_start(prefix: &str) -> String {
+    let mut pattern = String::from("* ");
+    for c in prefix.chars() {
+        match c {
+            '*' | '?' | '[' => {
+                pattern.push('[');
+                pattern.push(c);
+                pattern.push(']');
+            }
+            _ => pattern.push(c),
+        }
+    }
+    pattern.push('*');
+    pattern
 }
 
 /// Counts the people in a stored envelope, once per message. Nothing is counted in Drafts,
@@ -59,15 +78,7 @@ pub(crate) fn record_envelope(
     let at = envelope.date.unwrap_or(UNIX_EPOCH);
     match role {
         Some(MailboxRole::Drafts | MailboxRole::Trash | MailboxRole::Junk) => {}
-        Some(MailboxRole::Sent) => {
-            let message_id = envelope.message_id.as_deref();
-            if first_count(tx, Direction::Sent, message_id, envelope)? {
-                for recipient in envelope.to.iter().chain(&envelope.cc) {
-                    record(tx, recipient, Direction::Sent, at)?;
-                }
-            }
-        }
-        _ if sent_by_own_identity(tx, envelope)? => {
+        _ if role == Some(MailboxRole::Sent) || sent_by_own_identity(tx, envelope)? => {
             let message_id = envelope.message_id.as_deref();
             if first_count(tx, Direction::Sent, message_id, envelope)? {
                 for recipient in envelope.to.iter().chain(&envelope.cc) {
@@ -260,6 +271,23 @@ mod tests {
         assert!(store.suggest("vela", 5).unwrap().is_empty());
         assert!(store.suggest("example.com", 5).unwrap().is_empty());
         assert!(store.suggest("", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wildcard_characters_in_the_prefix_match_literally() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        store
+            .record_sent(
+                "m",
+                &[person("Ada", "ada@example.com"), person("[x]", "br@example.com")],
+                at(1),
+            )
+            .unwrap();
+        for prefix in ["*", "a?a", "a*", "[a-z]"] {
+            assert!(store.suggest(prefix, 5).unwrap().is_empty(), "{prefix}");
+        }
+        assert_eq!(emails(store.suggest("[x", 5).unwrap()), ["br@example.com"]);
     }
 
     #[test]
@@ -526,12 +554,17 @@ mod tests {
         let people: Vec<Address> = (0..20_000)
             .map(|i| person(&format!("Person Number{i}"), &format!("user{i}@example.com")))
             .collect();
-        store.record_sent("m", &people, at(1)).unwrap();
+        store.record_sent("m", &people, at(2)).unwrap();
+        store
+            .record_sent("last", &[person("Zed Zzyzx", "zed@example.com")], at(1))
+            .unwrap();
         store.suggest("warm", 8).unwrap();
-        let started = std::time::Instant::now();
-        let found = store.suggest("number1", 8).unwrap();
-        let elapsed = started.elapsed();
-        assert_eq!(found.len(), 8);
-        assert!(elapsed < Duration::from_millis(5), "{elapsed:?}");
+        for (prefix, expected) in [("number1", 8), ("qqq", 0), ("zzy", 1)] {
+            let started = std::time::Instant::now();
+            let found = store.suggest(prefix, 8).unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(found.len(), expected, "{prefix}");
+            assert!(elapsed < Duration::from_millis(5), "{prefix}: {elapsed:?}");
+        }
     }
 }

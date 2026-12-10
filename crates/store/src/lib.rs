@@ -61,7 +61,10 @@ impl Store {
             other => other?,
         }
         enable_wal(&conn)?;
-        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        // A cache smaller than the contacts index makes every suggest() re-decrypt its pages.
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -8000;",
+        )?;
         let mut store = Store { conn };
         store.migrate()?;
         Ok(store)
