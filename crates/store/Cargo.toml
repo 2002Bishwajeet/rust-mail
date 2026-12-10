@@ -1,0 +1,24 @@
+[package]
+name = "mail-store"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+testing = []
+
+[dependencies]
+engine = { path = "../engine" }
+getrandom = "0.4"
+keyring = "4"
+miniz_oxide = "0.9"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "fallible_uint"] }
+thiserror = "2"
+
+[dev-dependencies]
+keyring-core = "1"
+tempfile = "3"
+
+[lints]
+workspace = true
