@@ -295,9 +295,9 @@ impl<C: Connect> MailServer<C> {
         draft.subject = args.subject.clone();
         draft.text = args.body.clone();
         if let Some(parent) = parent.map(|p| p.summary.envelope) {
-            draft.references = parent.references;
-            draft.references.extend(parent.message_id.clone());
-            draft.in_reply_to = parent.message_id;
+            let ids = parent.references.iter().chain(&parent.message_id);
+            draft.references = ids.map(|id| bare(id)).collect();
+            draft.in_reply_to = parent.message_id.as_deref().map(bare);
         }
         Ok((account, build_message(&draft)))
     }
@@ -498,6 +498,11 @@ fn cut(text: String, max_chars: usize) -> (String, bool) {
     }
 }
 
+/// `id` without the `<>` the IMAP crate keeps, as `Envelope` and the MIME builder expect.
+fn bare(id: &str) -> String {
+    id.trim_start_matches('<').trim_end_matches('>').to_owned()
+}
+
 fn plain_address(email: &str) -> Address {
     Address {
         name: None,
@@ -554,6 +559,16 @@ mod tests {
     #[test]
     fn cut_counts_characters_not_bytes() {
         assert_eq!(cut("héllo".into(), 2), ("hé".into(), true));
+    }
+
+    #[test]
+    fn bare_strips_the_angle_brackets_imap_keeps() {
+        assert_eq!(bare("<34@corpus.rust-mail.test>"), "34@corpus.rust-mail.test");
+    }
+
+    #[test]
+    fn bare_leaves_a_bare_id_alone() {
+        assert_eq!(bare("34@corpus.rust-mail.test"), "34@corpus.rust-mail.test");
     }
 
     #[test]
