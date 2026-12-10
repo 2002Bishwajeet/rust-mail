@@ -8,11 +8,15 @@ use mail_mime::{Draft, ParsedMessage, Pgp, build_message, display_address, parse
 use mail_pgp::SecretKeyStore;
 use mail_store::{MailboxId, Store, StoredMessage};
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, Implementation, JsonObject, ServerCapabilities, ServerConfig,
+};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
@@ -72,7 +76,7 @@ fn store_failed(_: mail_store::Error) -> String {
     STORE_FAILED.into()
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct SearchArgs {
     /// Words to look for in the sender, recipients, subject and body. Each word matches words
     /// that start with it.
@@ -81,13 +85,13 @@ struct SearchArgs {
     limit: Option<usize>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct MessageArgs {
     /// The message id, as search returns it.
     id: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct DraftArgs {
     /// Recipient email addresses, plain (name@example.com).
     to: Vec<String>,
@@ -131,19 +135,6 @@ impl<C: Connect> MailServer<C> {
 
     fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn finish(&self, tool: &str, arguments: Value, reply: Reply) -> Result<CallToolResult, ErrorData> {
-        let outcome = reply.as_ref().map_or_else(String::as_str, |_| "ok");
-        let (outcome, _) = cut(outcome.to_owned(), LOG_TEXT_MAX_CHARS);
-        let arguments = bounded(arguments).to_string();
-        self.store()
-            .log_agent_call(tool, &arguments, &outcome)
-            .map_err(|_| ErrorData::internal_error("the agent activity log could not be written", None))?;
-        Ok(match reply {
-            Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
-            Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
-        })
     }
 
     fn search_messages(&self, args: &SearchArgs) -> Reply {
@@ -328,42 +319,32 @@ impl<C: Connect> MailServer<C> {
         description = "The accounts and their mailboxes (folders): name, role (Inbox, Sent, Drafts, Junk, Trash, Archive) and message count.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn list_mailboxes(&self) -> Result<CallToolResult, ErrorData> {
-        let reply = list_mailboxes(&self.store()).map_err(store_failed);
-        self.finish("list_mailboxes", json!({}), reply)
+    async fn list_mailboxes(&self) -> Reply {
+        list_mailboxes(&self.store()).map_err(store_failed)
     }
 
     #[tool(
         description = "Messages in every account and mailbox matching every word of the query, best match first, 20 at a time (at most 50). Each has its id, thread, mailbox, sender, subject, date and unread state.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn search(&self, Parameters(args): Parameters<SearchArgs>) -> Result<CallToolResult, ErrorData> {
-        let reply = self.search_messages(&args);
-        self.finish("search", json!(args), reply)
+    async fn search(&self, Parameters(args): Parameters<SearchArgs>) -> Reply {
+        self.search_messages(&args)
     }
 
     #[tool(
         description = "One message: its headers (Message-ID, In-Reply-To, References, From, Reply-To, To, Cc, Subject, Date) and its body as plain text. HTML is converted to text and nothing remote is loaded. Attachments are listed by name, type and size only. Reading does not mark it read.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn read_message(
-        &self,
-        Parameters(args): Parameters<MessageArgs>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let reply = self.read_one(args.id);
-        self.finish("read_message", json!(args), reply)
+    async fn read_message(&self, Parameters(args): Parameters<MessageArgs>) -> Reply {
+        self.read_one(args.id)
     }
 
     #[tool(
         description = "Every message of the conversation a message belongs to, oldest first, each as read_message shows it (bodies shortened).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn read_thread(
-        &self,
-        Parameters(args): Parameters<MessageArgs>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let reply = self.read_conversation(args.id);
-        self.finish("read_thread", json!(args), reply)
+    async fn read_thread(&self, Parameters(args): Parameters<MessageArgs>) -> Reply {
+        self.read_conversation(args.id)
     }
 
     #[tool(
@@ -375,12 +356,8 @@ impl<C: Connect> MailServer<C> {
             open_world_hint = false
         )
     )]
-    async fn create_draft(
-        &self,
-        Parameters(args): Parameters<DraftArgs>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let reply = self.save(&args).await;
-        self.finish("create_draft", draft_summary(&args), reply)
+    async fn create_draft(&self, Parameters(args): Parameters<DraftArgs>) -> Reply {
+        self.save(&args).await
     }
 }
 
@@ -390,6 +367,26 @@ impl<C: Connect> ServerHandler for MailServer<C> {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("rust-mail", env!("CARGO_PKG_VERSION")))
             .with_instructions(instructions())
+    }
+
+    /// Every call, including one with bad arguments or to a tool that doesn't exist, goes into
+    /// the agent activity log.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let (tool, _) = cut(request.name.to_string(), LOG_TEXT_MAX_CHARS);
+        let arguments = logged_arguments(&tool, request.arguments.clone());
+        let response = self
+            .tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await;
+        let (outcome, _) = cut(outcome(&response), LOG_TEXT_MAX_CHARS);
+        self.store()
+            .log_agent_call(&tool, &arguments, &outcome)
+            .map_err(|_| ErrorData::internal_error("the agent activity log could not be written", None))?;
+        response
     }
 }
 
@@ -486,16 +483,30 @@ fn date(date: Option<SystemTime>) -> Option<String> {
     jiff::Timestamp::try_from(date?).ok().map(|t| t.to_string())
 }
 
-/// A draft's arguments as the activity log keeps them: its body only by length.
-fn draft_summary(args: &DraftArgs) -> Value {
-    json!({
-        "to": args.to,
-        "cc": args.cc,
-        "subject": args.subject,
-        "body_chars": args.body.chars().count(),
-        "in_reply_to": args.in_reply_to,
-        "account": args.account,
-    })
+/// A call's arguments as the activity log keeps them: bounded, and a draft's body only by length.
+fn logged_arguments(tool: &str, arguments: Option<JsonObject>) -> String {
+    let mut arguments = arguments.unwrap_or_default();
+    if tool == "create_draft"
+        && let Some(body) = arguments.remove("body")
+    {
+        let chars = body.as_str().map(|body| body.chars().count());
+        arguments.insert("body_chars".into(), json!(chars));
+    }
+    bounded(Value::Object(arguments)).to_string()
+}
+
+/// "ok", or what went wrong as the agent was told it.
+fn outcome(response: &Result<CallToolResponse, ErrorData>) -> String {
+    match response {
+        Ok(CallToolResponse::Complete(result)) if result.is_error == Some(true) => result
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|content| content.text.clone())
+            .unwrap_or_default(),
+        Ok(_) => "ok".into(),
+        Err(error) => error.message.to_string(),
+    }
 }
 
 /// `value` with every text cut to `LOG_TEXT_MAX_CHARS` and every list to `LOG_LIST_MAX`.

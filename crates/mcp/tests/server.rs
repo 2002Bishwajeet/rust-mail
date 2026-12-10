@@ -14,6 +14,7 @@ use mail_mcp::{Connect, MailServer};
 use mail_mime::{Draft, build_message};
 use mail_pgp::{Fingerprint, Protection, SecretKeyStore, generate_key, protect};
 use mail_store::{AgentCall, Key, Store};
+use rmcp::model::CallToolRequestParams;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -401,6 +402,59 @@ async fn every_call_is_logged_with_its_outcome() {
     assert_eq!(
         (tools, logged[2].1.contains("no message 99")),
         (vec!["list_mailboxes", "search", "read_message"], true),
+        "{logged:?}"
+    );
+}
+
+#[tokio::test]
+async fn malformed_and_unknown_calls_are_logged() {
+    let setup = setup();
+    let client = connect(setup.server()).await;
+    let bad = call(&client, "read_message", json!({"id": "abc"})).await;
+    let Value::Object(arguments) = json!({"to": ["bob@example.com"]}) else {
+        unreachable!()
+    };
+    let unknown = client
+        .call_tool(CallToolRequestParams::new("send_email").with_arguments(arguments))
+        .await;
+    let logged = setup.log();
+    let tools: Vec<&str> = logged.iter().map(|call| call.tool.as_str()).collect();
+    assert_eq!(
+        (
+            failed(&bad),
+            unknown.is_err(),
+            tools,
+            logged[0].outcome.contains("deserialize"),
+            logged[1].outcome.as_str(),
+            logged[1].arguments.contains("bob@example.com"),
+        ),
+        (
+            true,
+            true,
+            vec!["read_message", "send_email"],
+            true,
+            "tool not found",
+            true
+        ),
+        "{logged:?}"
+    );
+}
+
+#[tokio::test]
+async fn draft_with_bad_arguments_does_not_log_its_body() {
+    let setup = setup();
+    let client = connect(setup.server()).await;
+    let result = call(
+        &client,
+        "create_draft",
+        json!({"body": "Meet at noon by the fountain."}),
+    )
+    .await;
+    let logged = &setup.log()[0];
+    assert!(
+        failed(&result)
+            && !logged.arguments.contains("fountain")
+            && logged.arguments.contains(r#""body_chars":29"#),
         "{logged:?}"
     );
 }
