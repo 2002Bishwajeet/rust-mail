@@ -10,17 +10,19 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Context, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render,
     RenderImage, Role, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task,
-    TestSupportExt as _, Window, actions, canvas, div, img, prelude::FluentBuilder as _, px, rems,
+    TestSupportExt as _, Window, actions, canvas, div, img, prelude::FluentBuilder as _, px,
 };
 use image::{Frame, RgbaImage};
 use mail_mime::SanitizedHtml;
 use mail_render::{Link, Remote};
 
+use crate::components::{EmptyState, ReaderHeader};
 use crate::messages::Message;
+use crate::theme::{self, StyledText as _, TextRole};
 
 actions!(reader, [ToggleRemoteContent, ToggleSimplified]);
 
@@ -210,40 +212,41 @@ impl Reader {
 
     fn render_header(&self, message: &Message, cx: &Context<Self>) -> impl IntoElement {
         let simplified = self.view == BodyView::Simplified;
-        v_flex()
-            .px_6()
-            .pt_6()
-            .pb_3()
-            .gap_1()
-            .child(div().text_xl().font_semibold().child(message.subject.clone()))
+        let space = cx.theme().spacing_tokens();
+        h_flex()
+            .flex_wrap()
+            .items_start()
+            .gap(space.sm)
+            .px(space.xl)
+            .pt(space.xl)
+            .pb(space.md)
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(div().min_w_0().truncate().child(message.sender.clone()))
-                    .child("·")
-                    .child(message.date_label())
-                    .child(div().flex_1())
-                    .when(message.html.is_some(), |row| {
-                        row.child(
-                            Button::new("toggle-simplified")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(IconName::FileText))
-                                .label("Simplified")
-                                .selected(simplified)
-                                .toggled(simplified)
-                                .tooltip_with_action(
-                                    "Show the message as simplified text",
-                                    &ToggleSimplified,
-                                    Some(crate::inbox::WINDOW_KEY_CONTEXT),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_simplified(cx))),
-                        )
-                    }),
+                div()
+                    .flex_1()
+                    .min_w(theme::reader_wrap_width())
+                    .child(ReaderHeader::new(
+                        message.subject.clone(),
+                        message.sender.clone(),
+                        message.date_label(),
+                    )),
             )
+            .when(message.html.is_some(), |row| {
+                row.child(
+                    Button::new("toggle-simplified")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(IconName::FileText))
+                        .label("Simplified")
+                        .selected(simplified)
+                        .toggled(simplified)
+                        .tooltip_with_action(
+                            "Show the message as simplified text",
+                            &ToggleSimplified,
+                            Some(crate::inbox::WINDOW_KEY_CONTEXT),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_simplified(cx))),
+                )
+            })
     }
 
     fn render_remote_bar(&self, html: &SanitizedHtml, cx: &Context<Self>) -> Option<impl IntoElement> {
@@ -254,21 +257,23 @@ impl Reader {
             Remote::Blocked => ("Remote images and styles are blocked.", "Load remote content"),
             Remote::Allowed => ("Remote images and styles are loaded.", "Block remote content"),
         };
+        let theme = cx.theme();
+        let space = theme.spacing_tokens();
         Some(
             h_flex()
                 .flex_wrap()
-                .mx_6()
-                .mb_3()
-                .pl_3()
-                .pr_1()
-                .py_1()
-                .gap_2()
-                .rounded(cx.theme().radius)
-                .bg(cx.theme().muted)
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
+                .mx(space.xl)
+                .mb(space.md)
+                .pl(space.md)
+                .pr(space.xs)
+                .py(space.xs)
+                .gap(space.sm)
+                .rounded(theme.radius)
+                .bg(theme.muted)
+                .text_role(TextRole::Chrome)
+                .text_color(theme.muted_foreground)
                 .child(Icon::new(IconName::ImageOff).small())
-                .child(div().flex_1().min_w(rems(10.)).child(text))
+                .child(div().flex_1().min_w(theme::reader_wrap_width()).child(text))
                 .child(
                     Button::new("toggle-remote-content")
                         .ghost()
@@ -296,12 +301,12 @@ impl Reader {
             let markdown = self.markdown.clone().unwrap_or_default();
             return v_flex()
                 .w_full()
-                .max_w(rems(42.))
-                .gap_3()
+                .max_w(theme::reader_text_width())
+                .gap(cx.theme().spacing_tokens().md)
                 .when(self.failure.is_some(), |body| {
                     body.child(
                         div()
-                            .text_sm()
+                            .text_role(TextRole::Chrome)
                             .text_color(muted)
                             .child("The original layout couldn't be shown, so this is the simplified text."),
                     )
@@ -339,11 +344,9 @@ impl Render for Reader {
             return v_flex()
                 .flex_1()
                 .min_w_0()
-                .items_center()
-                .justify_center()
-                .text_color(cx.theme().muted_foreground)
-                .child("No message selected.");
+                .child(EmptyState::new("No message selected."));
         };
+        let space = cx.theme().spacing_tokens();
         let reader = cx.entity().downgrade();
         let viewport = self.viewport;
         let width_probe = canvas(
@@ -377,8 +380,8 @@ impl Render for Reader {
             )
             .child(
                 div()
-                    .px_6()
-                    .pb_6()
+                    .px(space.xl)
+                    .pb(space.xl)
                     .child(
                         div()
                             .id(("message-content", message.uid))

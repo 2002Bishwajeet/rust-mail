@@ -1,23 +1,24 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::actions::{SelectDown, SelectUp};
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
-use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, StyledExt as _, Theme, h_flex, v_flex};
+use gpui_kit::component::sidebar::{Sidebar, SidebarMenu};
+use gpui_kit::component::{ActiveTheme as _, IndexPath, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, Render, Styled as _, Subscription, Window, div,
 };
 
+use crate::components::{MailboxRow, MessageRow};
 use crate::messages::{Message, fake_messages, newsletters};
 use crate::reader::{Reader, ToggleRemoteContent, ToggleSimplified};
+use crate::theme::{self, StyledText as _, TextRole};
 
 const MESSAGE_COUNT: usize = 10_000;
 const LIST_KEY_CONTEXT: &str = "MessageList";
 pub(crate) const WINDOW_KEY_CONTEXT: &str = "Inbox";
 
-/// Binds the message list's and the reader's keys. Call once after `gpui_kit::init`.
-pub fn init(cx: &mut App) {
+/// Binds the message list's and the reader's keys.
+pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("j", SelectDown, Some(LIST_KEY_CONTEXT)),
         KeyBinding::new("k", SelectUp, Some(LIST_KEY_CONTEXT)),
@@ -60,9 +61,7 @@ impl Inbox {
                 this.reader.update(cx, |reader, cx| reader.show(selected, cx));
                 cx.notify();
             }),
-            cx.observe_window_appearance(window, |_, window, cx| {
-                Theme::sync_system_appearance(Some(window), cx);
-            }),
+            theme::follow_system_appearance(window, cx),
         ];
         Self {
             list,
@@ -82,33 +81,28 @@ impl Inbox {
     }
 
     fn render_sidebar(&self) -> impl IntoElement {
-        let unread: SharedString = self.unread.to_string().into();
         Sidebar::new("mailboxes")
             .header(div().font_semibold().child("ada@example.org"))
             .child(
                 SidebarMenu::new()
                     .child(
-                        SidebarMenuItem::new("Inbox")
-                            .icon(Icon::new(IconName::Inbox))
-                            .active(true)
-                            .suffix(move |_, cx| {
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(unread.clone())
-                            }),
+                        MailboxRow::new("Inbox", IconName::Inbox)
+                            .unread(self.unread)
+                            .active(true),
                     )
-                    .child(SidebarMenuItem::new("Starred").icon(Icon::new(IconName::Star)))
-                    .child(SidebarMenuItem::new("Sent").icon(Icon::new(IconName::Send)))
-                    .child(SidebarMenuItem::new("Drafts").icon(Icon::new(IconName::FilePen)))
-                    .child(SidebarMenuItem::new("Archive").icon(Icon::new(IconName::Archive)))
-                    .child(SidebarMenuItem::new("Trash").icon(Icon::new(IconName::Trash))),
+                    .child(MailboxRow::new("Starred", IconName::Star))
+                    .child(MailboxRow::new("Sent", IconName::Send))
+                    .child(MailboxRow::new("Drafts", IconName::FilePen))
+                    .child(MailboxRow::new("Archive", IconName::Archive))
+                    .child(MailboxRow::new("Trash", IconName::Trash)),
             )
     }
 }
 
 impl Render for Inbox {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let space = theme.spacing_tokens();
         h_flex()
             .key_context(WINDOW_KEY_CONTEXT)
             .on_action(cx.listener(|this, _: &ToggleRemoteContent, _, cx| {
@@ -120,26 +114,26 @@ impl Render for Inbox {
             }))
             .items_stretch()
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .bg(theme.background)
+            .text_color(theme.foreground)
             .child(self.render_sidebar())
             .child(
                 v_flex()
                     .key_context(LIST_KEY_CONTEXT)
-                    .w_96()
+                    .w(theme::message_list_width())
                     .flex_shrink_0()
                     .border_r_1()
-                    .border_color(cx.theme().border)
+                    .border_color(theme.border)
                     .child(
                         h_flex()
-                            .px_4()
-                            .py_3()
-                            .gap_2()
-                            .child(div().text_lg().font_semibold().child("Inbox"))
+                            .px(space.md)
+                            .py(space.md)
+                            .gap(space.sm)
+                            .child(div().text_role(TextRole::Title).font_semibold().child("Inbox"))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_role(TextRole::Chrome)
+                                    .text_color(theme.muted_foreground)
                                     .child(format!("{} unread", self.unread)),
                             ),
                     )
@@ -167,69 +161,15 @@ impl ListDelegate for MessageList {
         cx: &mut Context<ListState<Self>>,
     ) -> Option<ListItem> {
         let message = self.messages.get(index.row)?;
-        let date = message.date_label();
-        let label = format!(
-            "{}{}, {}, {}",
-            if message.unread { "Unread, " } else { "" },
-            message.sender,
-            message.subject,
-            date
-        );
-        let (weight, subject_color) = if message.unread {
-            (FontWeight::SEMIBOLD, cx.theme().foreground)
-        } else {
-            (FontWeight::NORMAL, cx.theme().muted_foreground)
-        };
         Some(
-            ListItem::new(("message", message.uid))
-                .accessibility_label(label)
-                .py_2()
-                .child(
-                    h_flex()
-                        .items_start()
-                        .gap_2()
-                        .text_sm()
-                        .child(
-                            h_flex()
-                                .h_5()
-                                .w_2()
-                                .flex_shrink_0()
-                                .when(message.unread, |gutter| {
-                                    gutter.child(div().size_2().rounded_full().bg(cx.theme().primary))
-                                }),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .font_weight(weight)
-                                                .child(message.sender.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(date),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_weight(weight)
-                                        .text_color(subject_color)
-                                        .child(message.subject.clone()),
-                                ),
-                        ),
-                ),
+            MessageRow::new(
+                message.sender.clone(),
+                message.subject.clone(),
+                message.date_label(),
+            )
+            .snippet(message.snippet)
+            .unread(message.unread)
+            .list_item(("message", message.uid), cx),
         )
     }
 

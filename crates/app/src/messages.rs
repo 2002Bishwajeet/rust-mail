@@ -37,6 +37,16 @@ const SUBJECTS: [&str; 12] = [
     "Draft agenda {} for Thursday",
 ];
 
+const SNIPPETS: [&str; 7] = [
+    "Thanks, the second option reads better to me.",
+    "Attached is the summary we talked about on Tuesday.",
+    "Can you take a look before Thursday?",
+    "The build finished in 4 minutes with no warnings.",
+    "Your receipt and the delivery details are below.",
+    "Quick reminder about the change to the schedule.",
+    "I think we can ship this once the tests pass.",
+];
+
 const MINUTES_BETWEEN_MESSAGES: u32 = 37;
 /// The fake inbox's "now": 9 December 2026, 18:00.
 const ANCHOR_DAY_OF_YEAR: u32 = 343;
@@ -71,6 +81,7 @@ pub struct Message {
     pub(crate) uid: u64,
     pub(crate) sender: SharedString,
     pub(crate) subject: SharedString,
+    pub(crate) snippet: &'static str,
     pub(crate) unread: bool,
     minutes_ago: u32,
     pub(crate) html: Option<Arc<SanitizedHtml>>,
@@ -108,6 +119,7 @@ pub fn fake_messages(count: usize) -> Vec<Message> {
                 subject: SUBJECTS[index % SUBJECTS.len()]
                     .replace("{}", &uid.to_string())
                     .into(),
+                snippet: SNIPPETS[index % SNIPPETS.len()],
                 unread: index % 3 == 0,
                 minutes_ago: index as u32 * MINUTES_BETWEEN_MESSAGES,
                 html: None,
@@ -132,6 +144,7 @@ pub fn newsletters(first_uid: u64) -> Vec<Message> {
                 uid,
                 sender: sender.unwrap_or_default().into(),
                 subject: message.envelope.subject.clone().unwrap_or_default().into(),
+                snippet: "",
                 unread: true,
                 minutes_ago: 0,
                 html: message

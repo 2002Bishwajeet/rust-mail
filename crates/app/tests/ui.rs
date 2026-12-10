@@ -13,7 +13,7 @@ async fn open_inbox(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Inbox>)
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             Default::default(),
-            size(px(1280.), px(800.)),
+            app::theme::window_size(),
         ))),
         ..Default::default()
     };

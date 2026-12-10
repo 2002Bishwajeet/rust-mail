@@ -1,0 +1,586 @@
+use std::time::{Duration, UNIX_EPOCH};
+
+use engine::{
+    Account, AccountId, Address, Envelope, Flags, Identities, Identity, Mailbox, MailboxRole, MessageId,
+    MessageSummary, ModSeq, SyncState, ThreadId, TlsMode, Uid, UidValidity,
+};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+
+use crate::{Error, Result, Store, thread};
+
+/// Local identifier of a stored mailbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MailboxId(pub u64);
+
+/// A stored message with one of its mailbox copies: the first one stored. `summary` holds that
+/// copy's UID, flags and modseq.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMessage {
+    pub id: MessageId,
+    pub mailbox: MailboxId,
+    pub thread: ThreadId,
+    pub body_fetched: bool,
+    pub summary: MessageSummary,
+}
+
+const MESSAGE_COLUMNS: &str = "m.id, c.mailbox_id, m.thread_id, m.body_fetched, c.uid, c.modseq, \
+    c.flags, c.keywords, m.sender, m.recipients, m.cc, m.subject, m.date, m.message_id, \
+    m.in_reply_to, m.refs";
+
+const FIRST_COPY: &str = "JOIN mailbox_messages c ON c.rowid = \
+    (SELECT min(rowid) FROM mailbox_messages WHERE message_id = m.id)";
+
+impl Store {
+    /// Inserts or replaces the account and its identities.
+    pub fn save_account(&mut self, account: &Account) -> Result<()> {
+        let tx = self.write()?;
+        tx.execute(
+            "INSERT INTO accounts (id, host, port, tls, username) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (id) DO UPDATE SET host = ?2, port = ?3, tls = ?4, username = ?5",
+            params![
+                account.id.0,
+                account.host,
+                account.port,
+                tls_name(account.tls),
+                account.username
+            ],
+        )?;
+        tx.execute("DELETE FROM identities WHERE account_id = ?1", [account.id.0])?;
+        let default = account.identities.default_identity();
+        for (position, identity) in account.identities.all().iter().enumerate() {
+            let reply_to = identity.reply_to.as_ref();
+            tx.execute(
+                "INSERT INTO identities (account_id, position, name, email, reply_to_name,
+                 reply_to_email, signature, is_default) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    account.id.0,
+                    position,
+                    identity.name,
+                    identity.email,
+                    reply_to.and_then(|a| a.name.as_deref()),
+                    reply_to.map(|a| &a.email),
+                    identity.signature,
+                    *identity == default,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn accounts(&self) -> Result<Vec<Account>> {
+        let mut identities = self.conn.prepare(
+            "SELECT name, email, reply_to_name, reply_to_email, signature, is_default
+             FROM identities WHERE account_id = ?1 ORDER BY position",
+        )?;
+        let mut accounts = self
+            .conn
+            .prepare("SELECT id, host, port, tls, username FROM accounts ORDER BY id")?;
+        let rows = accounts.query_map([], |row| {
+            Ok((
+                AccountId(row.get(0)?),
+                row.get::<_, String>(1)?,
+                row.get(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut result = Vec::new();
+        for row in rows {
+            let (id, host, port, tls, username) = row?;
+            let mut list = identities.query_map([id.0], |row| {
+                let reply_to = match row.get::<_, Option<String>>(3)? {
+                    Some(email) => Some(Address {
+                        name: row.get(2)?,
+                        email,
+                    }),
+                    None => None,
+                };
+                let identity = Identity {
+                    name: row.get(0)?,
+                    email: row.get(1)?,
+                    reply_to,
+                    signature: row.get(4)?,
+                };
+                Ok((identity, row.get::<_, bool>(5)?))
+            })?;
+            let Some((first, _)) = list.next().transpose()? else {
+                return Err(Error::Database(format!("account {} has no identity", id.0)));
+            };
+            let mut all = Identities::new(first);
+            let mut default = None;
+            for entry in list {
+                let (identity, is_default) = entry?;
+                if is_default {
+                    default = Some(identity.email.clone());
+                }
+                all.add(identity);
+            }
+            if let Some(email) = default {
+                all.set_default(&email);
+            }
+            result.push(Account {
+                id,
+                host,
+                port,
+                tls: parse_tls(&tls)?,
+                username,
+                identities: all,
+            });
+        }
+        Ok(result)
+    }
+
+    /// Inserts the mailbox, or updates the one with the same name in `account`. A mailbox with no
+    /// sync state (as LIST reports it) keeps the stored one. A new
+    /// UIDVALIDITY drops every stored copy in the mailbox, since its old UIDs no longer name the
+    /// same messages (RFC 9051 §2.3.1.1), and every message left with no copy.
+    pub fn save_mailbox(&mut self, account: AccountId, mailbox: &Mailbox) -> Result<MailboxId> {
+        let sync = mailbox.sync.as_ref();
+        let tx = self.write()?;
+        let stored: Option<(u64, Option<u32>)> = tx
+            .query_row(
+                "SELECT id, uid_validity FROM mailboxes WHERE account_id = ?1 AND name = ?2",
+                params![account.0, mailbox.name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let (Some((id, Some(old))), Some(new)) = (stored, sync)
+            && old != new.uid_validity.get()
+        {
+            tx.execute(
+                "DELETE FROM messages WHERE id IN
+                 (SELECT message_id FROM mailbox_messages WHERE mailbox_id = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM mailbox_messages c
+                     WHERE c.message_id = messages.id AND c.mailbox_id != ?1)",
+                [id],
+            )?;
+            tx.execute("DELETE FROM mailbox_messages WHERE mailbox_id = ?1", [id])?;
+        }
+        let id = tx.query_row(
+            "INSERT INTO mailboxes (account_id, name, delimiter, role, uid_validity, uid_next,
+             message_count, highest_modseq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (account_id, name) DO UPDATE SET delimiter = ?3, role = ?4,
+             uid_validity = IIF(?9, ?5, uid_validity), uid_next = IIF(?9, ?6, uid_next),
+             message_count = IIF(?9, ?7, message_count),
+             highest_modseq = IIF(?9, ?8, highest_modseq)
+             RETURNING id",
+            params![
+                account.0,
+                mailbox.name,
+                mailbox.delimiter.map(String::from),
+                mailbox.role.map(role_name),
+                sync.map(|s| s.uid_validity.get()),
+                sync.map(|s| s.uid_next.get()),
+                sync.map(|s| s.message_count),
+                sync.and_then(|s| s.highest_modseq).map(ModSeq::get),
+                sync.is_some(),
+            ],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(MailboxId(id))
+    }
+
+    pub fn mailboxes(&self, account: AccountId) -> Result<Vec<(MailboxId, Mailbox)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, delimiter, role, uid_validity, uid_next, message_count,
+             highest_modseq FROM mailboxes WHERE account_id = ?1 ORDER BY name",
+        )?;
+        let rows = stmt.query_map([account.0], |row| {
+            let sync = match (row.get(4)?, row.get(5)?) {
+                (Some(validity), Some(next)) => Some(SyncState {
+                    uid_validity: non_zero(UidValidity::new(validity))?,
+                    uid_next: non_zero(Uid::new(next))?,
+                    message_count: row.get(6)?,
+                    highest_modseq: row.get::<_, Option<u64>>(7)?.and_then(ModSeq::new),
+                }),
+                _ => None,
+            };
+            let mailbox = Mailbox {
+                name: row.get(1)?,
+                delimiter: row.get::<_, Option<String>>(2)?.and_then(|d| d.chars().next()),
+                role: row.get::<_, Option<String>>(3)?.as_deref().and_then(parse_role),
+                sync,
+            };
+            Ok((MailboxId(row.get(0)?), mailbox))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Stores new messages of one mailbox. A message whose Message-ID the account already has
+    /// becomes another copy of that message and keeps its id; any other is threaded and added to
+    /// the search index.
+    pub fn add_messages(
+        &mut self,
+        mailbox: MailboxId,
+        messages: &[MessageSummary],
+    ) -> Result<Vec<MessageId>> {
+        let tx = self.write()?;
+        let account = AccountId(tx.query_row(
+            "SELECT account_id FROM mailboxes WHERE id = ?1",
+            [mailbox.0],
+            |row| row.get(0),
+        )?);
+        let mut ids = Vec::with_capacity(messages.len());
+        for message in messages {
+            let envelope = &message.envelope;
+            let id = match existing(&tx, account, envelope)? {
+                Some(id) => id,
+                None => {
+                    let id = insert_message(&tx, account, envelope)?;
+                    thread::assign(&tx, account, id, envelope)?;
+                    let mut add_ref =
+                        tx.prepare_cached("INSERT INTO message_refs (message_id, ref) VALUES (?1, ?2)")?;
+                    for reference in envelope.in_reply_to.iter().chain(&envelope.references) {
+                        add_ref.execute(params![id, reference])?;
+                    }
+                    index(&tx, id, envelope, "")?;
+                    id
+                }
+            };
+            insert_copy(&tx, id, mailbox, message)?;
+            ids.push(MessageId(id));
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    pub fn message(&self, id: MessageId) -> Result<Option<StoredMessage>> {
+        load(&self.conn, id)
+    }
+
+    /// The messages of a thread, oldest first.
+    pub fn thread(&self, thread: ThreadId) -> Result<Vec<StoredMessage>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages m {FIRST_COPY}
+             WHERE m.thread_id = ?1 ORDER BY m.date, m.id"
+        ))?;
+        let rows = stmt.query_map([thread.0], stored_message)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Deletes the message with every mailbox copy, its body, attachments and search entry.
+    pub fn remove_message(&mut self, id: MessageId) -> Result<()> {
+        self.conn.execute("DELETE FROM messages WHERE id = ?1", [id.0])?;
+        Ok(())
+    }
+
+    /// Stores the raw message compressed and indexes `text`, its readable body.
+    pub fn set_body(&mut self, id: MessageId, raw: &[u8], text: &str) -> Result<()> {
+        let tx = self.write()?;
+        let message = load(&tx, id)?.ok_or(Error::NoSuchMessage(id.0))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO bodies (message_id, raw) VALUES (?1, ?2)",
+            params![id.0, miniz_oxide::deflate::compress_to_vec(raw, 6)],
+        )?;
+        tx.execute("UPDATE messages SET body_fetched = 1 WHERE id = ?1", [id.0])?;
+        index(&tx, id.0, &message.summary.envelope, text)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The raw message, if its body has been fetched.
+    pub fn body(&self, id: MessageId) -> Result<Option<Vec<u8>>> {
+        let compressed: Option<Vec<u8>> = self
+            .conn
+            .query_row("SELECT raw FROM bodies WHERE message_id = ?1", [id.0], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        compressed
+            .map(|data| {
+                miniz_oxide::inflate::decompress_to_vec(&data)
+                    .map_err(|e| Error::Database(format!("corrupt body of message {}: {e}", id.0)))
+            })
+            .transpose()
+    }
+
+    /// Messages whose sender, recipients, subject or body have a word starting with each word
+    /// of `query`, best match first. A one-letter word matches only itself: as a prefix it
+    /// would match nearly every message.
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<StoredMessage>> {
+        let Some(expression) = match_expression(query) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM search JOIN messages m ON m.id = search.rowid
+             {FIRST_COPY} WHERE search MATCH ?1 ORDER BY search.rank LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![expression, limit], stored_message)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+fn load(conn: &Connection, id: MessageId) -> Result<Option<StoredMessage>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {MESSAGE_COLUMNS} FROM messages m {FIRST_COPY} WHERE m.id = ?1"),
+            [id.0],
+            stored_message,
+        )
+        .optional()?)
+}
+
+fn existing(tx: &Transaction, account: AccountId, envelope: &Envelope) -> Result<Option<u64>> {
+    let Some(message_id) = &envelope.message_id else {
+        return Ok(None);
+    };
+    Ok(tx
+        .prepare_cached("SELECT id FROM messages WHERE account_id = ?1 AND message_id = ?2")?
+        .query_row(params![account.0, message_id], |row| row.get(0))
+        .optional()?)
+}
+
+fn insert_copy(tx: &Transaction, id: u64, mailbox: MailboxId, message: &MessageSummary) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO mailbox_messages (message_id, mailbox_id, uid, modseq, flags, keywords)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![
+        id,
+        mailbox.0,
+        message.uid.get(),
+        message.modseq.map(ModSeq::get),
+        flag_bits(&message.flags),
+        message.flags.keywords.join(" "),
+    ])?;
+    Ok(())
+}
+
+fn insert_message(tx: &Transaction, account: AccountId, envelope: &Envelope) -> Result<u64> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO messages (account_id, sender, recipients, cc, subject, date, message_id,
+         in_reply_to, refs) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id",
+    )?;
+    Ok(stmt.query_row(
+        params![
+            account.0,
+            encode_addresses(&envelope.from),
+            encode_addresses(&envelope.to),
+            encode_addresses(&envelope.cc),
+            envelope.subject,
+            envelope
+                .date
+                .and_then(|d| d.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()),
+            envelope.message_id,
+            envelope.in_reply_to,
+            envelope.references.join(" "),
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+fn index(tx: &Transaction, id: u64, envelope: &Envelope, body: &str) -> Result<()> {
+    let recipients: Vec<Address> = envelope.to.iter().chain(&envelope.cc).cloned().collect();
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO search (rowid, sender, recipients, subject, body)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![
+        id,
+        address_text(&envelope.from),
+        address_text(&recipients),
+        envelope.subject.as_deref().unwrap_or(""),
+        body,
+    ])?;
+    Ok(())
+}
+
+/// Every word of `query` as a quoted FTS5 term, so user input never parses as FTS5 syntax.
+/// `None` when there is nothing to search for.
+fn match_expression(query: &str) -> Option<String> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .map(|word| {
+            let prefix = if word.chars().nth(1).is_some() { "*" } else { "" };
+            format!("\"{}\"{prefix}", word.replace('"', "\"\""))
+        })
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+fn stored_message(row: &Row) -> rusqlite::Result<StoredMessage> {
+    let flags = row.get::<_, u8>(6)?;
+    let keywords: String = row.get(7)?;
+    let refs: String = row.get(15)?;
+    Ok(StoredMessage {
+        id: MessageId(row.get(0)?),
+        mailbox: MailboxId(row.get(1)?),
+        thread: ThreadId(row.get(2)?),
+        body_fetched: row.get(3)?,
+        summary: MessageSummary {
+            uid: non_zero(Uid::new(row.get(4)?))?,
+            modseq: row.get::<_, Option<u64>>(5)?.and_then(ModSeq::new),
+            flags: Flags {
+                seen: flags & SEEN != 0,
+                answered: flags & ANSWERED != 0,
+                flagged: flags & FLAGGED != 0,
+                deleted: flags & DELETED != 0,
+                draft: flags & DRAFT != 0,
+                keywords: keywords.split_whitespace().map(String::from).collect(),
+            },
+            envelope: Envelope {
+                from: decode_addresses(&row.get::<_, String>(8)?),
+                to: decode_addresses(&row.get::<_, String>(9)?),
+                cc: decode_addresses(&row.get::<_, String>(10)?),
+                subject: row.get(11)?,
+                date: row
+                    .get::<_, Option<u64>>(12)?
+                    .map(|secs| UNIX_EPOCH + Duration::from_secs(secs)),
+                message_id: row.get(13)?,
+                in_reply_to: row.get(14)?,
+                references: refs.split_whitespace().map(String::from).collect(),
+            },
+        },
+    })
+}
+
+const SEEN: u8 = 1;
+const ANSWERED: u8 = 2;
+const FLAGGED: u8 = 4;
+const DELETED: u8 = 8;
+const DRAFT: u8 = 16;
+
+fn flag_bits(flags: &Flags) -> u8 {
+    [
+        (flags.seen, SEEN),
+        (flags.answered, ANSWERED),
+        (flags.flagged, FLAGGED),
+        (flags.deleted, DELETED),
+        (flags.draft, DRAFT),
+    ]
+    .into_iter()
+    .filter(|&(set, _)| set)
+    .fold(0, |bits, (_, bit)| bits | bit)
+}
+
+const FIELD: char = '\u{1f}';
+const RECORD: char = '\u{1e}';
+
+fn encode_addresses(list: &[Address]) -> String {
+    let records: Vec<String> = list
+        .iter()
+        .map(|a| format!("{}{FIELD}{}", a.name.as_deref().unwrap_or(""), a.email))
+        .collect();
+    records.join(&RECORD.to_string())
+}
+
+fn decode_addresses(text: &str) -> Vec<Address> {
+    text.split(RECORD)
+        .filter_map(|record| record.split_once(FIELD))
+        .map(|(name, email)| Address {
+            name: (!name.is_empty()).then(|| name.to_owned()),
+            email: email.to_owned(),
+        })
+        .collect()
+}
+
+fn address_text(list: &[Address]) -> String {
+    let words: Vec<&str> = list
+        .iter()
+        .flat_map(|a| a.name.as_deref().into_iter().chain([a.email.as_str()]))
+        .collect();
+    words.join(" ")
+}
+
+fn non_zero<T>(value: Option<T>) -> rusqlite::Result<T> {
+    value.ok_or_else(|| rusqlite::Error::IntegralValueOutOfRange(0, 0))
+}
+
+const TLS_MODES: [(TlsMode, &str); 3] = [
+    (TlsMode::Implicit, "implicit"),
+    (TlsMode::StartTls, "starttls"),
+    (TlsMode::Plain, "plain"),
+];
+
+const ROLES: [(MailboxRole, &str); 6] = [
+    (MailboxRole::Inbox, "inbox"),
+    (MailboxRole::Sent, "sent"),
+    (MailboxRole::Drafts, "drafts"),
+    (MailboxRole::Trash, "trash"),
+    (MailboxRole::Archive, "archive"),
+    (MailboxRole::Junk, "junk"),
+];
+
+fn tls_name(tls: TlsMode) -> &'static str {
+    TLS_MODES
+        .iter()
+        .find(|(t, _)| *t == tls)
+        .map_or("", |(_, name)| name)
+}
+
+fn parse_tls(name: &str) -> Result<TlsMode> {
+    TLS_MODES
+        .iter()
+        .find(|(_, n)| *n == name)
+        .map(|(t, _)| *t)
+        .ok_or_else(|| Error::Database(format!("unknown TLS mode {name:?}")))
+}
+
+fn role_name(role: MailboxRole) -> &'static str {
+    ROLES
+        .iter()
+        .find(|(r, _)| *r == role)
+        .map_or("", |(_, name)| name)
+}
+
+fn parse_role(name: &str) -> Option<MailboxRole> {
+    ROLES.iter().find(|(_, n)| *n == name).map(|(r, _)| *r)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{KeySource, TestKey};
+
+    #[test]
+    fn bodies_are_stored_compressed() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(&dir.path().join("mail.db"), &TestKey.key().unwrap()).unwrap();
+        let identity = Identity {
+            name: None,
+            email: "a@example.com".into(),
+            reply_to: None,
+            signature: String::new(),
+        };
+        let account = Account {
+            id: AccountId(1),
+            host: "localhost".into(),
+            port: 993,
+            tls: TlsMode::Implicit,
+            username: "a".into(),
+            identities: Identities::new(identity),
+        };
+        store.save_account(&account).unwrap();
+        let inbox = Mailbox {
+            name: "INBOX".into(),
+            delimiter: None,
+            role: None,
+            sync: None,
+        };
+        let inbox = store.save_mailbox(account.id, &inbox).unwrap();
+        let summary = MessageSummary {
+            uid: Uid::new(1).unwrap(),
+            flags: Flags::default(),
+            envelope: Envelope::default(),
+            modseq: None,
+        };
+        let id = store.add_messages(inbox, &[summary]).unwrap()[0];
+        let raw = b"All work and no play makes Jack a dull boy.\r\n".repeat(100);
+        store.set_body(id, &raw, "").unwrap();
+        let stored: usize = store
+            .conn
+            .query_row(
+                "SELECT length(raw) FROM bodies WHERE message_id = ?1",
+                [id.0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored < raw.len() / 10, "{stored} of {}", raw.len());
+    }
+}
