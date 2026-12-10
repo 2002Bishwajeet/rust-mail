@@ -76,10 +76,10 @@ pub(crate) fn record_envelope(
     envelope: &Envelope,
 ) -> Result<()> {
     let at = envelope.date.unwrap_or(UNIX_EPOCH);
+    let message_id = envelope.message_id.as_deref();
     match role {
         Some(MailboxRole::Drafts | MailboxRole::Trash | MailboxRole::Junk) => {}
         _ if role == Some(MailboxRole::Sent) || sent_by_own_identity(tx, envelope)? => {
-            let message_id = envelope.message_id.as_deref();
             if first_count(tx, Direction::Sent, message_id, envelope)? {
                 for recipient in envelope.to.iter().chain(&envelope.cc) {
                     record(tx, recipient, Direction::Sent, at)?;
@@ -87,7 +87,6 @@ pub(crate) fn record_envelope(
             }
         }
         _ => {
-            let message_id = envelope.message_id.as_deref();
             if first_count(tx, Direction::Received, message_id, envelope)? {
                 for sender in &envelope.from {
                     record(tx, sender, Direction::Received, at)?;
