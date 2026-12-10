@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -25,6 +25,7 @@ struct Fetcher {
     agent: ureq::Agent,
     queue: Mutex<Queue>,
     image_bytes_left: AtomicU64,
+    failed: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -51,6 +52,7 @@ impl RemoteNet {
                 agent,
                 queue: Mutex::default(),
                 image_bytes_left: AtomicU64::new(MAX_IMAGE_BYTES),
+                failed: AtomicUsize::new(0),
             }),
         }
     }
@@ -58,6 +60,11 @@ impl RemoteNet {
     pub(crate) fn in_flight(&self) -> usize {
         let queue = self.fetcher.queue();
         queue.waiting.len() + queue.workers
+    }
+
+    /// Fetches that errored, plus the ones still unfinished.
+    pub(crate) fn failed(&self) -> usize {
+        self.fetcher.failed.load(Ordering::SeqCst) + self.in_flight()
     }
 
     fn resolve(&self, url: &Url) -> Option<String> {
@@ -98,11 +105,17 @@ impl Fetcher {
                     .read_to_vec()
             });
             match body {
-                Ok(bytes) if !self.take_image_bytes(&bytes) => fetch
-                    .handler
-                    .error(fetch.requested, "the image is too large".to_owned()),
+                Ok(bytes) if !self.take_image_bytes(&bytes) => {
+                    self.failed.fetch_add(1, Ordering::SeqCst);
+                    fetch
+                        .handler
+                        .error(fetch.requested, "the image is too large".to_owned());
+                }
                 Ok(bytes) => fetch.handler.bytes(fetch.requested, bytes.into()),
-                Err(error) => fetch.handler.error(fetch.requested, error.to_string()),
+                Err(error) => {
+                    self.failed.fetch_add(1, Ordering::SeqCst);
+                    fetch.handler.error(fetch.requested, error.to_string());
+                }
             }
         }
     }
@@ -318,9 +331,41 @@ mod tests {
         let (url, requests) = image_server(&GREEN_PNG, Duration::ZERO);
         let page = render(&remote_images(1, &url), 100., 1., Remote::Allowed).unwrap();
         assert_eq!(
-            (requests.served.load(Ordering::SeqCst), pixel(&page, 20, 20)),
-            (1, [0, 128, 0])
+            (
+                requests.served.load(Ordering::SeqCst),
+                pixel(&page, 20, 20),
+                page.failed_remote
+            ),
+            (1, [0, 128, 0], 0)
         );
+    }
+
+    #[test]
+    fn a_page_counts_the_remote_images_that_did_not_load() {
+        let (url, _) = image_server(&png_declaring(20_000, 20_000, 8, 6), Duration::ZERO);
+        let page = render(&remote_images(2, &url), 100., 1., Remote::Allowed).unwrap();
+        assert_eq!(page.failed_remote, 2);
+    }
+
+    #[test]
+    fn a_page_counts_an_unreachable_remote_image() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.png", closed.local_addr().unwrap());
+        drop(closed);
+        let page = render(&remote_images(1, &url), 100., 1., Remote::Allowed).unwrap();
+        assert_eq!(page.failed_remote, 1);
+    }
+
+    #[test]
+    fn a_blocked_page_has_no_failed_remote_content() {
+        let page = render(
+            &remote_images(1, "http://127.0.0.1:1/a.png"),
+            100.,
+            1.,
+            Remote::Blocked,
+        )
+        .unwrap();
+        assert_eq!(page.failed_remote, 0);
     }
 
     #[test]

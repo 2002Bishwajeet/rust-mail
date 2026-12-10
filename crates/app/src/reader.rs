@@ -55,12 +55,20 @@ struct Page {
     bands: Vec<Band>,
     truncated: bool,
     links: Vec<Link>,
+    failed_remote: usize,
 }
 
 struct Band {
     image: Arc<RenderImage>,
     top: f32,
     height: f32,
+}
+
+enum RemoteState {
+    Blocked,
+    Loading,
+    Loaded,
+    Failed(usize),
 }
 
 /// The selected message: its header, the remote content bar and its body.
@@ -104,12 +112,48 @@ impl Reader {
         self.update_body(cx);
     }
 
+    /// Flips remote content, but only while the remote content bar is on screen to show it.
     pub fn toggle_remote_content(&mut self, cx: &mut Context<Self>) {
+        if !self.remote_bar_shown() {
+            return;
+        }
         self.remote = match self.remote {
             Remote::Blocked => Remote::Allowed,
             Remote::Allowed => Remote::Blocked,
         };
         self.update_body(cx);
+    }
+
+    fn retry_remote_content(&mut self, cx: &mut Context<Self>) {
+        if self.remote_bar_shown() && self.remote == Remote::Allowed {
+            self.drop_page(cx);
+            self.update_body(cx);
+        }
+    }
+
+    fn remote_bar_shown(&self) -> bool {
+        self.view == BodyView::Original
+            && self.failure.is_none()
+            && self
+                .message
+                .as_ref()
+                .and_then(|message| message.html.as_ref())
+                .is_some_and(|html| !html.remote_resources.is_empty())
+    }
+
+    fn remote_content_state(&self) -> RemoteState {
+        let loaded = self
+            .page
+            .as_ref()
+            .filter(|page| page.target.remote == Remote::Allowed);
+        match (self.remote, loaded) {
+            (Remote::Blocked, _) => RemoteState::Blocked,
+            (Remote::Allowed, None) => RemoteState::Loading,
+            (Remote::Allowed, Some(page)) if page.failed_remote > 0 => {
+                RemoteState::Failed(page.failed_remote)
+            }
+            (Remote::Allowed, Some(_)) => RemoteState::Loaded,
+        }
     }
 
     pub fn toggle_simplified(&mut self, cx: &mut Context<Self>) {
@@ -251,12 +295,25 @@ impl Reader {
     }
 
     fn render_remote_bar(&self, html: &SanitizedHtml, cx: &Context<Self>) -> Option<impl IntoElement> {
-        if html.remote_resources.is_empty() || self.view == BodyView::Simplified || self.failure.is_some() {
+        if html.remote_resources.is_empty() || !self.remote_bar_shown() {
             return None;
         }
-        let (text, action) = match self.remote {
-            Remote::Blocked => ("Remote images and styles are blocked.", "Load remote content"),
-            Remote::Allowed => ("Remote images and styles are loaded.", "Block remote content"),
+        let state = self.remote_content_state();
+        let (text, action) = match state {
+            RemoteState::Blocked => (
+                "Remote images and styles are blocked.".to_owned(),
+                "Load remote content",
+            ),
+            RemoteState::Loading => ("Loading remote content…".to_owned(), "Block remote content"),
+            RemoteState::Loaded => (
+                "Remote images and styles are loaded.".to_owned(),
+                "Block remote content",
+            ),
+            RemoteState::Failed(1) => ("1 remote item did not load.".to_owned(), "Block remote content"),
+            RemoteState::Failed(count) => (
+                format!("{count} remote items did not load."),
+                "Block remote content",
+            ),
         };
         let theme = cx.theme();
         let space = theme.spacing_tokens();
@@ -275,6 +332,15 @@ impl Reader {
                 .text_color(theme.muted_foreground)
                 .child(Icon::new(IconName::ImageOff).small())
                 .child(div().flex_1().min_w(theme::reader_wrap_width()).child(text))
+                .when(matches!(state, RemoteState::Failed(_)), |bar| {
+                    bar.child(
+                        Button::new("retry-remote-content")
+                            .ghost()
+                            .small()
+                            .label("Retry")
+                            .on_click(cx.listener(|this, _, _, cx| this.retry_remote_content(cx))),
+                    )
+                })
                 .child(
                     Button::new("toggle-remote-content")
                         .ghost()
@@ -484,6 +550,7 @@ fn render_page(html: &SanitizedHtml, target: Target) -> Result<Page, mail_render
         bands,
         truncated: page.truncated,
         links: page.links,
+        failed_remote: page.failed_remote,
     })
 }
 
@@ -681,6 +748,7 @@ mod tests {
             bands: Vec::new(),
             truncated: false,
             links: Vec::new(),
+            failed_remote: 0,
         };
         reader.update(cx, |reader, cx| reader.rendered(target, Ok(page), cx));
         assert_eq!(shown(cx, &reader), None);
@@ -714,5 +782,119 @@ mod tests {
             (blocked, allowed),
             ((Some(Remote::Blocked), 0), (Some(Remote::Allowed), 1))
         );
+    }
+
+    fn reader_with_remote_image(cx: &mut TestAppContext) -> (Entity<Reader>, Arc<AtomicUsize>) {
+        let (url, requests) = missing_image_server();
+        let mut message = newsletters(1).into_iter().next().unwrap();
+        message.html = Some(Arc::new(SanitizedHtml {
+            html: r#"<img src="remote:0" width="40" height="40">"#.to_owned(),
+            remote_resources: vec![url],
+        }));
+        let reader = cx.new(|_| Reader::new());
+        reader.update(cx, |reader, cx| {
+            reader.show(Some(message), cx);
+            reader.set_viewport(VIEWPORT, cx);
+        });
+        cx.run_until_parked();
+        (reader, requests)
+    }
+
+    #[gpui_kit::test]
+    async fn remote_content_stays_blocked_while_the_bar_is_hidden(cx: &mut TestAppContext) {
+        let (reader, requests) = reader_with_remote_image(cx);
+        reader.update(cx, |reader, cx| reader.toggle_simplified(cx));
+        reader.update(cx, |reader, cx| reader.toggle_remote_content(cx));
+        reader.update(cx, |reader, cx| reader.toggle_simplified(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            (
+                cx.update(|cx| reader.read(cx).remote()),
+                requests.load(Ordering::SeqCst)
+            ),
+            (Remote::Blocked, 0)
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn a_message_without_remote_content_ignores_the_toggle(cx: &mut TestAppContext) {
+        let mut message = newsletters(1).into_iter().next().unwrap();
+        message.html = Some(Arc::new(SanitizedHtml {
+            html: "<p>Hello</p>".to_owned(),
+            remote_resources: Vec::new(),
+        }));
+        let reader = cx.new(|_| Reader::new());
+        reader.update(cx, |reader, cx| {
+            reader.show(Some(message), cx);
+            reader.toggle_remote_content(cx);
+        });
+        assert_eq!(cx.update(|cx| reader.read(cx).remote()), Remote::Blocked);
+    }
+
+    #[gpui_kit::test]
+    async fn the_bar_says_loading_until_the_remote_page_is_rendered(cx: &mut TestAppContext) {
+        let (reader, _) = reader_with_remote_image(cx);
+        reader.update(cx, |reader, cx| reader.toggle_remote_content(cx));
+        let loading = cx.update(|cx| matches!(reader.read(cx).remote_content_state(), RemoteState::Loading));
+        cx.run_until_parked();
+        let done = cx.update(|cx| matches!(reader.read(cx).remote_content_state(), RemoteState::Loading));
+        assert_eq!((loading, done), (true, false));
+    }
+
+    #[gpui_kit::test]
+    async fn the_bar_counts_remote_items_that_failed_and_retry_fetches_them_again(cx: &mut TestAppContext) {
+        let (reader, requests) = reader_with_remote_image(cx);
+        reader.update(cx, |reader, cx| reader.toggle_remote_content(cx));
+        cx.run_until_parked();
+        let failed = cx.update(|cx| matches!(reader.read(cx).remote_content_state(), RemoteState::Failed(1)));
+        let first = requests.load(Ordering::SeqCst);
+        reader.update(cx, |reader, cx| reader.retry_remote_content(cx));
+        cx.run_until_parked();
+        assert_eq!((failed, first, requests.load(Ordering::SeqCst)), (true, 1, 2));
+    }
+
+    #[gpui_kit::test]
+    async fn pressing_i_toggles_remote_content_when_the_bar_is_shown(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| crate::Inbox::new(window, cx))
+            })
+        });
+        let (window, inbox) = opening.await.expect("open the inbox window");
+        let (url, _) = missing_image_server();
+        let mut message = newsletters(1).into_iter().next().unwrap();
+        message.uid = 999_999;
+        message.html = Some(Arc::new(SanitizedHtml {
+            html: r#"<img src="remote:0" width="40" height="40">"#.to_owned(),
+            remote_resources: vec![url],
+        }));
+        let reader = cx.update(|cx| inbox.read(cx).reader().clone());
+        reader.update(cx, |reader, cx| reader.show(Some(message), cx));
+        let press_i = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press("i", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| reader.read(cx).remote())
+        };
+        let allowed = press_i(cx);
+        let blocked = press_i(cx);
+        assert_eq!((allowed, blocked), (Remote::Allowed, Remote::Blocked));
+    }
+
+    #[gpui_kit::test]
+    async fn remote_content_is_blocked_again_for_the_next_message(cx: &mut TestAppContext) {
+        let (reader, _) = reader_with_remote_image(cx);
+        reader.update(cx, |reader, cx| reader.toggle_remote_content(cx));
+        reader.update(cx, |reader, cx| {
+            reader.show(newsletters(2).into_iter().nth(1), cx)
+        });
+        assert_eq!(cx.update(|cx| reader.read(cx).remote()), Remote::Blocked);
     }
 }

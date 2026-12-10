@@ -178,27 +178,11 @@ async fn the_simplified_text_is_shown_as_markdown(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn pressing_i_toggles_remote_content(cx: &mut TestAppContext) {
-    let (window, inbox) = open_inbox(cx).await;
-    let reader = reader(cx, &inbox);
-    let remote = |cx: &mut TestAppContext| cx.update(|cx| reader.read(cx).remote());
-    press(cx, window, "v");
-    let blocked = remote(cx);
-    press(cx, window, "i");
-    let allowed = remote(cx);
-    press(cx, window, "i");
-    assert_eq!(
-        (blocked, allowed, remote(cx)),
-        (Remote::Blocked, Remote::Allowed, Remote::Blocked)
-    );
-}
-
-#[gpui_kit::test]
-async fn remote_content_is_blocked_again_for_the_next_message(cx: &mut TestAppContext) {
+async fn pressing_i_does_nothing_while_the_remote_bar_is_hidden(cx: &mut TestAppContext) {
     let (window, inbox) = open_inbox(cx).await;
     let reader = reader(cx, &inbox);
     press(cx, window, "v");
     press(cx, window, "i");
-    press(cx, window, "j");
+    press(cx, window, "v");
     assert_eq!(cx.update(|cx| reader.read(cx).remote()), Remote::Blocked);
 }
