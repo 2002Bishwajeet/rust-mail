@@ -18,6 +18,9 @@ use crate::theme::{self, StyledText as _, TextRole};
 const MESSAGE_COUNT: usize = 10_000;
 const LIST_KEY_CONTEXT: &str = "MessageList";
 pub(crate) const WINDOW_KEY_CONTEXT: &str = "Inbox";
+/// Single-letter keys must not fire while a text input has focus: gpui-kit's inputs set the
+/// "Input" key context.
+const TYPING_FREE_CONTEXT: &str = "Inbox && !Input";
 
 actions!(inbox, [FocusMessageList]);
 
@@ -26,8 +29,8 @@ pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("j", SelectDown, Some(LIST_KEY_CONTEXT)),
         KeyBinding::new("k", SelectUp, Some(LIST_KEY_CONTEXT)),
-        KeyBinding::new("i", ToggleRemoteContent, Some(WINDOW_KEY_CONTEXT)),
-        KeyBinding::new("v", ToggleSimplified, Some(WINDOW_KEY_CONTEXT)),
+        KeyBinding::new("i", ToggleRemoteContent, Some(TYPING_FREE_CONTEXT)),
+        KeyBinding::new("v", ToggleSimplified, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("escape", FocusMessageList, Some(WINDOW_KEY_CONTEXT)),
         KeyBinding::new("up", LineUp, Some(reader::KEY_CONTEXT)),
         KeyBinding::new("down", LineDown, Some(reader::KEY_CONTEXT)),
@@ -193,5 +196,66 @@ impl ListDelegate for MessageList {
     }
 
     fn set_selected_index(&mut self, _: Option<IndexPath>, _: &mut Window, _: &mut Context<ListState<Self>>) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{FocusHandle, TestAppContext, WindowOptions};
+
+    use super::*;
+
+    struct Probe {
+        typing: FocusHandle,
+        reading: FocusHandle,
+        toggles: usize,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .key_context(WINDOW_KEY_CONTEXT)
+                .on_action(cx.listener(|this, _: &ToggleSimplified, _, _| this.toggles += 1))
+                .child(
+                    div()
+                        .id("field")
+                        .key_context("Input")
+                        .track_focus(&self.typing)
+                        .size_full(),
+                )
+                .child(div().id("list").track_focus(&self.reading).size_full())
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn single_letter_keys_do_not_fire_while_a_text_input_has_focus(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            init(cx);
+        });
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| Probe {
+                    typing: cx.focus_handle(),
+                    reading: cx.focus_handle(),
+                    toggles: 0,
+                })
+            })
+        });
+        let (window, probe) = opening.await.expect("open the probe window");
+        let press_v = |cx: &mut TestAppContext, focus: fn(&Probe) -> FocusHandle| {
+            cx.update_window(window, |_, window, cx| {
+                window.focus(&focus(probe.read(cx)), cx);
+                window.render_frame(cx);
+                window.press("v", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| probe.read(cx).toggles)
+        };
+        let typing = press_v(cx, |probe| probe.typing.clone());
+        let reading = press_v(cx, |probe| probe.reading.clone());
+        assert_eq!((typing, reading), (0, 1));
     }
 }

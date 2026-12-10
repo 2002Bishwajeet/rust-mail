@@ -26,4 +26,14 @@ if ! jmap '[["x:Domain/query",{},"q"]]' | grep -q '"ids":\["'; then
     ["x:SystemSettings/set",{"update":{"singleton":{"defaultHostname":"mail.'"$DOMAIN"'","defaultDomainId":"#d"}}},"s"]
   ]' >/dev/null
 fi
+# Stalwart's default inbound throttles (25 mails per sender domain and recipient per hour) make the
+# send tests fail once a day's runs have used them up. Destroyed throttles apply after a restart.
+if jmap '[["x:MtaInboundThrottle/query",{},"q"]]' | grep -q '"ids":\["'; then
+  jmap '[["x:MtaInboundThrottle/query",{},"q"],
+    ["x:MtaInboundThrottle/set",{"#destroy":{"resultOf":"q","name":"x:MtaInboundThrottle/query","path":"/ids"}},"d"]]' >/dev/null
+  podman restart "$NAME" >/dev/null
+  for _ in $(seq 240); do ready && break; sleep 0.5; done
+  ready || { echo "fixture: not ready after restart" >&2; exit 1; }
+fi
+
 echo "fixture: up (IMAPS 127.0.0.1:$IMAPS_PORT, SMTPS 127.0.0.1:$SMTPS_PORT)"

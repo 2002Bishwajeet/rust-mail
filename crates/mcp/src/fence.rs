@@ -24,8 +24,6 @@ fn random_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Format, bidi, zero-width and combining characters, plus the Hangul fillers and the combining
-/// grapheme joiner that render as nothing: dropped when looking for the fence's tag.
 fn invisible(c: char) -> bool {
     matches!(
         c.general_category(),
@@ -33,18 +31,12 @@ fn invisible(c: char) -> bool {
     ) || matches!(c, '\u{034f}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
 }
 
-/// A character of the copy of `text` the tag is looked for in, with the byte range in `text` of
-/// the character it came from.
 struct Folded {
     c: char,
     start: usize,
     end: usize,
 }
 
-/// `text` with every lookalike of the fence's tag replaced: matched on a copy that is
-/// NFKD-normalised (fullwidth `＜` is `<`, `ú` is `u` plus a mark), lower case, every dash a
-/// hyphen and invisible characters and marks dropped, so neither `</untrusted​-email-content>`
-/// nor `＜/untrústed–email-content＞` gets through.
 fn neutralise_tags(text: &str) -> String {
     let mut folded = Vec::with_capacity(text.len());
     for (start, c) in text.char_indices() {
@@ -78,7 +70,6 @@ fn neutralise_tags(text: &str) -> String {
     result
 }
 
-/// Where `<\s*/?\s*untrusted-email-content` starting at `at` ends, if it does.
 fn tag_end(folded: &[Folded], at: usize) -> Option<usize> {
     if folded[at].c != '<' {
         return None;
