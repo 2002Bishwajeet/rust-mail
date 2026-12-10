@@ -4,12 +4,12 @@
 mod common;
 
 use std::future::{pending, ready};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{key, open};
 use engine::testing::{FakeServer, FakeSession};
 use engine::{
-    AccountId, Action, Error, Flags, ImapSession, MailboxId, MailboxRole, MessageId, Messages, Pacing,
+    AccountId, Action, Check, Error, Flags, ImapSession, MailboxId, MailboxRole, MessageId, Messages, Pacing,
     Replay, SavedDraft, StoreMode, SyncEvent, Uid, UidRange, UidValidity, fetch_body, replay, save_draft,
     sync_account, watch_inbox,
 };
@@ -690,11 +690,7 @@ async fn watcher_retries_a_lost_network_after_pauses_that_double_up_to_five_minu
 
 #[tokio::test]
 async fn watcher_leaves_a_busy_server_alone_from_one_minute_to_one_hour() {
-    let busy = Error::Busy {
-        reason: "NO [UNAVAILABLE] try later".into(),
-        wait: None,
-    };
-    let (_, pauses) = watch_refused(&vec![busy; 8], &mut Pacing::default()).await;
+    let (_, pauses) = watch_refused(&vec![unavailable(); 8], &mut Pacing::default()).await;
     let bases = [1, 2, 4, 8, 16, 32, 60, 60].map(|m| m * MINUTE);
     assert!(jittered(&pauses, &bases), "{pauses:?}");
 }
@@ -712,13 +708,22 @@ async fn watcher_waits_as_long_as_the_server_says() {
     );
 }
 
+fn too_many_connections() -> Error {
+    Error::TooManyConnections("NO Too many simultaneous connections".into())
+}
+
+fn unavailable() -> Error {
+    Error::Busy {
+        reason: "NO [UNAVAILABLE] try later".into(),
+        wait: None,
+    }
+}
+
 #[tokio::test]
-async fn watcher_turned_away_for_too_many_connections_waits_and_opens_fewer() {
-    let mut pacing = Pacing::default();
-    let too_many = Error::TooManyConnections("NO Too many simultaneous connections".into());
-    let (_, pauses) = watch_refused(&[too_many.clone(), too_many], &mut pacing).await;
+async fn watcher_turned_away_for_too_many_connections_waits_like_for_a_busy_server() {
+    let failures = [too_many_connections(), too_many_connections()];
+    let (_, pauses) = watch_refused(&failures, &mut Pacing::default()).await;
     assert!(jittered(&pauses, &[MINUTE, 2 * MINUTE]), "{pauses:?}");
-    assert_eq!(pacing.connections(), 3);
 }
 
 #[tokio::test]
@@ -745,6 +750,31 @@ async fn refused_password_is_tried_again_after_five_minutes_then_ten() {
             .zip(bases)
             .all(|(pause, base)| (base - SECOND..=base.mul_f64(1.25)).contains(pause));
     assert!(started_late_by_at_most_a_second, "{pauses:?}");
+}
+
+#[tokio::test]
+async fn a_sign_in_that_works_starts_refused_passwords_over() {
+    let mut pacing = Pacing::default();
+    watch_refused(&[], &mut pacing).await;
+    let server = server();
+    server.fail_next("list_mailboxes", Error::Network("reset".into()));
+    let mut store = open().store;
+    let mut attempts = 0;
+    let connect = || {
+        attempts += 1;
+        connection(server.clone(), attempts, 1)
+    };
+    let mut pauses = Vec::new();
+    let sleep = |pause| {
+        pauses.push(pause);
+        ready(())
+    };
+    watch_inbox(connect, sleep, pending, &mut pacing, &mut store, ACCOUNT, drop).await;
+    let left = pacing.wait(Instant::now(), Check::Background);
+    assert!(
+        pauses.len() == 2 && jittered(&pauses[1..], &[SECOND]) && left <= Some(5 * MINUTE.mul_f64(1.25)),
+        "{pauses:?} {left:?}"
+    );
 }
 
 #[tokio::test]
@@ -784,13 +814,20 @@ async fn woken_during_the_first_pause(failures: &[Error], pacing: &mut Pacing) -
 }
 
 #[tokio::test]
-async fn woken_watcher_skips_the_backoff_of_a_busy_server() {
-    let busy = Error::Busy {
-        reason: "NO [UNAVAILABLE] try later".into(),
-        wait: None,
-    };
-    let pauses = woken_during_the_first_pause(&[busy], &mut Pacing::default()).await;
-    assert!(jittered(&pauses, &[MINUTE]), "{pauses:?}");
+async fn woken_watcher_skips_a_network_backoff() {
+    let lost = Error::Network("connection refused".into());
+    let pauses = woken_during_the_first_pause(&[lost], &mut Pacing::default()).await;
+    assert!(jittered(&pauses, &[SECOND]), "{pauses:?}");
+}
+
+#[tokio::test]
+async fn woken_watcher_still_leaves_a_busy_server_alone() {
+    let mut waited_out = Vec::new();
+    for refusal in [unavailable(), too_many_connections()] {
+        let pauses = woken_during_the_first_pause(&[refusal], &mut Pacing::default()).await;
+        waited_out.push(pauses.len() == 2 && (pauses[0] - SECOND..=pauses[0]).contains(&pauses[1]));
+    }
+    assert_eq!(waited_out, [true; 2]);
 }
 
 #[tokio::test]

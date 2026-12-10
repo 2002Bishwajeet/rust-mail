@@ -541,12 +541,22 @@ fn refused(err: &ImapClientError) -> bool {
     err.status().is_some_and(|status| status.kind == StatusKind::No)
 }
 
+fn code(err: &ImapClientError) -> Option<String> {
+    let code = err.status()?.code_bytes()?;
+    Some(String::from_utf8_lossy(&code).into_owned())
+}
+
+/// The server's reply with its response code in front, so that the code can be read.
+fn described(err: &ImapClientError) -> String {
+    match code(err) {
+        Some(code) => format!("[{code}] {err}"),
+        None => err.to_string(),
+    }
+}
+
 /// Only a refusal that doesn't ask us to come back later blames the password (RFC 5530 §3).
 fn sign_in_error(err: ImapClientError) -> Error {
-    let text = match err.status().and_then(|status| status.code_bytes()) {
-        Some(code) => format!("[{}] {err}", String::from_utf8_lossy(&code)),
-        None => err.to_string(),
-    };
+    let text = described(&err);
     match engine::server_busy(&text) {
         Some(busy) => busy,
         None if refused(&err) => Error::Auth(text),
@@ -555,13 +565,27 @@ fn sign_in_error(err: ImapClientError) -> Error {
 }
 
 fn select_error(err: ImapClientError, mailbox: &str) -> Error {
-    match refused(&err) {
-        true => Error::NotFound(format!("{mailbox}: {err}")),
-        false => error(err),
+    let refused = refused(&err);
+    match error(err) {
+        Error::Protocol(text) if refused => Error::NotFound(format!("{mailbox}: {text}")),
+        other => other,
     }
 }
 
+/// A server reply asking us to come back later. After sign-in, `LIMIT` names a hard limit such
+/// as flags per message, not a busy server (RFC 5530 §3), so it stays the refusal of one command.
+fn busy(err: &ImapClientError) -> Option<Error> {
+    let replied = err.status().is_some() || err.is_connection_lost();
+    if !replied || code(err).as_deref() == Some("LIMIT") {
+        return None;
+    }
+    engine::server_busy(&described(err))
+}
+
 fn error(err: ImapClientError) -> Error {
+    if let Some(busy) = busy(&err) {
+        return busy;
+    }
     match err.is_connection_lost() {
         true => Error::Network(err.to_string()),
         false => Error::Protocol(err.to_string()),
@@ -766,6 +790,53 @@ mod tests {
         let reply = "* BYE Maximum number of connections from user+IP exceeded\r\n";
         let result = sign_in_refused_with(reply).await;
         assert!(matches!(result, Err(Error::TooManyConnections(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn fetch_throttled_by_gmail_asks_to_come_back_later() {
+        let reply = "TAG NO [ALERT] Account exceeded command or bandwidth limits. (Failure)\r\n";
+        let mut session = scripted(&[SELECTED, reply]).await;
+        session.select("INBOX").await.unwrap();
+        let result = session.fetch_summaries(range(1, 2)).await;
+        assert!(
+            matches!(result, Err(Error::Busy { wait: None, .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn select_refused_as_unavailable_asks_to_come_back_later() {
+        let mut session = scripted(&["TAG NO [UNAVAILABLE] backend offline\r\n"]).await;
+        let result = session.select("INBOX").await;
+        assert!(
+            matches!(result, Err(Error::Busy { wait: None, .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn select_refused_otherwise_is_not_found() {
+        let mut session = scripted(&["TAG NO [NONEXISTENT] no such mailbox\r\n"]).await;
+        let result = session.select("Gone").await;
+        assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn fetch_cut_off_for_too_many_connections_is_not_a_lost_network() {
+        let reply = "* BYE Too many simultaneous connections\r\n";
+        let mut session = scripted(&[SELECTED, reply]).await;
+        session.select("INBOX").await.unwrap();
+        let result = session.fetch_summaries(range(1, 2)).await;
+        assert!(matches!(result, Err(Error::TooManyConnections(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn fetch_over_a_limit_is_refused_not_busy() {
+        let reply = "TAG NO [LIMIT] response too large\r\n";
+        let mut session = scripted(&[SELECTED, reply]).await;
+        session.select("INBOX").await.unwrap();
+        let result = session.fetch_summaries(range(1, 2)).await;
+        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
     }
 
     #[tokio::test(start_paused = true)]

@@ -305,8 +305,8 @@ pub async fn fetch_body(
 /// start over once IDLE or a poll has run. Returns only when the server refuses the login, with
 /// [`Pacing::needs_password`] on: retrying a refused password risks a lockout. Called again, it
 /// first waits out the pause `pacing` still holds. A wake during a pause is a manual check
-/// ([`Check::Manual`]): it reconnects at once, unless the server named the wait or refused the
-/// password.
+/// ([`Check::Manual`]): it reconnects at once after a network failure, and otherwise waits out
+/// the rest of the pause.
 pub async fn watch_inbox<S, C, Z, W>(
     mut connect: impl FnMut() -> C,
     mut sleep: impl FnMut(Duration) -> Z,
@@ -328,6 +328,7 @@ where
     loop {
         let error = match connect().await {
             Ok(mut imap) => {
+                pacing.signed_in();
                 let Err(error) = watch(
                     &mut imap,
                     &mut sleep,

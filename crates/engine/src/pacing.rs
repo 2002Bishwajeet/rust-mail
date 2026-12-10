@@ -7,7 +7,6 @@ const BUSY: Backoff = Backoff::new(60, 60 * 60);
 const AUTH: Backoff = Backoff::new(5 * 60, 5 * 60 * 60);
 /// Longer than any suspension a server names in practice; a larger figure is a server bug.
 const LONGEST_NAMED_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
-const MAX_CONNECTIONS: u8 = 5;
 
 /// When an account may next talk to a server, so that failures never hammer the server or get
 /// the account locked. Keep one per account and server (IMAP, POP3 or SMTP), report every
@@ -19,12 +18,11 @@ const MAX_CONNECTIONS: u8 = 5;
 /// - a busy server that names no wait, and too many connections: 1 min to 1 h;
 /// - a refused password: 5 min to 5 h, and [`Pacing::needs_password`] turns on;
 /// - a wait the server names: that wait, plus up to a tenth.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Pacing {
     failures: [u32; 3],
     hold: Option<Hold>,
     needs_password: bool,
-    connections: u8,
 }
 
 /// Who wants to talk to the server.
@@ -32,8 +30,9 @@ pub struct Pacing {
 pub enum Check {
     /// Sync on its own: waits out every pause.
     Background,
-    /// The user asked to check now: skips a backoff, but not a wait the server named or the
-    /// pause after a refused password.
+    /// The user asked to check now, or queued an action: skips the pause after a network
+    /// failure, but not one the server asked for (busy, too many connections, a named wait) or
+    /// the pause after a refused password.
     Manual,
 }
 
@@ -47,7 +46,7 @@ enum Class {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Hold {
     until: Instant,
-    binds_manual: bool,
+    class: Class,
 }
 
 struct Backoff {
@@ -68,17 +67,6 @@ impl Backoff {
     }
 }
 
-impl Default for Pacing {
-    fn default() -> Self {
-        Self {
-            failures: [0; 3],
-            hold: None,
-            needs_password: false,
-            connections: MAX_CONNECTIONS,
-        }
-    }
-}
-
 impl Pacing {
     /// Records that talking to the server failed with `error` at `now`, and returns how long
     /// the account must now wait.
@@ -94,38 +82,38 @@ impl Pacing {
             Error::Busy { wait: Some(wait), .. } => spread((*wait).min(LONGEST_NAMED_WAIT), 0.1),
             _ => spread(backoff.after(failures), 0.25),
         };
-        if let Error::TooManyConnections(_) = error {
-            self.connections = self.connections.saturating_sub(1).max(1);
-        }
         self.needs_password |= class == Class::Auth;
-        let binds_manual = matches!(error, Error::Auth(_) | Error::Busy { wait: Some(_), .. });
         self.hold = Some(Hold {
             until: now + pause,
-            binds_manual,
+            class,
         });
         pause
     }
 
-    /// Records that the server was reached and served a request: pauses start over.
-    pub fn succeeded(&mut self) {
-        *self = Self {
-            connections: self.connections,
-            ..Self::default()
-        };
+    /// Records that the server accepted the password: the password prompt goes and refusals
+    /// start over.
+    pub fn signed_in(&mut self) {
+        self.failures[Class::Auth as usize] = 0;
+        self.needs_password = false;
     }
 
-    /// Records that the user entered a new password: the next sign-in may go at once.
+    /// Records that the server was reached and served a request: pauses start over.
+    pub fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Records that the user entered a new password: the next sign-in may go at once, unless
+    /// the server asked to be left alone.
     pub fn password_changed(&mut self) {
-        if self.needs_password {
-            self.succeeded();
-        }
+        self.signed_in();
+        self.hold = self.hold.filter(|hold| hold.class != Class::Auth);
     }
 
     /// How long a `check` must still wait at `now`; `None` when it may talk to the server.
     pub fn wait(&self, now: Instant, check: Check) -> Option<Duration> {
         let hold = self
             .hold
-            .filter(|h| check == Check::Background || h.binds_manual)?;
+            .filter(|h| check == Check::Background || h.class != Class::Network)?;
         hold.until
             .checked_duration_since(now)
             .filter(|left| !left.is_zero())
@@ -134,12 +122,6 @@ impl Pacing {
     /// The server refused the password: ask the user to enter it again.
     pub fn needs_password(&self) -> bool {
         self.needs_password
-    }
-
-    /// How many connections the account may hold open to the server at once: 5, one fewer after
-    /// each refusal for too many connections, and never fewer than 1.
-    pub fn connections(&self) -> u8 {
-        self.connections
     }
 }
 
@@ -150,8 +132,8 @@ fn spread(pause: Duration, at_most: f64) -> Duration {
 /// Reads a server's refusal as a request to come back later, when it is one: an RFC 5530
 /// `UNAVAILABLE`, `LIMIT` or `INUSE` code, an RFC 2449/3206 POP3 `IN-USE`, `LOGIN-DELAY` or
 /// `SYS/TEMP` code, a connection limit in words, Gmail's "exceeded command or bandwidth limits",
-/// or Exchange's "Suggested Backoff Time: N milliseconds". Protocol crates call it on a refused sign-in before deciding the password
-/// was wrong.
+/// or Exchange's "Suggested Backoff Time: N milliseconds". Protocol crates call it on a server's
+/// refusal or goodbye, and on a refused sign-in before deciding the password was wrong.
 pub fn server_busy(reply: &str) -> Option<Error> {
     const CONNECTION_LIMITS: [&str; 5] = [
         "too many connections",
@@ -287,19 +269,6 @@ mod tests {
     }
 
     #[test]
-    fn too_many_connections_takes_one_connection_away_down_to_one() {
-        let mut pacing = Pacing::default();
-        let mut budgets = vec![pacing.connections()];
-        for _ in 0..5 {
-            pacing.failed(&too_many(), Instant::now());
-            budgets.push(pacing.connections());
-        }
-        pacing.succeeded();
-        budgets.push(pacing.connections());
-        assert_eq!(budgets, [5, 4, 3, 2, 1, 1, 1]);
-    }
-
-    #[test]
     fn jitter_keeps_accounts_from_retrying_together() {
         let firsts: Vec<Duration> = (0..20).map(|_| pauses(&network(), 1)[0]).collect();
         assert!(firsts.iter().any(|pause| *pause != firsts[0]), "{firsts:?}");
@@ -364,12 +333,23 @@ mod tests {
     }
 
     #[test]
-    fn a_manual_check_skips_a_backoff() {
+    fn a_manual_check_skips_a_network_backoff() {
         let mut pacing = Pacing::default();
         let now = Instant::now();
-        pacing.failed(&network(), now);
         pacing.failed(&busy(None), now);
+        pacing.failed(&network(), now);
         assert_eq!(pacing.wait(now, Check::Manual), None);
+    }
+
+    #[test]
+    fn a_manual_check_leaves_a_busy_server_alone() {
+        let waits = [busy(None), too_many()].map(|error| {
+            let mut pacing = Pacing::default();
+            let now = Instant::now();
+            let pause = pacing.failed(&error, now);
+            pacing.wait(now, Check::Manual) == Some(pause)
+        });
+        assert_eq!(waits, [true; 2]);
     }
 
     #[test]
@@ -397,6 +377,30 @@ mod tests {
         assert_eq!(
             (pacing.wait(now, Check::Background), pacing.needs_password()),
             (None, false)
+        );
+    }
+
+    #[test]
+    fn signing_in_clears_the_password_prompt_and_its_backoff() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        pacing.failed(&auth(), now);
+        pacing.signed_in();
+        let prompt = pacing.needs_password();
+        let pause = pacing.failed(&auth(), now);
+        assert!(!prompt && within(&[pause], &[5 * MINUTE], 0.25), "{pause:?}");
+    }
+
+    #[test]
+    fn a_new_password_after_a_refusal_does_not_cut_a_named_wait_short() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        pacing.failed(&auth(), now);
+        let pause = pacing.failed(&busy(Some(30 * MINUTE)), now);
+        pacing.password_changed();
+        assert_eq!(
+            (pacing.wait(now, Check::Background), pacing.needs_password()),
+            (Some(pause), false)
         );
     }
 
