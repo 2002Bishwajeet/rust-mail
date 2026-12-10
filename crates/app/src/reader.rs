@@ -33,12 +33,16 @@ pub enum BodyView {
     Simplified,
 }
 
-/// What a page was rendered for; a page for anything else is redone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Viewport {
+    width: f32,
+    scale: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Target {
     uid: u64,
-    width: f32,
-    scale: f32,
+    viewport: Viewport,
     remote: Remote,
 }
 
@@ -61,14 +65,11 @@ pub struct Reader {
     message: Option<Message>,
     view: BodyView,
     remote: Remote,
-    /// The body's width and the window's scale factor, as last laid out.
-    viewport: Option<(f32, f32)>,
+    viewport: Option<Viewport>,
     page: Option<Page>,
-    /// Why Blitz couldn't show the message.
-    failure: Option<String>,
+    failure: Option<mail_render::Error>,
     markdown: Option<SharedString>,
-    /// At most one render runs; when it ends, the next one starts if the target moved on.
-    rendering: bool,
+    render_in_flight: Option<Target>,
     _render: Option<Task<()>>,
 }
 
@@ -82,7 +83,7 @@ impl Reader {
             page: None,
             failure: None,
             markdown: None,
-            rendering: false,
+            render_in_flight: None,
             _render: None,
         }
     }
@@ -137,14 +138,21 @@ impl Reader {
         self.message.as_ref()?.html.clone()
     }
 
-    fn set_viewport(&mut self, viewport: (f32, f32), cx: &mut Context<Self>) {
+    fn target(&self) -> Option<Target> {
+        Some(Target {
+            uid: self.uid()?,
+            viewport: self.viewport?,
+            remote: self.remote,
+        })
+    }
+
+    fn set_viewport(&mut self, viewport: Viewport, cx: &mut Context<Self>) {
         if self.viewport != Some(viewport) {
             self.viewport = Some(viewport);
             self.update_body(cx);
         }
     }
 
-    /// Starts what the body needs now: its Markdown, or a page for the current target.
     fn update_body(&mut self, cx: &mut Context<Self>) {
         cx.notify();
         let Some(html) = self.html() else {
@@ -156,19 +164,17 @@ impl Reader {
             }
             return;
         }
-        let (Some(uid), Some((width, scale))) = (self.uid(), self.viewport) else {
+        let Some(target) = self.target() else {
             return;
         };
-        let target = Target {
-            uid,
-            width,
-            scale,
-            remote: self.remote,
-        };
-        if self.rendering || self.page.as_ref().is_some_and(|page| page.target == target) {
+        let page_is_current = self.page.as_ref().is_some_and(|page| page.target == target);
+        let rendering_this_message = self
+            .render_in_flight
+            .is_some_and(|rendering| rendering.uid == target.uid);
+        if page_is_current || rendering_this_message {
             return;
         }
-        self.rendering = true;
+        self.render_in_flight = Some(target);
         let render = cx
             .background_executor()
             .spawn(async move { render_page(&html, target) });
@@ -179,14 +185,17 @@ impl Reader {
     }
 
     fn rendered(&mut self, target: Target, page: Result<Page, mail_render::Error>, cx: &mut Context<Self>) {
-        self.rendering = false;
-        if self.uid() == Some(target.uid) {
+        self.render_in_flight = None;
+        let shows_this_content = self
+            .target()
+            .is_some_and(|now| (now.uid, now.remote) == (target.uid, target.remote));
+        if shows_this_content {
             match page {
                 Ok(page) => {
                     self.drop_page(cx);
                     self.page = Some(page);
                 }
-                Err(error) => self.failure = Some(error.to_string()),
+                Err(error) => self.failure = Some(error),
             }
         }
         self.update_body(cx);
@@ -229,7 +238,7 @@ impl Reader {
                                 .tooltip_with_action(
                                     "Show the message as simplified text",
                                     &ToggleSimplified,
-                                    Some(crate::inbox::KEY_CONTEXT),
+                                    Some(crate::inbox::WINDOW_KEY_CONTEXT),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_simplified(cx))),
                         )
@@ -265,7 +274,11 @@ impl Reader {
                         .ghost()
                         .small()
                         .label(action)
-                        .tooltip_with_action(action, &ToggleRemoteContent, Some(crate::inbox::KEY_CONTEXT))
+                        .tooltip_with_action(
+                            action,
+                            &ToggleRemoteContent,
+                            Some(crate::inbox::WINDOW_KEY_CONTEXT),
+                        )
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_remote_content(cx))),
                 ),
         )
@@ -329,7 +342,10 @@ impl Render for Reader {
         let viewport = self.viewport;
         let width_probe = canvas(
             move |bounds, window, cx| {
-                let measured = (f32::from(bounds.size.width).floor(), window.scale_factor());
+                let measured = Viewport {
+                    width: f32::from(bounds.size.width).floor(),
+                    scale: window.scale_factor(),
+                };
                 if viewport != Some(measured) {
                     cx.defer(move |cx| {
                         reader
@@ -372,7 +388,6 @@ impl Render for Reader {
     }
 }
 
-/// The page's bands stacked top to bottom, with a hotspot over each line of each link.
 fn render_page_element(page: &Page, cx: &App) -> impl IntoElement {
     let hotspots = page
         .links
@@ -419,15 +434,15 @@ fn render_page_element(page: &Page, cx: &App) -> impl IntoElement {
         .children(hotspots)
 }
 
-/// Runs on a background thread: Blitz is CPU-bound and may wait on the network.
 fn render_page(html: &SanitizedHtml, target: Target) -> Result<Page, mail_render::Error> {
-    let page = mail_render::render(html, target.width, target.scale, target.remote)?;
+    let Viewport { width, scale } = target.viewport;
+    let page = mail_render::render(html, width, scale, target.remote)?;
     let mut top = 0.;
     let bands = page
         .bands
         .into_iter()
         .map(|band| {
-            let height = band.height as f32 / target.scale;
+            let height = band.height as f32 / scale;
             let image = render_image(band)?;
             let band = Band { image, top, height };
             top += height;
@@ -456,22 +471,52 @@ fn render_image(band: mail_render::Band) -> Option<Arc<RenderImage>> {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
     use super::*;
     use crate::messages::newsletters;
+
+    const VIEWPORT: Viewport = Viewport {
+        width: 600.,
+        scale: 1.,
+    };
+
+    /// Answers every request with 404 on a local port; returns its URL and the requests seen.
+    fn missing_image_server() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/pixel.png", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+        });
+        (url, requests)
+    }
+
+    fn shown(cx: &mut TestAppContext, reader: &Entity<Reader>) -> Option<Target> {
+        cx.update(|cx| reader.read(cx).page.as_ref().map(|page| page.target))
+    }
 
     #[gpui_kit::test]
     async fn a_failed_render_falls_back_to_the_simplified_text(cx: &mut TestAppContext) {
         let reader = cx.new(|cx| {
             let mut reader = Reader::new();
             reader.show(newsletters(1).into_iter().next(), cx);
+            reader.viewport = Some(VIEWPORT);
             reader
         });
         let target = Target {
             uid: 1,
-            width: 600.,
-            scale: 1.,
+            viewport: VIEWPORT,
             remote: Remote::Blocked,
         };
         reader.update(cx, |reader, cx| {
@@ -482,6 +527,77 @@ mod tests {
         assert!(
             !page && markdown.is_some_and(|markdown| markdown.contains("This week in Rust mail clients")),
             "{page}"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn the_next_message_renders_without_waiting_for_the_last(cx: &mut TestAppContext) {
+        let mut messages = newsletters(1).into_iter();
+        let reader = cx.new(|_| Reader::new());
+        reader.update(cx, |reader, cx| {
+            reader.show(messages.next(), cx);
+            reader.set_viewport(VIEWPORT, cx);
+            reader.show(messages.next(), cx);
+        });
+        let rendering = cx.update(|cx| reader.read(cx).render_in_flight.map(|target| target.uid));
+        cx.run_until_parked();
+        assert_eq!(
+            (rendering, shown(cx, &reader).map(|target| target.uid)),
+            (Some(2), Some(2))
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn a_page_with_remote_content_is_not_shown_once_it_is_blocked(cx: &mut TestAppContext) {
+        let reader = cx.new(|cx| {
+            let mut reader = Reader::new();
+            reader.show(newsletters(1).into_iter().next(), cx);
+            reader.viewport = Some(VIEWPORT);
+            reader
+        });
+        let target = Target {
+            uid: 1,
+            viewport: VIEWPORT,
+            remote: Remote::Allowed,
+        };
+        let page = Page {
+            target,
+            width: VIEWPORT.width,
+            height: 1.,
+            bands: Vec::new(),
+            links: Vec::new(),
+        };
+        reader.update(cx, |reader, cx| reader.rendered(target, Ok(page), cx));
+        assert_eq!(shown(cx, &reader), None);
+    }
+
+    #[gpui_kit::test]
+    async fn loading_remote_content_renders_the_page_again_with_it(cx: &mut TestAppContext) {
+        let (url, requests) = missing_image_server();
+        let mut message = newsletters(1).into_iter().next().unwrap();
+        message.html = Some(Arc::new(SanitizedHtml {
+            html: r#"<img src="remote:0" width="40" height="40">"#.to_owned(),
+            remote_resources: vec![url],
+        }));
+        let reader = cx.new(|_| Reader::new());
+        reader.update(cx, |reader, cx| {
+            reader.show(Some(message), cx);
+            reader.set_viewport(VIEWPORT, cx);
+        });
+        cx.run_until_parked();
+        let blocked = (
+            shown(cx, &reader).map(|target| target.remote),
+            requests.load(Ordering::SeqCst),
+        );
+        reader.update(cx, |reader, cx| reader.toggle_remote_content(cx));
+        cx.run_until_parked();
+        let allowed = (
+            shown(cx, &reader).map(|target| target.remote),
+            requests.load(Ordering::SeqCst),
+        );
+        assert_eq!(
+            (blocked, allowed),
+            ((Some(Remote::Blocked), 0), (Some(Remote::Allowed), 1))
         );
     }
 }

@@ -14,16 +14,15 @@ use crate::reader::{Reader, ToggleRemoteContent, ToggleSimplified};
 
 const MESSAGE_COUNT: usize = 10_000;
 const LIST_KEY_CONTEXT: &str = "MessageList";
-/// The whole window, where the reader's keys work.
-pub(crate) const KEY_CONTEXT: &str = "Inbox";
+pub(crate) const WINDOW_KEY_CONTEXT: &str = "Inbox";
 
 /// Binds the message list's and the reader's keys. Call once after `gpui_kit::init`.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("j", SelectDown, Some(LIST_KEY_CONTEXT)),
         KeyBinding::new("k", SelectUp, Some(LIST_KEY_CONTEXT)),
-        KeyBinding::new("i", ToggleRemoteContent, Some(KEY_CONTEXT)),
-        KeyBinding::new("v", ToggleSimplified, Some(KEY_CONTEXT)),
+        KeyBinding::new("i", ToggleRemoteContent, Some(WINDOW_KEY_CONTEXT)),
+        KeyBinding::new("v", ToggleSimplified, Some(WINDOW_KEY_CONTEXT)),
     ]);
 }
 
@@ -111,7 +110,7 @@ impl Inbox {
 impl Render for Inbox {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
-            .key_context(KEY_CONTEXT)
+            .key_context(WINDOW_KEY_CONTEXT)
             .on_action(cx.listener(|this, _: &ToggleRemoteContent, _, cx| {
                 this.reader
                     .update(cx, |reader, cx| reader.toggle_remote_content(cx));

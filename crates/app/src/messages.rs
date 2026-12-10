@@ -73,7 +73,6 @@ pub struct Message {
     pub(crate) subject: SharedString,
     pub(crate) unread: bool,
     minutes_ago: u32,
-    /// The sanitised HTML body; the fake messages have none.
     pub(crate) html: Option<Arc<SanitizedHtml>>,
 }
 

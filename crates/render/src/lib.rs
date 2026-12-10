@@ -130,8 +130,11 @@ impl std::error::Error for Error {}
 /// logical one. Blocking and CPU-bound, and with [`Remote::Allowed`] it waits on the network:
 /// call it off the UI thread.
 pub fn render(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> Result<Page, Error> {
-    std::panic::catch_unwind(AssertUnwindSafe(|| render_page(html, width, scale, remote)))
-        .map_err(|panic| Error(panic_message(panic.as_ref())))
+    catch(|| render_page(html, width, scale, remote))
+}
+
+fn catch<T>(f: impl FnOnce() -> T) -> Result<T, Error> {
+    std::panic::catch_unwind(AssertUnwindSafe(f)).map_err(|panic| Error(panic_message(panic.as_ref())))
 }
 
 fn render_page(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> Page {
@@ -449,6 +452,6 @@ mod tests {
 
     #[test]
     fn panics_become_errors() {
-        assert_eq!(panic_message(&"boom"), "boom");
+        assert_eq!(catch::<()>(|| panic!("boom")), Err(Error("boom".to_owned())));
     }
 }

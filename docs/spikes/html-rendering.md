@@ -104,7 +104,7 @@ To check that switching messages frees the old page, the headless driver went th
   - `resolve_at_time_origin`;
   - `paint_scene` into an `anyrender` scene, with `set_viewport_scroll` to pick each band;
   - `query_selector_all("a[href]")` with `node_client_rects` for the links.
-- **Remote content.** Blocking is free: the sanitiser rewrites every remote URL to `remote:N`, and Blitz gets no net provider. With remote content allowed, `RemoteNet` maps `remote:N` back to the URL and fetches it with `ureq` on a thread, with an 8 s timeout and a 10 MB limit per resource. Blitz is re-resolved until nothing is in flight or 10 s have passed. A unit test serves a PNG from a local socket and checks the pixel is painted. Another checks that nothing is requested while blocked.
+- **Remote content.** Blocking is free: the sanitiser rewrites every remote URL to `remote:N`, and Blitz gets no net provider. With remote content allowed, `RemoteNet` maps `remote:N` back to the URL (`//host` becomes `https://host`) and fetches it with `ureq`, with an 8 s timeout and a 10 MB limit per resource. Four worker threads share the queue, and fetches still waiting when the page is painted are dropped. Blitz is re-resolved until nothing is in flight or 10 s have passed. Unit tests serve a PNG from a local socket: the pixel is painted, nothing is requested while blocked, no more than four requests are open at once, and waiting fetches are dropped with the page.
 - **Fonts.** Blitz uses system fonts through fontique and renders real bold and italic. GPUI's chrome doesn't, because of the variable-font issue from #11.
 - **Links, scroll and the fallback are tested in the real view.** GPUI UI tests cover:
   - clicking a link opens its URL;
@@ -113,7 +113,7 @@ To check that switching messages frees the old page, the headless driver went th
   - `i` toggles remote content;
   - the next message is blocked again.
 
-  A unit test feeds the reader a failed render and checks it falls back to the Markdown.
+  Reader unit tests check that a failed render falls back to the Markdown, that `i` in the original view renders the page again and fetches its images, that the next message's render doesn't wait for the last one's, and that a page with remote content isn't shown once it is blocked again.
 
 ## What didn't, and the workarounds
 
@@ -134,7 +134,7 @@ To check that switching messages frees the old page, the headless driver went th
 - **Memory for long messages.** Every band is painted up front and kept while the message is open. Aviary paints only the bands near the viewport; that is the next step if long newsletters matter. Pages are capped at 30,000 px.
 - **Dark theme.** Messages are shown on white paper. A message without its own background sits flush against the paper's edge. Adapting colours, as Aviary does, is a design decision for later.
 - **Narrow windows.** DESIGN.md says the reader replaces the list below ~1000 px. That isn't built yet (#11), which is why the 900×700 shots have a 213 px pane.
-- **Remote fetches use a thread per resource.** That is fine for a handful of images. A newsletter with hundreds would want a small pool. Fetched resources aren't kept either: every render with remote content allowed fetches them again, including the one after a resize. They should be cached per message while it is open.
+- **Fetched resources aren't kept.** Every render with remote content allowed fetches them again, including the one after a resize. They should be cached per message while it is open.
 - **The Markdown fallback flattens data tables** into a paragraph per cell. Joining a row's cells into one line, or emitting GFM tables for small non-layout tables, would read better.
 - Previews and search text should come from `to_markdown` (or `mail_mime::html_to_text`), never from Blitz.
 
