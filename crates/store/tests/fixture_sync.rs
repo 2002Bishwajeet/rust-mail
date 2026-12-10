@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{key, open};
 use engine::{
@@ -651,6 +651,40 @@ fn multiappend(account: &Account, messages: impl Iterator<Item = Vec<u8>>) {
     conn.write(&command).unwrap();
     let status = reply(&mut conn, "b ");
     assert!(status.starts_with("OK"), "{status}");
+}
+
+#[tokio::test]
+async fn inbox_mail_arrives_within_5_s_during_a_10000_message_first_sync() {
+    const HISTORY: usize = 10_000;
+    if !fresh_fixture() {
+        return;
+    }
+    multiappend(&BOB, (0..HISTORY).map(message));
+    let mut store = open().store;
+    let mut backfilled = 0;
+    let mut waited = Duration::MAX;
+    watching(BOB, &mut store, async |events, _| {
+        let progress = |e: &SyncEvent| matches!(e, SyncEvent::Progress { .. });
+        wait_for(events, progress).await;
+        let mut writer = login(BOB).await.unwrap();
+        writer
+            .append("INBOX", &message(HISTORY), &Flags::default())
+            .await
+            .unwrap();
+        let delivered = Instant::now();
+        while let SyncEvent::Progress {
+            done, total: HISTORY, ..
+        } = wait_for(events, progress).await
+        {
+            backfilled = done;
+        }
+        waited = delivered.elapsed();
+    })
+    .await;
+    assert!(
+        waited < Duration::from_secs(5) && backfilled < HISTORY,
+        "new mail took {waited:?}, after {backfilled} of {HISTORY} history messages"
+    );
 }
 
 #[tokio::test]

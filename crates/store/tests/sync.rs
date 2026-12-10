@@ -946,6 +946,113 @@ async fn watcher_replays_a_move_queued_while_it_watches() {
     );
 }
 
+fn progress(mailbox: &str, done: usize, total: usize) -> SyncEvent {
+    SyncEvent::Progress {
+        mailbox: mailbox.into(),
+        done,
+        total,
+    }
+}
+
+/// Runs the watcher on one connection until it first waits on the Inbox with history done.
+async fn watch_until_idle(server: &FakeServer, store: &mut Store, mut on_event: impl FnMut(SyncEvent)) {
+    let mut attempts = 0;
+    let connect = || {
+        attempts += 1;
+        connection(server.clone(), attempts, 1)
+    };
+    let on_event = |event: SyncEvent| {
+        if event == SyncEvent::Watching {
+            server.fail_next("idle", Error::Network("connection reset".into()));
+        }
+        on_event(event);
+    };
+    watch_inbox(connect, |_| ready(()), pending, store, ACCOUNT, on_event).await;
+}
+
+#[tokio::test]
+async fn watcher_stores_new_inbox_mail_before_the_next_history_batch() {
+    let server = server();
+    deliver(&server, "INBOX", 1..=1000);
+    let mut store = open().store;
+    let mut events = Vec::new();
+    watch_until_idle(&server, &mut store, |event| {
+        if event == progress("INBOX", 200, 1000) {
+            deliver(&server, "INBOX", [1001]);
+        }
+        events.push(event);
+    })
+    .await;
+    assert_eq!(
+        events[..3],
+        [
+            progress("INBOX", 200, 1000),
+            progress("INBOX", 1, 1),
+            progress("INBOX", 400, 1000)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn watcher_fetches_history_newest_first_in_batches_inbox_first() {
+    let server = server();
+    deliver(&server, "Archive", 1..=2);
+    deliver(&server, "INBOX", 3..=452);
+    let mut store = open().store;
+    watch_until_idle(&server, &mut store, drop).await;
+    let range = |first, last| UidRange::new(uid(first), uid(last)).unwrap();
+    assert_eq!(
+        server.take_fetched(),
+        [range(251, 450), range(51, 250), range(1, 50), range(1, 2)]
+    );
+}
+
+#[tokio::test]
+async fn watcher_resumes_history_left_by_an_earlier_connection() {
+    let server = server();
+    deliver(&server, "INBOX", 1..=450);
+    let mut store = open().store;
+    let interrupt = |_| server.fail_next("fetch_summaries", Error::Network("reset".into()));
+    let interrupted = sync_account(&mut session(&server).await, &mut store, ACCOUNT, interrupt).await;
+    assert!(interrupted.is_err());
+    watch_until_idle(&server, &mut store, drop).await;
+    assert_eq!(uids(&store, "INBOX"), (1..=450).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn watcher_restarts_history_of_a_mailbox_renumbered_while_it_backfills() {
+    let server = server();
+    deliver(&server, "INBOX", 1..=450);
+    let mut writer = session(&server).await;
+    writer.select("INBOX").await.unwrap();
+    let deleted = Flags {
+        deleted: true,
+        ..Flags::default()
+    };
+    writer
+        .store_flags(&[uid(1)], StoreMode::Add, &deleted)
+        .await
+        .unwrap();
+    writer.expunge(&[uid(1)]).await.unwrap();
+    let mut store = open().store;
+    let mut renumbered = false;
+    watch_until_idle(&server, &mut store, |event| {
+        if !renumbered && matches!(event, SyncEvent::Progress { .. }) {
+            server.change_uid_validity("INBOX").unwrap();
+            renumbered = true;
+        }
+    })
+    .await;
+    let subjects: Vec<String> = [1, 449]
+        .into_iter()
+        .map(|n| at(&store, "INBOX", n).envelope.subject.unwrap())
+        .collect();
+    assert_eq!(
+        (uids(&store, "INBOX").len(), subjects),
+        (449, vec!["Message 2".into(), "Message 450".into()])
+    );
+}
+
 #[tokio::test]
 async fn woken_watcher_replays_without_waiting_for_the_next_poll() {
     let server = server();

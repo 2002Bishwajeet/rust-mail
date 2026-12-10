@@ -218,6 +218,23 @@ impl Store {
         Ok(uids)
     }
 
+    pub(crate) fn history_below(&self, mailbox: MailboxId) -> Result<Option<Uid>> {
+        let below: Option<u32> = self.conn.query_row(
+            "SELECT history_below FROM mailboxes WHERE id = ?1",
+            [mailbox.0],
+            |row| row.get(0),
+        )?;
+        Ok(below.and_then(Uid::new))
+    }
+
+    pub(crate) fn set_history_below(&mut self, mailbox: MailboxId, below: Option<Uid>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE mailboxes SET history_below = ?2 WHERE id = ?1",
+            params![mailbox.0, below.map(Uid::get)],
+        )?;
+        Ok(())
+    }
+
     /// Sets the flags of the stored copies among `updates`, with the flag changes still queued
     /// for them made again on top; other UIDs are skipped.
     pub fn update_flags(&mut self, mailbox: MailboxId, updates: &[FlagUpdate]) -> Result<()> {
