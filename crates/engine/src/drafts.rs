@@ -58,8 +58,6 @@ pub async fn save_draft(
     })
 }
 
-const HEADER_PEEK: u32 = 8192;
-
 /// A retry's earlier try is among the newest messages, so a big Drafts mailbox isn't scanned.
 const RETRY_SCAN: usize = 20;
 
@@ -71,30 +69,31 @@ fn newer_than(uid_validity: UidValidity, replaces: &[SavedDraft]) -> Option<Uid>
         .max()
 }
 
-/// The UID in the selected Drafts mailbox of a message with the Message-ID of `message`: an
+/// The UID in the selected Drafts mailbox of a message identical to `message`: an
 /// earlier try of this save that appended before its connection or the app died. Only UIDs above
 /// `newer_than` are looked at, as such a try is newer than every version it replaces. `None`
-/// when `message` has no Message-ID.
+/// when `message` has no Message-ID. A different body under the same Message-ID is a new version.
 async fn already_saved(
     imap: &mut impl ImapSession,
     message: &[u8],
     newer_than: Option<Uid>,
 ) -> Result<Option<Uid>> {
-    let Some(id) = message_id(message) else {
+    if message_id(message).is_none() {
         return Ok(None);
-    };
+    }
+    let length = u32::try_from(message.len() + 1).unwrap_or(u32::MAX);
     let uids = imap.list_uids().await?;
     let start = uids.len().saturating_sub(RETRY_SCAN);
     for &uid in &uids[start..] {
         if newer_than.is_some_and(|known| uid <= known) {
             continue;
         }
-        let head = match imap.fetch_body_chunk(uid, 0, HEADER_PEEK).await {
+        let head = match imap.fetch_body_chunk(uid, 0, length).await {
             Ok(head) => head,
             Err(Error::NotFound(_)) => continue,
             Err(e) => return Err(e),
         };
-        if message_id(&head).as_deref() == Some(id.as_str()) {
+        if head == message {
             return Ok(Some(uid));
         }
     }
@@ -277,6 +276,31 @@ mod tests {
         let first = save_draft(&mut imap, message, &[]).await.unwrap().saved.unwrap();
         let again = save_draft(&mut imap, message, &[]).await.unwrap().saved.unwrap();
         assert_eq!(again, first);
+    }
+
+    #[tokio::test]
+    async fn a_retry_does_not_look_past_the_newest_of_a_big_drafts_mailbox() {
+        let server = server();
+        let mut imap = session(&server).await;
+        let message = b"Message-ID: <a@example.org>\r\n\r\ny";
+        save_draft(&mut imap, message, &[]).await.unwrap();
+        for i in 0..RETRY_SCAN {
+            let other = format!("Message-ID: <o{i}@example.org>\r\n\r\nx");
+            save_draft(&mut imap, other.as_bytes(), &[]).await.unwrap();
+        }
+        save_draft(&mut imap, message, &[]).await.unwrap();
+        assert_eq!(drafts(&mut imap).await.len(), RETRY_SCAN + 2);
+    }
+
+    #[tokio::test]
+    async fn a_new_version_reusing_a_message_id_is_still_appended() {
+        let server = server();
+        let mut imap = session(&server).await;
+        let v1 = b"Message-ID: <a@example.org>\r\n\r\nv1";
+        let v2 = b"Message-ID: <a@example.org>\r\n\r\nv2 edited";
+        save_draft(&mut imap, v1, &[]).await.unwrap();
+        let second = save_draft(&mut imap, v2, &[]).await.unwrap().saved.unwrap();
+        assert!(drafts(&mut imap).await.contains(&(second.uid.get(), v2.to_vec())));
     }
 
     #[tokio::test]
