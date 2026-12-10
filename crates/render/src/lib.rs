@@ -79,6 +79,8 @@ pub struct Page {
     pub height: f32,
     /// The page from top to bottom.
     pub bands: Vec<Band>,
+    /// The message runs on past the last band: the page hit its pixel cap.
+    pub truncated: bool,
     /// Links to web pages and mail addresses, in document order.
     pub links: Vec<Link>,
 }
@@ -172,10 +174,11 @@ fn render_page(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> 
     let max_rows = (MAX_PAGE_BYTES / (u64::from(width_px) * 4)) as u32;
     // Newsletters often set `html, body { height: 100% }`, which keeps the root one viewport
     // tall while the content runs on below; the overflow (physical pixels) has the real extent.
-    let height = (root.final_layout().size.height)
+    let full_height = (root.final_layout().size.height)
         .max((root.scrollable_overflow().y1 / f64::from(scale)) as f32)
-        .min(max_rows as f32 / scale)
         .max(1.);
+    let truncated = (full_height * scale).ceil() as u64 > u64::from(max_rows);
+    let height = full_height.min(max_rows as f32 / scale);
     let height_px = ((height * scale).ceil() as u32).min(max_rows);
     let links = links(&doc);
     let bands = (0..height_px)
@@ -186,11 +189,11 @@ fn render_page(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> 
         width,
         height,
         bands,
+        truncated,
         links,
     }
 }
 
-/// Paints rows `top..top + rows` by scrolling the viewport to them: Blitz culls what's outside.
 fn paint_band(doc: &mut HtmlDocument, scale: f32, width: u32, top: u32, rows: u32) -> Band {
     doc.set_viewport_scroll(blitz_dom::Point {
         x: 0.,
@@ -418,6 +421,29 @@ mod tests {
             )
         };
         assert_eq!((cut(1.), cut(2.)), ((true, true), (true, true)));
+    }
+
+    #[test]
+    fn pages_cut_by_the_cap_are_marked_truncated_at_any_scale() {
+        let truncated = |scale: f32| {
+            let long = page(r#"<div style="height:90000px"></div>"#, 300., scale).truncated;
+            let short = page(r#"<div style="height:900px"></div>"#, 300., scale).truncated;
+            (long, short)
+        };
+        assert_eq!((truncated(1.), truncated(2.)), ((true, false), (true, false)));
+    }
+
+    #[test]
+    fn content_wider_than_the_page_is_clipped_not_scrolled() {
+        let page = page(
+            r#"<div style="width:900px;height:20px;background:#ff0000"></div>"#,
+            300.,
+            1.,
+        );
+        assert_eq!(
+            (page.width, page.bands[0].width, pixel(&page, 299, 10)),
+            (300., 300, [255, 0, 0])
+        );
     }
 
     #[test]
