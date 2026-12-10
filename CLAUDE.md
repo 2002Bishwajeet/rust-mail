@@ -30,7 +30,7 @@ The engine never depends on GPUI. The app depends on the engine. The MCP server 
 
 ## Checks
 
-`scripts/gate.sh` is the definition of done. Locally, run `scripts/gate.sh --changed` (only the crates your branch touches); CI on GitHub runs the full gate and the UI checks, and its result is what merges. It runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo nextest run`, `cargo deny check` and the diff guard (no new `#[ignore]`, `todo!()`, `unimplemented!()`, `dbg!`, `allow(clippy::…)` or deleted tests without saying why in the PR). It writes its result to `.harness/gate.json`. CI runs the same script on GitHub-hosted runners, and a PR merges only through `scripts/harness/merge-guard.sh`.
+`scripts/gate.sh` is the definition of done. Locally, run `scripts/gate.sh --changed` (the crates your branch affects); CI on GitHub runs the same selection plus the UI checks when the app is affected, and its result is what merges. It runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo nextest run`, `cargo deny check` and the diff guard (no new `#[ignore]`, `todo!()`, `unimplemented!()`, `dbg!`, `allow(clippy::…)` or deleted tests without saying why in the PR). It writes its result to `.harness/gate.json`. CI runs the same script on GitHub-hosted runners: on PRs only for the crates `scripts/affected.sh` lists (touched crates and their dependents), on `main` for everything. Harness PRs are merged by `scripts/harness/lander.sh` (a timer) once CI is green; agents never wait on CI, they open the PR and move on to the next issue.
 
 Run heavy commands (cargo build/test/clippy) through `scripts/harness/serial.sh <cmd>`: the G14 has 16 GB and parallel cargo builds will OOM it.
 
