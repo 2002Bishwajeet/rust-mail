@@ -148,16 +148,31 @@ fn messages_without_a_date_are_listed_last() {
 }
 
 #[test]
-fn thread_uids_are_the_threads_messages_in_the_mailbox() {
+fn a_threads_messages_in_the_mailbox_come_oldest_first_with_their_copy_there() {
     let mut fixture = open();
     let ids = add(
         &mut fixture,
         &[at(1, "Lunch", 100), at(2, "Other", 150), reply(3, 200, 1)],
     );
+    let sent = fixture
+        .store
+        .save_mailbox(AccountId(1), &mailbox("Sent"))
+        .unwrap();
+    fixture.store.add_messages(sent, &[reply(7, 300, 1)]).unwrap();
     let thread = thread_of(&fixture, ids[0]);
+    let found: Vec<_> = fixture
+        .store
+        .thread_messages(fixture.inbox, thread)
+        .unwrap()
+        .into_iter()
+        .map(|message| (message.id, message.mailbox, message.uid))
+        .collect();
     assert_eq!(
-        fixture.store.thread_uids(fixture.inbox, thread).unwrap(),
-        [uid(1), uid(3)]
+        found,
+        [
+            (ids[0], fixture.inbox, Some(uid(1))),
+            (ids[2], fixture.inbox, Some(uid(3)))
+        ]
     );
 }
 

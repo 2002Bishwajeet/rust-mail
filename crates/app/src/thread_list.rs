@@ -3,7 +3,7 @@
 
 use std::time::SystemTime;
 
-use engine::{MailboxId, ThreadId};
+use engine::{Address, MailboxId, ThreadId};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::list::{ListDelegate, ListItem, ListState};
 use gpui_kit::{App, Context, Entity, IntoElement, Window};
@@ -113,12 +113,17 @@ pub(crate) fn found(message: StoredMessage) -> ThreadRow {
     }
 }
 
-/// The sender's name, or address, with the number of messages in a thread of several.
-pub(crate) fn sender(row: &ThreadRow) -> String {
-    let name = row.from.first().map_or_else(
+/// The first sender's name, or address.
+pub(crate) fn name(from: &[Address]) -> String {
+    from.first().map_or_else(
         || "(no sender)".to_owned(),
         |from| from.name.clone().unwrap_or_else(|| from.email.clone()),
-    );
+    )
+}
+
+/// The sender's name, or address, with the number of messages in a thread of several.
+pub(crate) fn sender(row: &ThreadRow) -> String {
+    let name = name(&row.from);
     match row.count {
         0 | 1 => name,
         count => format!("{name} ({count})"),
@@ -173,7 +178,7 @@ impl ListDelegate for ThreadList {
 
 #[cfg(test)]
 mod tests {
-    use engine::{Address, MessageId};
+    use engine::MessageId;
 
     use super::*;
 

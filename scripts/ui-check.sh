@@ -4,18 +4,18 @@
 # $EVIDENCE_DIR, then the scripts/ui/fixture/*.txt flows against the local mail fixture when podman
 # can start it. Those share one profile, which holds a demo account of 10,000 messages next to the
 # fixture's (a profile of just the demo account without podman). Last it measures the idle RSS of
-# the real window under Xvfb with that profile and its 10,000-message Inbox open (SPEC: < 100 MB).
-# Renders with Mesa lavapipe when it is installed, so local and CI numbers compare; lavapipe's
-# LLVM adds ~50 MB of mapped code a GPU driver would not, and on NVIDIA machines glvnd adds ~35 MB
-# of NVIDIA's EGL (docs/spikes/gpui-kit.md), which only the total RSS budget counts. Exits
-# non-zero on any failure.
+# the real window under Xvfb with that profile (SPEC: < 100 MB): the 10,000-message Inbox open,
+# and alice's account synced and in IDLE, since driver builds know the fixture's passwords.
+# Renders with Mesa lavapipe when it is installed, so local and CI numbers compare. rss.sh holds
+# the memory the app allocates to the SPEC's budget and its code to CODE_BUDGET_MB, and leaves
+# the graphics driver's code out (docs/spikes/gpui-kit.md). Exits non-zero on any failure.
 #   scripts/ui-check.sh
-#   EVIDENCE_DIR=evidence/13 RSS_BUDGET_MB=100 RSS_TOTAL_BUDGET_MB=300 scripts/ui-check.sh
+#   EVIDENCE_DIR=evidence/13 RSS_BUDGET_MB=100 CODE_BUDGET_MB=80 scripts/ui-check.sh
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
 out=$(realpath -m "${EVIDENCE_DIR:-evidence}")
 budget=${RSS_BUDGET_MB:-100}
-export RSS_TOTAL_BUDGET_MB=${RSS_TOTAL_BUDGET_MB:-300}
+export CODE_BUDGET_MB=${CODE_BUDGET_MB:-80}
 lavapipe=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)
 [ -n "$lavapipe" ] && export VK_ICD_FILENAMES=$lavapipe
 xvfb=(xvfb-run -a -s '-screen 0 1280x800x24')
@@ -40,5 +40,5 @@ else
   echo "seed 10000" | RUST_MAIL_HOME=$profile GPUI_KIT_DRIVER=stdin "${xvfb[@]}" "$bin" >/dev/null ||
     { echo "FAIL seeding 10,000 messages"; fail=1; }
 fi
-RUST_MAIL_HOME=$profile "${xvfb[@]}" scripts/rss.sh "$budget" 5 "$bin" || { echo "FAIL idle RSS over budget"; fail=1; }
+RUST_MAIL_HOME=$profile "${xvfb[@]}" scripts/rss.sh "$budget" 10 "$bin" || { echo "FAIL idle RSS over budget"; fail=1; }
 exit $fail

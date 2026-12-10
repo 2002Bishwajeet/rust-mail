@@ -4,7 +4,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use engine::AccountId;
 use keyring_core::CredentialStore;
 use mail_store::{Key, KeySource as _, KeyringKey, Store};
 use rustls::crypto::CryptoProvider;
@@ -65,23 +64,25 @@ impl Profile {
     }
 }
 
-/// Account passwords, by account, in a keyring.
+/// Account passwords in a keyring, by login: every profile shares the OS keyring, and account
+/// ids are only unique within one profile.
 #[derive(Clone)]
 pub struct Passwords(Arc<CredentialStore>);
 
 impl Passwords {
-    pub fn get(&self, account: AccountId) -> Option<String> {
-        self.entry(account).ok()?.get_password().ok()
+    pub fn get(&self, host: &str, username: &str) -> Option<String> {
+        self.entry(host, username).ok()?.get_password().ok()
     }
 
-    pub fn set(&self, account: AccountId, password: &str) -> Result<(), String> {
-        self.entry(account)
+    pub fn set(&self, host: &str, username: &str, password: &str) -> Result<(), String> {
+        self.entry(host, username)
             .and_then(|entry| entry.set_password(password))
             .map_err(|error| format!("The keyring didn't save the password: {error}"))
     }
 
-    fn entry(&self, account: AccountId) -> keyring_core::Result<keyring_core::Entry> {
-        keyring_core::Entry::new_in_store(&self.0, PASSWORD_SERVICE, &format!("account-{}", account.0))
+    fn entry(&self, host: &str, username: &str) -> keyring_core::Result<keyring_core::Entry> {
+        let login = format!("{username}@{}", host.to_lowercase());
+        keyring_core::Entry::new_in_store(&self.0, PASSWORD_SERVICE, &login)
     }
 }
 
@@ -111,14 +112,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn passwords_are_kept_per_account() {
+    fn passwords_are_kept_per_login_whatever_the_account_id() {
         let directory = tempfile::tempdir().unwrap();
         let passwords = Profile::scratch(directory.path()).passwords;
-        passwords.set(AccountId(1), "one").unwrap();
-        passwords.set(AccountId(2), "two").unwrap();
+        passwords.set("imap.example.org", "ada", "one").unwrap();
+        passwords.set("imap.example.org", "grace", "two").unwrap();
         assert_eq!(
-            (passwords.get(AccountId(1)), passwords.get(AccountId(3))),
-            (Some("one".to_owned()), None)
+            (
+                passwords.get("IMAP.example.org", "ada"),
+                passwords.get("imap.example.org", "grace"),
+                passwords.get("imap.example.com", "ada")
+            ),
+            (Some("one".to_owned()), Some("two".to_owned()), None)
         );
     }
 }

@@ -19,8 +19,8 @@
 //! ```
 //!
 //! `GPUI_KIT_DRIVER_SIZE=1280x800` sets the window size (the default) at scale factor 1. The
-//! profile is `$RUST_MAIL_HOME`, or a temporary directory, with passwords kept in memory and TLS
-//! that trusts the local mail fixture (`scripts/fixture/`).
+//! profile is `$RUST_MAIL_HOME`, or a temporary directory, with passwords kept in memory, the
+//! local mail fixture's (`scripts/fixture/`) already among them, and TLS that trusts the fixture.
 
 use std::io::BufRead as _;
 use std::path::PathBuf;
@@ -132,8 +132,9 @@ fn parse_size(value: &str) -> Option<(f32, f32)> {
 }
 
 /// The profile scripted runs and driver builds use: `$RUST_MAIL_HOME`, or a temporary directory
-/// that lasts as long as the returned guard; passwords in memory; TLS that accepts the local
-/// fixture's self-signed certificate.
+/// that lasts as long as the returned guard; passwords in memory, starting with the local
+/// fixture's, so a later run on the same directory syncs the fixture accounts an earlier one
+/// added; TLS that accepts the fixture's self-signed certificate.
 pub fn profile() -> Result<(Profile, Option<TempDir>), String> {
     let (directory, scratch) = match std::env::var_os(HOME_VARIABLE) {
         Some(home) => (PathBuf::from(home), None),
@@ -145,6 +146,11 @@ pub fn profile() -> Result<(Profile, Option<TempDir>), String> {
     std::fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
     let mut profile = Profile::scratch(&directory);
     profile.tls = fixture::tls_config();
+    for account in [fixture::ALICE, fixture::BOB] {
+        profile
+            .passwords
+            .set(fixture::HOST, account.email, account.password)?;
+    }
     Ok((profile, scratch))
 }
 

@@ -51,6 +51,8 @@ So the SPEC bar (idle RSS < 100 MB with 10k messages) can't be judged under lava
 
 `scripts/ui-check.sh` uses a budget of 250 MB, about 15% above this baseline. It catches regressions; it doesn't prove the SPEC bar. Measuring on the real GPU and compositor needs a desktop session and is a follow-up.
 
+Since #13, `scripts/rss.sh` splits RSS three ways and holds the SPEC's 100 MB to the first: memory the app allocates (anonymous and shared pages, lavapipe's GPU buffers included), the files it maps (its code first) against a budget of their own (80 MB in `ui-check.sh`), and the graphics driver's code, reported only. With the 10,000-message demo Inbox open and alice's fixture account synced and in IDLE: 87 MB allocated, 64 MB code and files, 100 MB driver code. Counting the app's code against the 100 MB too would put it at about 150 MB; that definition is the owner's call.
+
 ## What worked
 
 - `gpui-kit = "=0.13.0"` with default features builds and runs on Linux. The defaults include `x11`, and `gpui-pre-platform` always builds with Wayland on Linux. Everything is reached through `gpui_kit::*` re-exports; nothing depends on `gpui` directly.

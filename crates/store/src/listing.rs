@@ -1,7 +1,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use engine::{AccountId, Address, MailboxId, MessageId, ThreadId, Uid};
-use rusqlite::{params, params_from_iter};
+use rusqlite::params_from_iter;
 
 use crate::messages::{FLAGGED, SEEN, decode_addresses, non_zero};
 use crate::{Result, Store};
@@ -77,18 +77,6 @@ impl Store {
         let mut found: Vec<ThreadRow> = rows.collect::<rusqlite::Result<_>>()?;
         found.sort_by_key(|row| threads.iter().position(|&thread| thread == row.thread));
         Ok(found)
-    }
-
-    /// The UIDs of the messages of `thread` in `mailbox`, ascending.
-    pub fn thread_uids(&self, mailbox: MailboxId, thread: ThreadId) -> Result<Vec<Uid>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT c.uid FROM mailbox_messages c JOIN messages m ON m.id = c.message_id
-             WHERE c.mailbox_id = ?1 AND m.thread_id = ?2 AND c.uid IS NOT NULL ORDER BY c.uid",
-        )?;
-        let rows = stmt.query_map(params![mailbox.0, thread.0], |row| {
-            non_zero(Uid::new(row.get(0)?))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// How many messages of each mailbox of `account` are unread.

@@ -25,7 +25,8 @@ pub use mail::{Mail, MailEvent};
 pub use mail_render::Remote;
 pub use profile::Profile;
 pub use reader::{
-    Body, BodyView, MessageKey, OpenMessage, Reader, ReaderEvent, ToggleRemoteContent, ToggleSimplified,
+    Body, BodyView, MessageKey, OpenMessage, Reader, ReaderEvent, ThreadEntry, ToggleRemoteContent,
+    ToggleSimplified,
 };
 
 /// Installs the product theme and binds the app's keys. Call once after `gpui_kit::init`.

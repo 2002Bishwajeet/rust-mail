@@ -44,7 +44,7 @@ const SUBJECTS: [&str; 12] = [
     "Draft agenda {} for Thursday",
 ];
 
-const BODIES: [&str; 7] = [
+pub(crate) const BODIES: [&str; 7] = [
     "Thanks, the second option reads better to me.",
     "Attached is the summary we talked about on Tuesday.",
     "Can you take a look before Thursday?",

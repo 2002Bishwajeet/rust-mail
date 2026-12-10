@@ -23,7 +23,7 @@ use image::{Frame, RgbaImage};
 use mail_mime::SanitizedHtml;
 use mail_render::{Link, Remote};
 
-use crate::components::{EmptyState, ReaderHeader};
+use crate::components::{Density, EmptyState, MessageRow, ReaderHeader};
 use crate::theme::{self, StyledText as _, TextRole};
 
 actions!(reader, [ToggleRemoteContent, ToggleSimplified]);
@@ -96,12 +96,27 @@ pub struct OpenMessage {
     pub sender: SharedString,
     pub date: SharedString,
     pub body: Body,
+    /// The messages of its thread in the mailbox, oldest first, when there are several; the
+    /// reader lists them above the message so each can be opened.
+    pub thread: Vec<ThreadEntry>,
+}
+
+/// A message of the shown thread, as the reader lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadEntry {
+    pub message: MessageId,
+    pub sender: SharedString,
+    pub subject: SharedString,
+    pub date: SharedString,
+    pub unread: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReaderEvent {
     /// The user asked to download the shown message again after it failed.
-    Retry(MessageKey),
+    Retry { account: AccountId, message: MessageId },
+    /// The user picked another message of the thread to read.
+    Open(MessageId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -172,10 +187,12 @@ impl Reader {
         }
     }
 
-    /// Shows `message`, with its remote content blocked. Shown again under the same key, only a
-    /// body that was still on its way is replaced.
+    /// Shows `message`, with its remote content blocked. Shown again under the same key, its
+    /// thread is updated, and its body only if that was still on its way.
     pub fn show(&mut self, message: OpenMessage, cx: &mut Context<Self>) {
         if let Some(current) = self.message.as_mut().filter(|current| current.key == message.key) {
+            current.thread = message.thread;
+            cx.notify();
             if current.body.waiting() {
                 current.body = message.body;
                 self.update_body(cx);
@@ -188,6 +205,16 @@ impl Reader {
         self.markdown = None;
         self.drop_page(cx);
         self.update_body(cx);
+    }
+
+    /// Puts `body` in place of the body of the message under `key`, if that is still shown and
+    /// its body still on its way.
+    pub fn set_body(&mut self, key: MessageKey, body: Body, cx: &mut Context<Self>) {
+        let shown = self.message.as_mut().filter(|message| message.key == key);
+        if let Some(message) = shown.filter(|message| message.body.waiting()) {
+            message.body = body;
+            self.update_body(cx);
+        }
     }
 
     /// Shows no message, just `placeholder`.
@@ -421,6 +448,32 @@ impl Reader {
             })
     }
 
+    fn render_thread(&self, message: &OpenMessage, cx: &Context<Self>) -> Option<impl IntoElement> {
+        if message.thread.len() < 2 {
+            return None;
+        }
+        let space = cx.theme().spacing_tokens();
+        let rows = message.thread.iter().map(|entry| {
+            let id = entry.message;
+            MessageRow::new(entry.sender.clone(), entry.subject.clone(), entry.date.clone())
+                .unread(entry.unread)
+                .density(Density::Compact)
+                .list_item(("thread-message", id.0), cx)
+                .selected(id == message.message)
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(ReaderEvent::Open(id))))
+        });
+        Some(
+            div().flex_shrink_0().mx(space.xl).mt(space.md).child(
+                v_flex()
+                    .id("thread")
+                    .h_auto()
+                    .max_h(theme::thread_list_height())
+                    .overflow_y_scrollbar()
+                    .children(rows),
+            ),
+        )
+    }
+
     fn render_remote_bar(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         if !self.remote_bar_shown() {
             return None;
@@ -483,7 +536,10 @@ impl Reader {
         let space = cx.theme().spacing_tokens();
         let id = message.key.element();
         if let Some(notice) = self.notice() {
-            let key = message.key;
+            let retry = ReaderEvent::Retry {
+                account: message.key.account,
+                message: message.message,
+            };
             return v_flex()
                 .items_start()
                 .gap(space.md)
@@ -500,7 +556,7 @@ impl Reader {
                         Button::new("retry-download")
                             .small()
                             .label("Retry")
-                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(ReaderEvent::Retry(key)))),
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(retry))),
                     )
                 })
                 .into_any_element();
@@ -603,6 +659,7 @@ impl Render for Reader {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .children(self.render_thread(&message, cx))
             .child(self.render_header(&message, cx))
             .children(self.render_remote_bar(cx))
             .child(
@@ -745,6 +802,7 @@ mod tests {
             sender: "Example News".into(),
             date: "18:00".into(),
             body,
+            thread: Vec::new(),
         }
     }
 
@@ -974,6 +1032,69 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn a_parsed_body_replaces_only_a_body_still_on_its_way(cx: &mut TestAppContext) {
+        let reader = cx.new(|_| Reader::new());
+        let notices = reader.update(cx, |reader, cx| {
+            reader.show(message(1, Body::Preparing), cx);
+            reader.set_body(key(1), Body::Text("Hello".into()), cx);
+            let arrived = reader.notice();
+            reader.set_body(key(1), Body::Empty, cx);
+            reader.set_body(key(2), Body::Empty, cx);
+            (arrived, reader.notice())
+        });
+        assert_eq!(notices, (None, None));
+    }
+
+    fn entry(uid: u32, unread: bool) -> ThreadEntry {
+        ThreadEntry {
+            message: MessageId(uid.into()),
+            sender: "Ada Lovelace".into(),
+            subject: "Lunch".into(),
+            date: "12:00".into(),
+            unread,
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn the_thread_is_listed_and_kept_up_to_date_while_its_message_is_shown(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut shown = message(2, Body::Text("Hello".into()));
+        shown.thread = vec![entry(1, true), entry(2, false)];
+        let (window, reader) = open_reader(cx, shown.clone()).await;
+        shown.thread[0].unread = false;
+        shown.body = Body::Fetching;
+        reader.update(cx, |reader, cx| reader.show(shown, cx));
+        let thread = cx.update(|cx| {
+            let message = reader.read(cx).message.clone().unwrap();
+            (message.thread[0].unread, message.body.waiting())
+        });
+        let listed = cx
+            .update_window(window, |_, window, _| {
+                window.try_find(("thread-message", 1u64)).is_some()
+            })
+            .unwrap();
+        assert_eq!((thread, listed), ((false, false), true));
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_a_message_of_the_thread_asks_to_open_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut shown = message(2, Body::Text("Hello".into()));
+        shown.thread = vec![entry(1, true), entry(2, false)];
+        let (window, reader) = open_reader(cx, shown).await;
+        let opened = Rc::new(Cell::new(None));
+        cx.update(|cx| {
+            let opened = opened.clone();
+            cx.subscribe(&reader, move |_, event: &ReaderEvent, _| opened.set(Some(*event)))
+                .detach();
+        });
+        cx.update_window(window, |_, window, cx| window.click(("thread-message", 1u64), cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(opened.get(), Some(ReaderEvent::Open(MessageId(1))));
+    }
+
+    #[gpui_kit::test]
     async fn a_shown_body_is_kept_when_the_same_message_is_shown_again(cx: &mut TestAppContext) {
         let reader = cx.new(|_| Reader::new());
         reader.update(cx, |reader, cx| {
@@ -998,7 +1119,13 @@ mod tests {
         cx.update_window(window, |_, window, cx| window.click("retry-download", cx))
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(retried.get(), Some(ReaderEvent::Retry(key(3))));
+        assert_eq!(
+            retried.get(),
+            Some(ReaderEvent::Retry {
+                account: AccountId(1),
+                message: MessageId(3)
+            })
+        );
     }
 
     #[gpui_kit::test]

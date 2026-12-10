@@ -1,11 +1,12 @@
 //! The open profile: its store, and for each account with a saved password a worker on a
 //! background runtime that keeps the account in step (`engine::watch_inbox`) and downloads the
 //! bodies asked for (`engine::fetch_body`), each on a connection and a store connection of its
-//! own. The UI reads the store directly and hears about changes as [`MailEvent`]s.
+//! own. The UI reads the store directly, except for bodies ([`Bodies`]), and hears about changes
+//! as [`MailEvent`]s.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use engine::{
@@ -19,10 +20,16 @@ use rustls::ClientConfig;
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::time::Instant;
 
 use crate::profile::Profile;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Long enough for a 25 MB message at 1 Mbit/s.
+const BODY_TIMEOUT: Duration = Duration::from_secs(300);
+/// A body connection unused for longer is closed rather than reused: sleep or a NAT may have cut
+/// it without either end noticing, and the next download would wait out `BODY_TIMEOUT` on it.
+const IDLE_CONNECTION: Duration = Duration::from_secs(60);
 
 /// Where an account's sync stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +97,8 @@ pub enum MailEvent {
 /// A message body, or why it isn't here yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BodyState {
-    Downloaded(Vec<u8>),
+    /// Stored: read it with [`Bodies::read`], off the UI thread.
+    Downloaded,
     Fetching,
     /// Not downloaded, and the account is offline or doesn't sync.
     Offline,
@@ -106,7 +114,30 @@ enum Fetch {
 enum Report {
     Sync(AccountId, SyncEvent),
     Stopped(AccountId, Error),
-    Body(MessageId, engine::Result<()>),
+    Body(AccountId, MessageId, engine::Result<()>),
+    /// A newer request came in before the download started, so it never did.
+    Skipped(MessageId),
+}
+
+/// Reads stored bodies on a store connection of its own, so the UI thread never decrypts and
+/// inflates a large message. Clones share the connection, opened on first use.
+#[derive(Clone)]
+pub struct Bodies {
+    database: PathBuf,
+    key: Key,
+    store: Arc<Mutex<Option<Store>>>,
+}
+
+impl Bodies {
+    /// The raw message, if its body is stored. Waits on the database: call it off the UI thread.
+    pub fn read(&self, message: MessageId) -> Result<Option<Vec<u8>>, String> {
+        let mut guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = match &mut *guard {
+            Some(store) => store,
+            None => guard.insert(Store::open(&self.database, &self.key).map_err(|error| error.to_string())?),
+        };
+        store.body(message).map_err(|error| error.to_string())
+    }
 }
 
 /// The account a user is adding, checked by `AccountForm::validate`.
@@ -122,6 +153,7 @@ pub struct NewAccount {
 pub struct Mail {
     profile: Profile,
     store: Store,
+    bodies: Bodies,
     accounts: Vec<AccountState>,
     fetches: HashMap<MessageId, Fetch>,
     runtime: Option<Runtime>,
@@ -151,9 +183,15 @@ impl Mail {
                     }
                 }
             });
+            let bodies = Bodies {
+                database: profile.database.clone(),
+                key: profile.key.clone(),
+                store: Arc::default(),
+            };
             let mut mail = Mail {
                 profile,
                 store,
+                bodies,
                 accounts: Vec::new(),
                 fetches: HashMap::new(),
                 runtime: None,
@@ -167,6 +205,10 @@ impl Mail {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    pub fn bodies(&self) -> Bodies {
+        self.bodies.clone()
     }
 
     #[cfg(any(test, feature = "driver"))]
@@ -210,7 +252,11 @@ impl Mail {
 
     fn start(&mut self, index: usize) {
         let state = &mut self.accounts[index];
-        let Some(password) = self.profile.passwords.get(state.account.id) else {
+        let Some(password) = self
+            .profile
+            .passwords
+            .get(&state.account.host, &state.account.username)
+        else {
             state.status = Status::NoPassword;
             return;
         };
@@ -249,10 +295,11 @@ impl Mail {
         Ok(())
     }
 
-    /// The body of `message`, asking `account`'s worker to download it when it isn't stored.
+    /// Whether `message`'s body is stored, asking `account`'s worker to download it when it isn't.
     pub fn body(&mut self, account: AccountId, message: MessageId) -> BodyState {
-        if let Ok(Some(raw)) = self.store.body(message) {
-            return BodyState::Downloaded(raw);
+        let stored = self.store.message(message).ok().flatten();
+        if stored.is_some_and(|stored| stored.body_fetched) {
+            return BodyState::Downloaded;
         }
         match self.fetches.get(&message) {
             Some(Fetch::Pending) => return BodyState::Fetching,
@@ -260,11 +307,7 @@ impl Mail {
             Some(Fetch::Failed(error)) => return BodyState::Failed(error.clone()),
             None => {}
         }
-        let online = self
-            .accounts
-            .iter()
-            .find(|state| state.account.id == account)
-            .is_some_and(|state| matches!(state.status, Status::Syncing | Status::UpToDate));
+        let online = self.online(account);
         let Some(worker) = self.worker(account).filter(|_| online) else {
             return BodyState::Offline;
         };
@@ -281,6 +324,13 @@ impl Mail {
         self.body(account, message)
     }
 
+    fn online(&self, account: AccountId) -> bool {
+        self.accounts
+            .iter()
+            .find(|state| state.account.id == account)
+            .is_some_and(|state| matches!(state.status, Status::Syncing | Status::UpToDate))
+    }
+
     fn worker(&self, account: AccountId) -> Option<&Worker> {
         self.accounts
             .iter()
@@ -289,7 +339,8 @@ impl Mail {
             .as_ref()
     }
 
-    /// Logs in to check the account, then saves it with its password and starts syncing it.
+    /// Logs in to check the account, then saves it with its password and starts syncing it. An
+    /// account with the same login is updated in place, so adding it again fixes its password.
     pub fn add_account(&mut self, new: NewAccount, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         let account = Account {
             id: self.next_account_id(),
@@ -324,15 +375,32 @@ impl Mail {
 
     fn save_account(
         &mut self,
-        account: Account,
+        mut account: Account,
         password: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.profile.passwords.set(account.id, password)?;
+        let existing = self
+            .accounts
+            .iter()
+            .position(|state| same_login(&state.account, &account));
+        if let Some(index) = existing {
+            account.id = self.accounts[index].account.id;
+        }
+        self.profile
+            .passwords
+            .set(&account.host, &account.username, password)?;
         self.store
             .save_account(&account)
             .map_err(|error| error.to_string())?;
-        self.load_accounts();
+        match existing {
+            Some(index) => {
+                self.accounts[index].account = account;
+                self.accounts[index].worker = None;
+                self.fetches.retain(|_, fetch| !matches!(fetch, Fetch::Pending));
+                self.start(index);
+            }
+            None => self.load_accounts(),
+        }
         cx.emit(MailEvent::Changed);
         cx.notify();
         Ok(())
@@ -363,12 +431,18 @@ impl Mail {
                     };
                     self.set_status(account, status);
                 }
-                Report::Body(message, result) => {
+                Report::Body(account, message, result) => {
                     match result {
                         Ok(()) => self.fetches.remove(&message),
-                        Err(Error::Network(_)) => self.fetches.insert(message, Fetch::Offline),
+                        Err(Error::Network(_)) if !self.online(account) => {
+                            self.fetches.insert(message, Fetch::Offline)
+                        }
                         Err(error) => self.fetches.insert(message, Fetch::Failed(error.to_string())),
                     };
+                    cx.emit(MailEvent::Body(message));
+                }
+                Report::Skipped(message) => {
+                    self.fetches.remove(&message);
                     cx.emit(MailEvent::Body(message));
                 }
             }
@@ -384,6 +458,21 @@ impl Mail {
             state.status = status;
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn report_body(
+        &mut self,
+        account: AccountId,
+        message: MessageId,
+        result: engine::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        self.receive(vec![Report::Body(account, message, result)], cx);
+    }
+}
+
+fn same_login(one: &Account, other: &Account) -> bool {
+    one.host.eq_ignore_ascii_case(&other.host) && one.username == other.username
 }
 
 /// One worker thread: the UI never waits on it, and mail is I/O bound.
@@ -435,10 +524,19 @@ impl Login {
             session.login(&self.username, &self.password).await?;
             Ok(session)
         };
-        tokio::time::timeout(CONNECT_TIMEOUT, connecting)
-            .await
-            .unwrap_or_else(|_| Err(Error::Network(format!("no answer within {CONNECT_TIMEOUT:?}"))))
+        answer_within(CONNECT_TIMEOUT, connecting).await
     }
+}
+
+/// `work`, or a network error once `limit` has passed without it finishing: a connection cut
+/// without either end noticing stays silent forever.
+async fn answer_within<T>(
+    limit: Duration,
+    work: impl Future<Output = engine::Result<T>>,
+) -> engine::Result<T> {
+    tokio::time::timeout(limit, work)
+        .await
+        .unwrap_or_else(|_| Err(Error::Network(format!("no answer within {limit:?}"))))
 }
 
 async fn run(
@@ -469,10 +567,14 @@ async fn run(
         .await;
         drop(reports.send(Report::Stopped(account, error)));
     };
-    tokio::join!(sync, fetch_bodies(&login, &database, &key, requests, &reports));
+    tokio::join!(
+        sync,
+        fetch_bodies(account, &login, &database, &key, requests, &reports)
+    );
 }
 
 async fn fetch_bodies(
+    account: AccountId,
     login: &Login,
     database: &Path,
     key: &Key,
@@ -481,10 +583,24 @@ async fn fetch_bodies(
 ) {
     let mut store = None;
     let mut session = None;
-    while let Some(message) = requests.recv().await {
+    while let Some(first) = requests.recv().await {
+        let (message, skipped) = newest(first, &mut requests);
+        for message in skipped {
+            drop(reports.send(Report::Skipped(message)));
+        }
         let result = fetch(login, database, key, &mut store, &mut session, message).await;
-        drop(reports.send(Report::Body(message, result)));
+        drop(reports.send(Report::Body(account, message, result)));
     }
+}
+
+/// The newest of the waiting requests, and the older ones: the user has moved on from those.
+fn newest(first: MessageId, requests: &mut UnboundedReceiver<MessageId>) -> (MessageId, Vec<MessageId>) {
+    let mut newest = first;
+    let mut older = Vec::new();
+    while let Ok(next) = requests.try_recv() {
+        older.push(std::mem::replace(&mut newest, next));
+    }
+    (newest, older)
 }
 
 async fn fetch(
@@ -492,41 +608,47 @@ async fn fetch(
     database: &Path,
     key: &Key,
     store: &mut Option<Store>,
-    session: &mut Option<Session>,
+    session: &mut Option<(Session, Instant)>,
     message: MessageId,
 ) -> engine::Result<()> {
     let store = match store {
         Some(store) => store,
         None => store.insert(Store::open(database, key)?),
     };
-    let reused = session.is_some();
-    let result = fetch_on(login, store, session, message).await;
-    // A server may drop a connection that sat idle between downloads.
-    if reused && matches!(result, Err(Error::Network(_))) {
-        return fetch_on(login, store, session, message).await;
+    let kept = session
+        .take()
+        .filter(|(_, used)| used.elapsed() < IDLE_CONNECTION);
+    if let Some((imap, _)) = kept {
+        let result = fetch_on(imap, store, session, message).await;
+        // A server may drop a connection that sat idle between downloads.
+        if !matches!(result, Err(Error::Network(_))) {
+            return result;
+        }
     }
-    result
+    fetch_on(login.connect().await?, store, session, message).await
 }
 
+/// Downloads the body on `imap`, keeping the connection in `session` unless it failed.
 async fn fetch_on(
-    login: &Login,
+    mut imap: Session,
     store: &mut Store,
-    session: &mut Option<Session>,
+    session: &mut Option<(Session, Instant)>,
     message: MessageId,
 ) -> engine::Result<()> {
-    let mut imap = match session.take() {
-        Some(imap) => imap,
-        None => login.connect().await?,
-    };
-    let result = fetch_body(&mut imap, store, message).await.map(drop);
+    let result = answer_within(BODY_TIMEOUT, fetch_body(&mut imap, store, message))
+        .await
+        .map(drop);
     if !matches!(result, Err(Error::Network(_))) {
-        *session = Some(imap);
+        *session = Some((imap, Instant::now()));
     }
     result
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use gpui_kit::TestAppContext;
 
     use super::*;
@@ -564,6 +686,142 @@ mod tests {
             mail.body(account, MessageId(999))
         });
         assert_eq!(state, BodyState::Offline);
+    }
+
+    #[gpui_kit::test]
+    async fn a_stored_body_is_read_on_a_connection_of_its_own(cx: &mut TestAppContext) {
+        let (_directory, mail) = open(cx);
+        let (state, read) = mail.update(cx, |mail, cx| {
+            let account = crate::demo::seed(mail.store_mut(), 1).unwrap();
+            mail.reload(cx);
+            (mail.body(account, MessageId(1)), mail.bodies().read(MessageId(1)))
+        });
+        let text = read.unwrap().map(|raw| mail_mime::parse(&raw).plain_text());
+        assert_eq!(
+            (state, text.as_deref().map(str::trim)),
+            (BodyState::Downloaded, Some(crate::demo::BODIES[0]))
+        );
+    }
+
+    /// An account on a server that takes the connection and never answers, so its worker
+    /// reports nothing, from a thread the test scheduler doesn't run, until the server is
+    /// dropped: drop the mail runtime before that.
+    fn silent_account(server: &std::net::TcpListener) -> Account {
+        let port = server.local_addr().unwrap().port();
+        Account {
+            id: AccountId(7),
+            host: "127.0.0.1".into(),
+            port,
+            tls: TlsMode::Implicit,
+            username: "ada".into(),
+            identities: Identities::new(Identity {
+                name: None,
+                email: "ada@example.org".into(),
+                reply_to: None,
+                signature: String::new(),
+            }),
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn adding_an_account_again_updates_it_and_restarts_its_sync(cx: &mut TestAppContext) {
+        let (_directory, mail) = open(cx);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let account = silent_account(&server);
+        let again = Account {
+            id: AccountId(8),
+            ..account.clone()
+        };
+        let (ids, password, restarted) = mail.update(cx, |mail, cx| {
+            mail.save_account(account.clone(), "old", cx).unwrap();
+            mail.set_status(account.id, Status::LoginRefused);
+            mail.save_account(again, "new", cx).unwrap();
+            let ids: Vec<_> = mail.store.accounts().unwrap().iter().map(|a| a.id).collect();
+            let password = mail.profile.passwords.get(&account.host, &account.username);
+            let state = &mail.accounts()[0];
+            (ids, password, (state.status.clone(), state.worker.is_some()))
+        });
+        assert_eq!(
+            (
+                ids,
+                password.as_deref(),
+                restarted,
+                cx.update(|cx| mail.read(cx).accounts().len())
+            ),
+            (vec![AccountId(7)], Some("new"), (Status::Syncing, true), 1)
+        );
+        mail.update(cx, |mail, _| mail.runtime = None);
+        drop(server);
+    }
+
+    fn online_account(mail: &mut Mail) -> AccountId {
+        let account = crate::demo::seed(&mut mail.store, 0).unwrap();
+        mail.load_accounts();
+        mail.set_status(account, Status::UpToDate);
+        account
+    }
+
+    #[gpui_kit::test]
+    async fn a_lost_connection_while_online_is_a_failure_to_retry(cx: &mut TestAppContext) {
+        let (_directory, mail) = open(cx);
+        let states = mail.update(cx, |mail, cx| {
+            let account = online_account(mail);
+            let lost = || Err(Error::Network("connection reset".into()));
+            mail.report_body(account, MessageId(998), lost(), cx);
+            let online = mail.body(account, MessageId(998));
+            mail.set_status(account, Status::Offline);
+            mail.report_body(account, MessageId(999), lost(), cx);
+            (online, mail.body(account, MessageId(999)))
+        });
+        assert_eq!(
+            states,
+            (
+                BodyState::Failed("network error: connection reset".into()),
+                BodyState::Offline
+            )
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn a_skipped_download_is_no_longer_pending_and_is_announced(cx: &mut TestAppContext) {
+        let (_directory, mail) = open(cx);
+        let heard = Rc::new(Cell::new(None));
+        cx.update(|cx| {
+            let heard = heard.clone();
+            cx.subscribe(&mail, move |_, event: &MailEvent, _| {
+                heard.set(Some(event.clone()))
+            })
+            .detach();
+        });
+        let busy = mail.update(cx, |mail, cx| {
+            mail.fetches.insert(MessageId(3), Fetch::Pending);
+            mail.receive(vec![Report::Skipped(MessageId(3))], cx);
+            mail.busy()
+        });
+        assert_eq!((busy, heard.take()), (false, Some(MailEvent::Body(MessageId(3)))));
+    }
+
+    #[test]
+    fn only_the_newest_waiting_request_is_downloaded() {
+        let (send, mut requests) = unbounded_channel();
+        for message in [2, 3, 4] {
+            send.send(MessageId(message)).unwrap();
+        }
+        assert_eq!(
+            newest(MessageId(1), &mut requests),
+            (MessageId(4), vec![MessageId(1), MessageId(2), MessageId(3)])
+        );
+    }
+
+    #[test]
+    fn a_download_with_no_answer_fails_as_a_network_error() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let silent = std::future::pending::<engine::Result<()>>();
+        let result = runtime.block_on(answer_within(Duration::from_millis(10), silent));
+        assert!(matches!(result, Err(Error::Network(_))), "{result:?}");
     }
 
     #[test]

@@ -7,8 +7,8 @@ publish.workspace = true
 
 [features]
 # Scripted headless runs that end in screenshots: GPUI_KIT_DRIVER=stdin (src/driver.rs). Driver
-# builds keep their profile in $RUST_MAIL_HOME or a temporary directory, and trust the local
-# fixture's self-signed certificate.
+# builds keep their profile in $RUST_MAIL_HOME or a temporary directory, know the local
+# fixture's passwords and trust its self-signed certificate.
 driver = ["gpui-kit/test-support", "dep:fixture", "dep:tempfile"]
 
 [dependencies]

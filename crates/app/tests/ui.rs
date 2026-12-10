@@ -1,7 +1,7 @@
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use app::{BodyView, Inbox, Mail, Profile, Reader, Remote};
-use engine::{Address, Envelope, Flags, MailboxId, MailboxRole, MessageSummary, Uid};
+use app::{BodyView, Inbox, Mail, MailEvent, Profile, Reader, Remote};
+use engine::{Address, Envelope, Flags, MailboxId, MailboxRole, MessageId, MessageSummary, Uid};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -16,7 +16,7 @@ const GENERATED: usize = 20;
 const NEWEST_UID: u64 = 25;
 
 struct Opened {
-    _directory: TempDir,
+    directory: TempDir,
     window: AnyWindowHandle,
     inbox: Entity<Inbox>,
 }
@@ -47,7 +47,7 @@ async fn open_with(cx: &mut TestAppContext, prepare: impl FnOnce(&mut Store)) ->
     let (window, inbox) = opening.await.expect("open the inbox window");
     settle(cx, window);
     Opened {
-        _directory: directory,
+        directory,
         window,
         inbox,
     }
@@ -311,6 +311,80 @@ async fn pressing_u_marks_the_thread_read_and_again_unread(cx: &mut TestAppConte
     assert_eq!((unread, read, unread_again), (true, false, true));
 }
 
+/// The demo account with `messages`, unread, in its Inbox, newer than the demo's own.
+fn seed_with(store: &mut Store, messages: Vec<(u32, Envelope)>) -> Vec<MessageId> {
+    let account = app::demo::seed(store, 0).unwrap();
+    let (inbox, _) = store
+        .mailboxes(account)
+        .unwrap()
+        .into_iter()
+        .find(|(_, mailbox)| mailbox.role == Some(MailboxRole::Inbox))
+        .unwrap();
+    let messages: Vec<_> = messages
+        .into_iter()
+        .map(|(uid, envelope)| MessageSummary {
+            uid: Uid::new(uid).unwrap(),
+            flags: Flags::default(),
+            envelope,
+            modseq: None,
+        })
+        .collect();
+    store.add_messages(inbox, &messages).unwrap()
+}
+
+fn envelope(subject: &str, date: SystemTime) -> Envelope {
+    Envelope {
+        from: vec![Address {
+            name: None,
+            email: "news@example.org".into(),
+        }],
+        subject: Some(subject.into()),
+        date: Some(date),
+        ..Envelope::default()
+    }
+}
+
+fn shown_uid(cx: &mut TestAppContext, inbox: &Entity<Inbox>) -> Option<u32> {
+    let reader = reader(cx, inbox);
+    cx.update(|cx| reader.read(cx).key().map(|key| key.uid.get()))
+}
+
+fn seen(cx: &mut TestAppContext, inbox: &Entity<Inbox>, message: MessageId) -> bool {
+    cx.update(|cx| {
+        let store = inbox.read(cx).mail().read(cx).store();
+        store.message(message).unwrap().unwrap().flags.seen
+    })
+}
+
+#[gpui_kit::test]
+async fn opening_a_thread_marks_only_the_message_shown_read_and_lists_the_others(cx: &mut TestAppContext) {
+    let now = SystemTime::now();
+    let mut question = envelope("Lunch?", now);
+    question.message_id = Some("lunch@example.org".into());
+    let mut answer = envelope("Re: Lunch?", now + Duration::from_secs(60));
+    answer.in_reply_to = Some("lunch@example.org".into());
+    let mut thread = Vec::new();
+    let Opened { window, inbox, .. } = &open_with(cx, |store| {
+        thread = seed_with(store, vec![(100, question), (101, answer)]);
+    })
+    .await;
+    let (question, answer) = (thread[0], thread[1]);
+    press(cx, *window, "enter");
+    settle(cx, *window);
+    let opened = (
+        shown_uid(cx, inbox),
+        seen(cx, inbox, question),
+        seen(cx, inbox, answer),
+    );
+    cx.update_window(*window, |_, window, cx| {
+        window.click(("thread-message", question.0), cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let earlier = (shown_uid(cx, inbox), seen(cx, inbox, question));
+    assert_eq!((opened, earlier), ((Some(101), false, true), (Some(100), true)));
+}
+
 #[gpui_kit::test]
 async fn opening_a_message_with_enter_marks_it_read(cx: &mut TestAppContext) {
     let Opened { window, inbox, .. } = &open_inbox(cx).await;
@@ -349,36 +423,31 @@ async fn the_command_palette_opens_with_its_key(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn a_message_whose_body_is_not_downloaded_says_so_while_offline(cx: &mut TestAppContext) {
-    let opened = open_with(cx, |store| {
-        let account = app::demo::seed(store, 0).unwrap();
-        let (inbox, _) = store
-            .mailboxes(account)
-            .unwrap()
-            .into_iter()
-            .find(|(_, mailbox)| mailbox.role == Some(MailboxRole::Inbox))
-            .unwrap();
-        let newest = MessageSummary {
-            uid: Uid::new(100).unwrap(),
-            flags: Flags::default(),
-            envelope: Envelope {
-                from: vec![Address {
-                    name: None,
-                    email: "news@example.org".into(),
-                }],
-                subject: Some("Not downloaded yet".into()),
-                date: Some(SystemTime::now()),
-                ..Envelope::default()
-            },
-            modseq: None,
-        };
-        store.add_messages(inbox, &[newest]).unwrap();
-    })
-    .await;
+async fn a_message_whose_body_is_not_downloaded_says_so_while_offline_until_it_arrives(
+    cx: &mut TestAppContext,
+) {
+    let newest = envelope("Not downloaded yet", SystemTime::now());
+    let mut added = Vec::new();
+    let opened = open_with(cx, |store| added = seed_with(store, vec![(100, newest)])).await;
+    let message = added[0];
     let reader = reader(cx, &opened.inbox);
+    let offline = cx.update(|cx| reader.read(cx).notice());
+    let profile = Profile::scratch(opened.directory.path());
+    let mut store = Store::open(&profile.database, &profile.key).unwrap();
+    store
+        .save_body(message, b"Content-Type: text/plain\r\n\r\nHere at last.\r\n")
+        .unwrap();
+    let mail = cx.update(|cx| opened.inbox.read(cx).mail().clone());
+    mail.update(cx, |_, cx| cx.emit(MailEvent::Body(message)));
+    settle(cx, opened.window);
+    let text = cx
+        .update_window(opened.window, |_, window, _| {
+            window.try_find(("plain-text", 100u64)).is_some()
+        })
+        .unwrap();
     assert_eq!(
-        cx.update(|cx| reader.read(cx).notice()).as_deref(),
-        Some("Not downloaded – you're offline.")
+        (offline.as_deref(), cx.update(|cx| reader.read(cx).notice()), text),
+        (Some("Not downloaded – you're offline."), None, true)
     );
 }
 

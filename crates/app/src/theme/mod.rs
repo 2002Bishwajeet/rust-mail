@@ -89,6 +89,12 @@ pub fn reader_text_width() -> Rems {
     rems(42.)
 }
 
+/// The tallest the reader's list of a thread's messages grows, about five compact rows, before it
+/// scrolls and leaves the rest to the message.
+pub fn thread_list_height() -> Rems {
+    rems(12.)
+}
+
 /// The diameter of the unread dot in a message row.
 pub fn unread_dot_size() -> Rems {
     rems(0.5)
