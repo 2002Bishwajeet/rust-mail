@@ -2,7 +2,7 @@ use crate::imap::delete_messages;
 use crate::sync::stored_mailbox;
 use crate::{
     AccountId, DraftSave, Error, Flags, ImapSession, LocalStore, Mailbox, Result, SavedDraft, StoreMode,
-    SyncState, Uid, UidValidity, save_draft,
+    SyncState, Uid, UidValidity, delete_draft, save_draft,
 };
 
 /// Messages of one mailbox, by their UIDs under its UIDVALIDITY.
@@ -94,7 +94,10 @@ async fn replay_into(
         };
         match (action, saved) {
             (Action::AppendDraft { draft, .. }, Some(saved)) => {
-                store.draft_saved(account, id, draft, &saved.versions())?;
+                let orphans = store.draft_saved(account, id, draft, &saved.versions())?;
+                for orphan in orphans {
+                    delete_draft(imap, orphan).await?;
+                }
             }
             (Action::Move { to, .. }, _) => {
                 store.dequeue(id)?;
@@ -104,6 +107,20 @@ async fn replay_into(
             }
             _ => store.dequeue(id)?,
         }
+    }
+    Ok(())
+}
+
+/// Cancels the saves of `draft` still queued, e.g. once it has been sent, and deletes the
+/// versions of it already in the Drafts mailbox.
+pub async fn cancel_draft(
+    imap: &mut impl ImapSession,
+    store: &mut impl LocalStore,
+    account: AccountId,
+    draft: u64,
+) -> Result<()> {
+    for version in store.cancel_draft(account, draft)? {
+        delete_draft(imap, version).await?;
     }
     Ok(())
 }

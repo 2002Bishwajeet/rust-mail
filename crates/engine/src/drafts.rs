@@ -40,7 +40,7 @@ pub async fn save_draft(
         draft: true,
         ..Flags::default()
     };
-    let uid = match already_saved(imap, message, newer_than(uid_validity, replaces)).await? {
+    let uid = match already_saved(imap, message, newest_replaced_uid(uid_validity, replaces)).await? {
         Some(uid) => Some(uid),
         None => imap.append(&drafts, message, &flags).await?,
     };
@@ -58,25 +58,19 @@ pub async fn save_draft(
     })
 }
 
-/// A retry's earlier try is among the newest messages, so a big Drafts mailbox isn't scanned.
 const RETRY_SCAN: usize = 20;
 
-/// The newest UID among `replaces` that is still valid: an earlier try of a save appended after it.
-fn newer_than(uid_validity: UidValidity, replaces: &[SavedDraft]) -> Option<Uid> {
+fn newest_replaced_uid(uid_validity: UidValidity, replaces: &[SavedDraft]) -> Option<Uid> {
     current_versions(uid_validity, replaces)
         .iter()
         .map(|d| d.uid)
         .max()
 }
 
-/// The UID in the selected Drafts mailbox of a message identical to `message`: an
-/// earlier try of this save that appended before its connection or the app died. Only UIDs above
-/// `newer_than` are looked at, as such a try is newer than every version it replaces. `None`
-/// when `message` has no Message-ID. A different body under the same Message-ID is a new version.
 async fn already_saved(
     imap: &mut impl ImapSession,
     message: &[u8],
-    newer_than: Option<Uid>,
+    newest_replaced_uid: Option<Uid>,
 ) -> Result<Option<Uid>> {
     if message_id(message).is_none() {
         return Ok(None);
@@ -85,7 +79,7 @@ async fn already_saved(
     let uids = imap.list_uids().await?;
     let start = uids.len().saturating_sub(RETRY_SCAN);
     for &uid in &uids[start..] {
-        if newer_than.is_some_and(|known| uid <= known) {
+        if newest_replaced_uid.is_some_and(|known| uid <= known) {
             continue;
         }
         let head = match imap.fetch_body_chunk(uid, 0, length).await {

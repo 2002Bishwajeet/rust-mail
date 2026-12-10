@@ -13,8 +13,6 @@ const MODES: [(StoreMode, &str); 3] = [
     (StoreMode::Replace, "replace"),
 ];
 
-/// Compose-window ids name a draft only until the app restarts, and a new run may reuse them.
-/// Drafts still queued at a restart move to ids from here up, keyed by their queue id.
 const DETACHED_DRAFTS: u64 = 1 << 62;
 
 const ACTION_COLUMNS: &str = "o.id, o.action, o.mailbox, o.uid_validity, o.uids, o.mode, o.flags, o.keywords, o.target, o.draft, o.message";
@@ -127,23 +125,33 @@ impl Store {
     }
 
     /// Dequeues `id`, a save of `draft` that left `versions` in the Drafts mailbox, and records
-    /// them as the versions the next save of `draft` replaces.
+    /// them as the versions the next save of `draft` replaces. When the draft was cancelled
+    /// meanwhile, nothing is recorded and `versions` come back for the caller to delete.
     pub fn draft_saved(
         &mut self,
         account: AccountId,
         id: u64,
         draft: u64,
         versions: &[SavedDraft],
-    ) -> Result<()> {
+    ) -> Result<Vec<SavedDraft>> {
         let tx = self.write()?;
-        tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+        let dequeued = tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+        let cancelled = dequeued == 0
+            && !tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM outbox WHERE account_id = ?1 AND action = 'draft' AND draft = ?2)",
+                params![account.0, draft],
+                |row| row.get::<_, bool>(0),
+            )?;
+        if cancelled {
+            return Ok(versions.to_vec());
+        }
         tx.execute(
             "DELETE FROM draft_versions WHERE account_id = ?1 AND draft = ?2",
             params![account.0, draft],
         )?;
         add_draft_versions(&tx, account, draft, versions)?;
         tx.commit()?;
-        Ok(())
+        Ok(Vec::new())
     }
 
     /// Drops the copies that queued moves put in `mailbox` ahead of the server, unless a move to
