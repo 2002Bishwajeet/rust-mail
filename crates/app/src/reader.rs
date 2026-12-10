@@ -29,7 +29,9 @@ actions!(reader, [ToggleRemoteContent, ToggleSimplified]);
 /// How an HTML body is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyView {
+    /// Laid out as the sender designed it.
     Original,
+    /// Text, headings, lists and links only.
     Simplified,
 }
 
@@ -89,6 +91,7 @@ impl Reader {
         }
     }
 
+    /// Shows `message`, with its remote content blocked.
     pub fn show(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
         if message.as_ref().map(|m| m.uid) == self.uid() {
             return;
