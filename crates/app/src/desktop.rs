@@ -89,9 +89,8 @@ pub fn start(cx: &mut App) {
     show(recovered, cx);
 }
 
-/// Reports what sync changed in an Inbox: new mail notifies, and mail read, moved or deleted
-/// anywhere withdraws its notification. Feed it from [`engine::InboxChanges`] once the app
-/// syncs (#13); until then only `--demo-mail`, in debug builds, calls it.
+/// Reports what sync changed in an Inbox, as [`engine::InboxChanges`] tells it: new mail
+/// notifies, and mail read, moved or deleted anywhere withdraws its notification.
 pub fn mail_changed(change: InboxChange, cx: &mut App) {
     let Some(desktop) = cx.try_global::<Desktop>() else {
         return;
@@ -343,17 +342,6 @@ fn target(alert: &Alert) -> Option<MailKey> {
         AlertKind::Message { key, .. } => Some(key),
         AlertKind::Summary { .. } => None,
     }
-}
-
-/// Feeds two messages of the fake Inbox through the notifications after `delay`, so the owner
-/// can check them on a real desktop before sync reaches the app (#13).
-#[cfg(debug_assertions)]
-pub fn demo(delay: std::time::Duration, cx: &mut App) {
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(delay).await;
-        cx.update(|cx| mail_changed(crate::messages::demo_mail(), cx));
-    })
-    .detach();
 }
 
 #[cfg(test)]

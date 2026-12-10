@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use engine::{
-    Account, AccountId, Action, Error, Identities, Identity, ImapSession as _, MessageId, SyncEvent, TlsMode,
-    fetch_body, watch_inbox,
+    Account, AccountId, Action, Error, Identities, Identity, ImapSession as _, InboxChange, InboxChanges,
+    MailboxRole, MessageId, SyncEvent, TlsMode, fetch_body, watch_inbox,
 };
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Task};
 use imap::Session;
@@ -92,6 +92,8 @@ pub enum MailEvent {
     Changed,
     /// A body asked for with [`Mail::body`] arrived, or failed to.
     Body(MessageId),
+    /// Sync stored new mail in an Inbox, or saw Inbox mail read, moved or deleted.
+    Inbox(InboxChange),
 }
 
 /// A message body, or why it isn't here yet.
@@ -115,6 +117,7 @@ enum Report {
     Sync(AccountId, SyncEvent),
     Stopped(AccountId, Error),
     Body(AccountId, MessageId, engine::Result<()>),
+    Inbox(InboxChange),
     /// A newer request came in before the download started, so it never did.
     Skipped(MessageId),
 }
@@ -218,6 +221,26 @@ impl Mail {
 
     pub fn accounts(&self) -> &[AccountState] {
         &self.accounts
+    }
+
+    /// Unread messages in every account's Inbox, as the tray counts them.
+    pub fn inbox_unread(&self) -> usize {
+        let mut unread = 0;
+        for state in &self.accounts {
+            let account = state.account.id;
+            let mailboxes = self.store.mailboxes(account).unwrap_or_default();
+            let counts = self.store.unread_counts(account).unwrap_or_default();
+            unread += counts
+                .iter()
+                .filter(|(id, _)| {
+                    mailboxes
+                        .iter()
+                        .any(|(inbox, mailbox)| inbox == id && mailbox.role == Some(MailboxRole::Inbox))
+                })
+                .map(|(_, count)| count)
+                .sum::<usize>();
+        }
+        unread
     }
 
     /// Whether a sync or a body download is under way.
@@ -445,6 +468,7 @@ impl Mail {
                     self.fetches.remove(&message);
                     cx.emit(MailEvent::Body(message));
                 }
+                Report::Inbox(change) => cx.emit(MailEvent::Inbox(change)),
             }
         }
         if changed {
@@ -549,13 +573,14 @@ async fn run(
     reports: UnboundedSender<Report>,
 ) {
     let sync = async {
-        let mut store = match Store::open(&database, &key) {
+        let store = match Store::open(&database, &key) {
             Ok(store) => store,
             Err(error) => {
                 drop(reports.send(Report::Stopped(account, error.into())));
                 return;
             }
         };
+        let mut store = InboxChanges::new(store, |change| drop(reports.send(Report::Inbox(change))));
         let error = watch_inbox(
             || login.connect(),
             tokio::time::sleep,
@@ -593,7 +618,6 @@ async fn fetch_bodies(
     }
 }
 
-/// The newest of the waiting requests, and the older ones: the user has moved on from those.
 fn newest(first: MessageId, requests: &mut UnboundedReceiver<MessageId>) -> (MessageId, Vec<MessageId>) {
     let mut newest = first;
     let mut older = Vec::new();
@@ -628,7 +652,6 @@ async fn fetch(
     fetch_on(login.connect().await?, store, session, message).await
 }
 
-/// Downloads the body on `imap`, keeping the connection in `session` unless it failed.
 async fn fetch_on(
     mut imap: Session,
     store: &mut Store,
@@ -799,6 +822,50 @@ mod tests {
             mail.busy()
         });
         assert_eq!((busy, heard.take()), (false, Some(MailEvent::Body(MessageId(3)))));
+    }
+
+    #[gpui_kit::test]
+    async fn the_tray_counts_the_unread_mail_of_inboxes_only(cx: &mut TestAppContext) {
+        let (_directory, mail) = open(cx);
+        let unread = mail.update(cx, |mail, cx| {
+            let account = crate::demo::seed(mail.store_mut(), 3).unwrap();
+            let mailboxes = mail.store.mailboxes(account).unwrap();
+            let (archive, _) = mailboxes
+                .iter()
+                .find(|(_, mailbox)| mailbox.role == Some(MailboxRole::Archive))
+                .unwrap();
+            let unread = engine::MessageSummary {
+                uid: engine::Uid::new(1).unwrap(),
+                flags: engine::Flags::default(),
+                envelope: engine::Envelope::default(),
+                modseq: None,
+            };
+            mail.store.add_messages(*archive, &[unread]).unwrap();
+            mail.reload(cx);
+            mail.inbox_unread()
+        });
+        let newsletters = crate::demo::NEWSLETTERS.len();
+        assert_eq!(unread, newsletters + 1);
+    }
+
+    #[gpui_kit::test]
+    async fn what_sync_changed_in_an_inbox_is_announced(cx: &mut TestAppContext) {
+        let (_directory, mail) = open(cx);
+        let heard = Rc::new(Cell::new(None));
+        cx.update(|cx| {
+            let heard = heard.clone();
+            cx.subscribe(&mail, move |_, event: &MailEvent, _| {
+                heard.set(Some(event.clone()))
+            })
+            .detach();
+        });
+        let gone = InboxChange::Gone(vec![engine::MailKey {
+            account: AccountId(1),
+            mailbox: engine::MailboxId(1),
+            uid: engine::Uid::new(4).unwrap(),
+        }]);
+        mail.update(cx, |mail, cx| mail.receive(vec![Report::Inbox(gone.clone())], cx));
+        assert_eq!(heard.take(), Some(MailEvent::Inbox(gone)));
     }
 
     #[test]

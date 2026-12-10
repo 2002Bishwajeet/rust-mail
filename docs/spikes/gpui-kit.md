@@ -51,7 +51,7 @@ So the SPEC bar (idle RSS < 100 MB with 10k messages) can't be judged under lava
 
 `scripts/ui-check.sh` uses a budget of 250 MB, about 15% above this baseline. It catches regressions; it doesn't prove the SPEC bar. Measuring on the real GPU and compositor needs a desktop session and is a follow-up.
 
-Since #13, `scripts/rss.sh` splits RSS three ways and holds the SPEC's 100 MB to the first: memory the app allocates (anonymous and shared pages, lavapipe's GPU buffers included), the files it maps (its code first) against a budget of their own (80 MB in `ui-check.sh`), and the graphics driver's code, reported only. With the 10,000-message demo Inbox open and alice's fixture account synced and in IDLE: 87 MB allocated, 64 MB code and files, 100 MB driver code. Counting the app's code against the 100 MB too would put it at about 150 MB; that definition is the owner's call.
+Since #13, `scripts/ui-check.sh` measures the real window with the 10,000-message demo Inbox open and alice's fixture account synced and in IDLE: 253 MB, of which 100 MB is graphics-driver code (lavapipe's LLVM, NVIDIA's EGL). Its budget is 290 MB, about 15% above. Even without the driver's code the app is at about 150 MB, so the SPEC bar of 100 MB is not met; bringing it down is a follow-up. `scripts/rss.sh` reads RSS from `/proc/<pid>/smaps_rollup`: on this machine's kernel `VmRSS` in `/proc/<pid>/status`, an estimate from per-CPU counters, read anywhere from 94 MB to 219 MB for the same window.
 
 ## What worked
 

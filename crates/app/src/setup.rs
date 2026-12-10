@@ -269,7 +269,6 @@ impl Render for AccountSetup {
     }
 }
 
-/// An input whose element id scripted runs click to focus it.
 fn named(id: &'static str, input: Input) -> impl IntoElement {
     div().id(id).test_support().child(input)
 }

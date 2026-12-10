@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use engine::{AccountId, MailboxId, MessageId, Uid};
+use engine::{AccountId, MailKey, MessageId};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -35,21 +35,6 @@ pub enum BodyView {
     Original,
     /// Text, headings, lists and links only.
     Simplified,
-}
-
-/// The message the reader shows: its copy under `uid` in one mailbox of one account.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MessageKey {
-    pub account: AccountId,
-    pub mailbox: MailboxId,
-    pub uid: Uid,
-}
-
-impl MessageKey {
-    /// Names the reader's elements, so tests and scripts can find them.
-    fn element(self) -> u64 {
-        u64::from(self.uid.get())
-    }
 }
 
 /// A message's body, or why it isn't shown yet.
@@ -90,7 +75,9 @@ impl Body {
 /// What the reader shows for one message.
 #[derive(Debug, Clone)]
 pub struct OpenMessage {
-    pub key: MessageKey,
+    pub key: MailKey,
+    /// Also names the reader's elements. Unlike a UID it belongs to this message alone, in every
+    /// mailbox, so no other message takes over the body's scroll position.
     pub message: MessageId,
     pub subject: SharedString,
     pub sender: SharedString,
@@ -127,7 +114,7 @@ struct Viewport {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Target {
-    key: MessageKey,
+    key: MailKey,
     viewport: Viewport,
     remote: Remote,
 }
@@ -209,7 +196,7 @@ impl Reader {
 
     /// Puts `body` in place of the body of the message under `key`, if that is still shown and
     /// its body still on its way.
-    pub fn set_body(&mut self, key: MessageKey, body: Body, cx: &mut Context<Self>) {
+    pub fn set_body(&mut self, key: MailKey, body: Body, cx: &mut Context<Self>) {
         let shown = self.message.as_mut().filter(|message| message.key == key);
         if let Some(message) = shown.filter(|message| message.body.waiting()) {
             message.body = body;
@@ -228,7 +215,7 @@ impl Reader {
     }
 
     /// The message on screen.
-    pub fn key(&self) -> Option<MessageKey> {
+    pub fn key(&self) -> Option<MailKey> {
         self.message.as_ref().map(|message| message.key)
     }
 
@@ -534,7 +521,7 @@ impl Reader {
     fn render_body(&self, message: &OpenMessage, cx: &Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let space = cx.theme().spacing_tokens();
-        let id = message.key.element();
+        let id = message.message.0;
         if let Some(notice) = self.notice() {
             let retry = ReaderEvent::Retry {
                 account: message.key.account,
@@ -602,7 +589,7 @@ impl Reader {
         match &self.page {
             Some(page) => v_flex()
                 .gap(space.md)
-                .child(render_page_element(page, cx))
+                .child(render_page_element(page, id, cx))
                 .when(page.truncated, |body| {
                     body.child(
                         div()
@@ -654,7 +641,7 @@ impl Render for Reader {
         )
         .absolute()
         .size_full();
-        let id = message.key.element();
+        let id = message.message.0;
         v_flex()
             .flex_1()
             .min_w_0()
@@ -683,7 +670,7 @@ impl Render for Reader {
     }
 }
 
-fn render_page_element(page: &Page, cx: &App) -> impl IntoElement {
+fn render_page_element(page: &Page, id: u64, cx: &App) -> impl IntoElement {
     let hotspots = page
         .links
         .iter()
@@ -712,7 +699,7 @@ fn render_page_element(page: &Page, cx: &App) -> impl IntoElement {
                 .test_support()
         });
     div()
-        .id(("page", page.target.key.element()))
+        .id(("page", id))
         .relative()
         .w(px(page.width))
         .h(px(page.height))
@@ -776,8 +763,12 @@ mod tests {
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use engine::{MailboxId, Uid};
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions, point};
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, Bounds, Entity, InputEvent as _, ScrollDelta, ScrollEvent,
+        TestAppContext, WindowBounds, WindowOptions, point, size,
+    };
 
     use super::*;
 
@@ -786,8 +777,8 @@ mod tests {
         scale: 1.,
     };
 
-    fn key(uid: u32) -> MessageKey {
-        MessageKey {
+    fn key(uid: u32) -> MailKey {
+        MailKey {
             account: AccountId(1),
             mailbox: MailboxId(1),
             uid: Uid::new(uid).unwrap(),
@@ -1178,6 +1169,72 @@ mod tests {
             reader.show(archived, cx);
         });
         assert!(cx.update(|cx| reader.read(cx).waits_for_body()));
+    }
+
+    struct Pane(Entity<Reader>);
+
+    impl Render for Pane {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            v_flex().size_full().child(self.0.clone())
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn a_message_under_the_uid_of_the_last_one_opens_at_the_top(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let long = |stored: u64, mailbox: u64| OpenMessage {
+            message: MessageId(stored),
+            key: MailKey {
+                mailbox: MailboxId(mailbox),
+                ..key(12)
+            },
+            ..message(12, Body::Text("A line of the message\n".repeat(400).into()))
+        };
+        let reader = cx.new(|cx| {
+            let mut reader = Reader::new();
+            reader.show(long(1, 1), cx);
+            reader
+        });
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Default::default(),
+                size(px(800.), px(600.)),
+            ))),
+            ..Default::default()
+        };
+        let shown = reader.clone();
+        let opening = cx.update(|cx| gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Pane(shown))));
+        let (window, _) = opening.await.expect("open the reader window");
+        let settle = |cx: &mut TestAppContext| {
+            for _ in 0..3 {
+                cx.run_until_parked();
+                cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                    .unwrap();
+            }
+        };
+        let top = |cx: &mut TestAppContext, stored: u64| {
+            cx.update_window(window, |_, window, _| {
+                window.find(("plain-text", stored)).bounds().origin.y
+            })
+            .unwrap()
+        };
+        settle(cx);
+        let unscrolled = top(cx, 1);
+        cx.update_window(window, |_, window, cx| {
+            let text = window.find(("plain-text", 1u64)).bounds();
+            let scroll = ScrollEvent {
+                position: text.origin + point(px(10.), px(10.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
+                ..Default::default()
+            };
+            window.dispatch_event(scroll.to_platform_input(), cx);
+        })
+        .unwrap();
+        settle(cx);
+        let scrolled = top(cx, 1);
+        reader.update(cx, |reader, cx| reader.show(long(2, 2), cx));
+        settle(cx);
+        assert_eq!((scrolled < unscrolled, top(cx, 2)), (true, unscrolled));
     }
 
     #[gpui_kit::test]

@@ -1,7 +1,9 @@
 use std::time::{Duration, SystemTime};
 
 use app::{BodyView, Inbox, Mail, MailEvent, Profile, Reader, Remote};
-use engine::{Address, Envelope, Flags, MailboxId, MailboxRole, MessageId, MessageSummary, Uid};
+use engine::{
+    AccountId, Address, Envelope, Flags, MailKey, MailboxId, MailboxRole, MessageId, MessageSummary, Uid,
+};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -11,9 +13,12 @@ use gpui_kit::{
 use mail_store::{Store, ThreadRow};
 use tempfile::TempDir;
 
-/// Generated messages under the five newsletters; the newest newsletter has UID 25.
+/// Generated messages under the five newsletters.
 const GENERATED: usize = 20;
-const NEWEST_UID: u64 = 25;
+/// Stored ids, which name the reader's elements: the generated messages are stored newest first,
+/// then the newsletters.
+const NEWEST_GENERATED: u64 = 1;
+const NEWEST_NEWSLETTER: u64 = GENERATED as u64 + 1;
 
 struct Opened {
     directory: TempDir,
@@ -145,8 +150,12 @@ async fn the_selected_newsletter_is_laid_out_by_blitz(cx: &mut TestAppContext) {
 
 fn page_and_body_widths(cx: &mut TestAppContext, window: AnyWindowHandle) -> (f32, f32) {
     cx.update_window(window, |_, window, _| {
-        let page = window.find(("page", NEWEST_UID)).bounds().size.width;
-        let body = window.find(("message-content", NEWEST_UID)).bounds().size.width;
+        let page = window.find(("page", NEWEST_NEWSLETTER)).bounds().size.width;
+        let body = window
+            .find(("message-content", NEWEST_NEWSLETTER))
+            .bounds()
+            .size
+            .width;
         (f32::from(page), f32::from(body).floor())
     })
     .unwrap()
@@ -224,7 +233,7 @@ async fn the_simplified_text_is_shown_as_markdown(cx: &mut TestAppContext) {
     settle(cx, opened.window);
     let markdown = cx
         .update_window(opened.window, |_, window, _| {
-            window.try_find(("simplified-text", NEWEST_UID))
+            window.try_find(("simplified-text", NEWEST_NEWSLETTER))
         })
         .unwrap();
     assert!(markdown.is_some());
@@ -251,7 +260,7 @@ async fn a_plain_text_message_shows_its_text(cx: &mut TestAppContext) {
     settle(cx, *window);
     let reader = reader(cx, inbox);
     let text = cx.update_window(*window, |_, window, _| {
-        window.try_find(("plain-text", GENERATED as u64))
+        window.try_find(("plain-text", NEWEST_GENERATED))
     });
     assert_eq!(
         (text.unwrap().is_some(), cx.update(|cx| reader.read(cx).notice())),
@@ -386,6 +395,47 @@ async fn opening_a_thread_marks_only_the_message_shown_read_and_lists_the_others
 }
 
 #[gpui_kit::test]
+async fn a_notification_click_opens_its_message_in_its_mailbox_and_marks_it_read(cx: &mut TestAppContext) {
+    let yesterday = SystemTime::now() - Duration::from_secs(24 * 60 * 60);
+    let mut question = envelope("Lunch?", yesterday);
+    question.message_id = Some("lunch@example.org".into());
+    let mut answer = envelope("Re: Lunch?", yesterday + Duration::from_secs(60));
+    answer.in_reply_to = Some("lunch@example.org".into());
+    let mut thread = Vec::new();
+    let Opened { window, inbox, .. } = &open_with(cx, |store| {
+        thread = seed_with(store, vec![(100, question), (101, answer)]);
+    })
+    .await;
+    let (question, answer) = (thread[0], thread[1]);
+    let inbox_id = mailbox(cx, inbox, MailboxRole::Inbox);
+    press(cx, *window, "/");
+    cx.update_window(*window, |_, window, cx| window.input("Weekly", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let key = MailKey {
+        account: AccountId(1),
+        mailbox: inbox_id,
+        uid: Uid::new(100).unwrap(),
+    };
+    cx.update_window(*window, |_, window, cx| {
+        inbox.update(cx, |inbox, cx| inbox.open_message(key, window, cx))
+    })
+    .unwrap();
+    settle(cx, *window);
+    let listed = cx.update(|cx| (inbox.read(cx).current_mailbox(), inbox.read(cx).row_count(cx)));
+    assert_eq!(
+        (
+            listed,
+            selected_row(cx, inbox),
+            shown_uid(cx, inbox),
+            seen(cx, inbox, question),
+            seen(cx, inbox, answer)
+        ),
+        ((Some(inbox_id), 6), Some(5), Some(100), true, false)
+    );
+}
+
+#[gpui_kit::test]
 async fn opening_a_message_with_enter_marks_it_read(cx: &mut TestAppContext) {
     let Opened { window, inbox, .. } = &open_inbox(cx).await;
     let inbox_id = mailbox(cx, inbox, MailboxRole::Inbox);
@@ -442,7 +492,7 @@ async fn a_message_whose_body_is_not_downloaded_says_so_while_offline_until_it_a
     settle(cx, opened.window);
     let text = cx
         .update_window(opened.window, |_, window, _| {
-            window.try_find(("plain-text", 100u64)).is_some()
+            window.try_find(("plain-text", message.0)).is_some()
         })
         .unwrap();
     assert_eq!(

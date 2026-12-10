@@ -16,6 +16,7 @@
 //! wait-idle 60000     wait, in real time, until sync, downloads and rendering are done
 //! appearance dark     switch the theme to light or dark
 //! screenshot out.png  save the window as a PNG
+//! notification-click 1  open UID 1 of the first account's Inbox, as a click on its notification does
 //! ```
 //!
 //! `GPUI_KIT_DRIVER_SIZE=1280x800` sets the window size (the default) at scale factor 1. The
@@ -27,6 +28,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use engine::{MailKey, MailboxRole, Uid};
 use gpui_kit::base::Root;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
@@ -64,6 +66,7 @@ enum Command {
     WaitIdle(Duration),
     Appearance(ThemeMode),
     Screenshot(PathBuf),
+    NotificationClick(u32),
 }
 
 /// `None` for blank lines and `#` comments.
@@ -121,6 +124,11 @@ fn parse(line: &str) -> Result<Option<Command>, String> {
         },
         "screenshot" if !argument.is_empty() => Command::Screenshot(argument.into()),
         "screenshot" => return Err("screenshot: missing path".into()),
+        "notification-click" => Command::NotificationClick(
+            argument
+                .parse()
+                .map_err(|_| format!("notification-click: expected a UID, got {argument:?}"))?,
+        ),
         _ => return Err(format!("unknown command {name:?}")),
     };
     Ok(Some(command))
@@ -251,7 +259,6 @@ impl Driver {
         i32::from(failed)
     }
 
-    /// Runs `f` on the window after a fresh frame, then lets the app settle.
     fn on_window<R>(
         &mut self,
         f: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App) -> Result<R, String>,
@@ -267,7 +274,6 @@ impl Driver {
         result
     }
 
-    /// Extra reply fields, each starting with a comma.
     fn execute(&mut self, command: Command) -> Result<String, String> {
         match command {
             Command::Open(view) => {
@@ -369,6 +375,18 @@ impl Driver {
                     self.cx.advance_clock(IDLE_POLL);
                 }
             }
+            Command::NotificationClick(uid) => {
+                let key = self.first_inbox_key(uid)?;
+                let inbox = self
+                    .inbox
+                    .clone()
+                    .ok_or("notification-click: the window shows no Inbox")?;
+                self.on_window(|window, cx| {
+                    inbox.update(cx, |inbox, cx| inbox.open_message(key, window, cx));
+                    Ok(())
+                })?;
+                Ok(format!(",\"uid\":{uid}"))
+            }
             Command::Appearance(mode) => {
                 self.cx.update(|cx| Theme::change(mode, None, cx));
                 self.cx.run_until_parked();
@@ -395,6 +413,26 @@ impl Driver {
                 ))
             }
         }
+    }
+
+    fn first_inbox_key(&mut self, uid: u32) -> Result<MailKey, String> {
+        let mail = self.mail.clone();
+        let account = self
+            .cx
+            .update(|cx| mail.read(cx).accounts().first().map(|state| state.account.id))
+            .ok_or("notification-click: there is no account")?;
+        let mailboxes = self.cx.update(|cx| mail.read(cx).store().mailboxes(account));
+        let (mailbox, _) = mailboxes
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|(_, mailbox)| mailbox.role == Some(MailboxRole::Inbox))
+            .ok_or("notification-click: the account has no Inbox")?;
+        let uid = Uid::new(uid).ok_or("notification-click: UIDs start at 1")?;
+        Ok(MailKey {
+            account,
+            mailbox,
+            uid,
+        })
     }
 }
 
@@ -500,6 +538,15 @@ mod tests {
             parse("wait-idle 5000"),
             Ok(Some(Command::WaitIdle(Duration::from_secs(5))))
         );
+    }
+
+    #[test]
+    fn notification_click_takes_a_uid() {
+        assert_eq!(
+            parse("notification-click 7"),
+            Ok(Some(Command::NotificationClick(7)))
+        );
+        assert!(parse("notification-click latest").is_err());
     }
 
     #[test]

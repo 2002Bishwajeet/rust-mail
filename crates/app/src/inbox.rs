@@ -4,8 +4,8 @@
 use std::time::SystemTime;
 
 use engine::{
-    AccountId, Action as MailAction, Flags, MailboxId, MailboxRole, MessageId, Messages, StoreMode, Uid,
-    UidValidity,
+    AccountId, Action as MailAction, Flags, MailKey, MailboxId, MailboxRole, MessageId, Messages, StoreMode,
+    Uid, UidValidity,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::actions::{SelectDown, SelectUp};
@@ -26,7 +26,7 @@ use crate::dates;
 use crate::mail::{BodyState, Mail, MailEvent};
 use crate::palette::{self, Entry, Run};
 use crate::reader::{
-    Body, MessageKey, OpenMessage, Reader, ReaderEvent, ThreadEntry, ToggleRemoteContent, ToggleSimplified,
+    Body, OpenMessage, Reader, ReaderEvent, ThreadEntry, ToggleRemoteContent, ToggleSimplified,
 };
 use crate::setup::{AccountSetup, SetupEvent};
 use crate::theme::{self, StyledText as _, TextRole};
@@ -129,7 +129,7 @@ pub struct Inbox {
     search: Entity<InputState>,
     setup: Option<Entity<AccountSetup>>,
     zone: TimeZone,
-    parsing: Option<(MessageKey, Task<()>)>,
+    parsing: Option<(MailKey, Task<()>)>,
     /// The message of the selected thread the user opened from the reader's list of it, shown in
     /// place of the thread's newest.
     opened: Option<MessageId>,
@@ -204,7 +204,6 @@ impl Inbox {
         self.current
     }
 
-    /// Re-reads the accounts and mailboxes, and the list, keeping the selection.
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mail.read(cx).accounts().is_empty() {
             if self.setup.is_none() {
@@ -235,10 +234,10 @@ impl Inbox {
         self.refresh(window, cx);
     }
 
-    /// Loads the list again from the store, keeping the selected thread, or the selected place
-    /// in the list when the thread has left it.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value();
+        let viewing = self.current.filter(|_| query.trim().is_empty());
+        crate::desktop::set_viewing(viewing, cx);
         let store = self.mail.read(cx).store();
         let rows = if !query.trim().is_empty() {
             let found = store.search(&query, SEARCH_RESULTS).unwrap_or_default();
@@ -276,7 +275,6 @@ impl Inbox {
         self.mailboxes.iter().find(|entry| entry.id == mailbox)
     }
 
-    /// The messages of the selected thread in its mailbox, oldest first; none for a search result.
     fn thread_messages(&self, row: &ThreadRow, cx: &App) -> Vec<StoredMessage> {
         if self.list.read(cx).delegate().searching() {
             return Vec::new();
@@ -285,8 +283,6 @@ impl Inbox {
         store.thread_messages(row.mailbox, row.thread).unwrap_or_default()
     }
 
-    /// Shows the selected thread's newest message in the reader, or the one opened from its list
-    /// of the thread, asking for its body when it isn't stored.
     fn show_selected(&mut self, cx: &mut Context<Self>) {
         let Some(row) = self.selected(cx) else {
             self.reader
@@ -311,7 +307,7 @@ impl Inbox {
             });
             return;
         };
-        let key = MessageKey {
+        let key = MailKey {
             account,
             mailbox: shown.mailbox,
             uid,
@@ -339,7 +335,7 @@ impl Inbox {
         if needs_body {
             message.body = match self.mail.update(cx, |mail, _| mail.body(account, shown.message)) {
                 BodyState::Downloaded => {
-                    self.parse(key, shown.message, cx);
+                    self.parse_in_background(key, shown.message, cx);
                     Body::Preparing
                 }
                 BodyState::Fetching => Body::Fetching,
@@ -350,7 +346,6 @@ impl Inbox {
         self.reader.update(cx, |reader, cx| reader.show(message, cx));
     }
 
-    /// The reader's list of a thread of several messages.
     fn thread_entries(&self, messages: &[StoredMessage]) -> Vec<ThreadEntry> {
         if messages.len() < 2 {
             return Vec::new();
@@ -375,9 +370,7 @@ impl Inbox {
             .collect()
     }
 
-    /// Reads and parses a downloaded body off the UI thread, then hands it to the reader if the
-    /// message is still the one shown.
-    fn parse(&mut self, key: MessageKey, message: MessageId, cx: &mut Context<Self>) {
+    fn parse_in_background(&mut self, key: MailKey, message: MessageId, cx: &mut Context<Self>) {
         let bodies = self.mail.read(cx).bodies();
         let parsing = cx.background_spawn(async move {
             match bodies.read(message) {
@@ -396,6 +389,31 @@ impl Inbox {
             .ok();
         });
         self.parsing = Some((key, task));
+    }
+
+    /// Shows the message at `key` in its mailbox's list and in the reader, and marks it read, as a
+    /// click on its notification asks.
+    pub fn open_message(&mut self, key: MailKey, window: &mut Window, cx: &mut Context<Self>) {
+        if self.account_of(key.mailbox).is_none() {
+            return;
+        }
+        let store = self.mail.read(cx).store();
+        let Some(message) = store.message_at(key.mailbox, key.uid).ok().flatten() else {
+            return;
+        };
+        let id = message.id;
+        let row = thread_list::found(message);
+        self.select_mailbox(key.mailbox, window, cx);
+        let Some(index) = self.list.read(cx).delegate().index_of(&row) else {
+            return;
+        };
+        self.opened = Some(id);
+        self.list.update(cx, |list, cx| {
+            list.set_selected_index(Some(IndexPath::new(index)), window, cx);
+            list.scroll_to_selected_item(window, cx);
+        });
+        self.show_selected(cx);
+        self.mark_shown_read(window, cx);
     }
 
     pub(crate) fn select_mailbox(&mut self, mailbox: MailboxId, window: &mut Window, cx: &mut Context<Self>) {
@@ -441,6 +459,7 @@ impl Inbox {
         match event {
             MailEvent::Changed => self.reload(window, cx),
             MailEvent::Body(_) => self.show_selected(cx),
+            MailEvent::Inbox(_) => {}
         }
     }
 
@@ -455,7 +474,7 @@ impl Inbox {
             ListEvent::Select(_) => self.show_selected(cx),
             ListEvent::Confirm(_) => {
                 self.show_selected(cx);
-                self.mark_read(window, cx);
+                self.mark_shown_read(window, cx);
             }
             ListEvent::Cancel => self.show_selected(cx),
         }
@@ -490,7 +509,7 @@ impl Inbox {
             ReaderEvent::Open(message) => {
                 self.opened = Some(message);
                 self.show_selected(cx);
-                self.mark_read(window, cx);
+                self.mark_shown_read(window, cx);
             }
         }
     }
@@ -502,7 +521,6 @@ impl Inbox {
         self.list.update(cx, |list, cx| list.focus(window, cx));
     }
 
-    /// The selected thread's messages in its mailbox, or the selected search result.
     fn selected_messages(&mut self, cx: &mut Context<Self>) -> Option<(ThreadRow, AccountId, Messages)> {
         let row = self.selected(cx)?;
         let uids = if self.list.read(cx).delegate().searching() {
@@ -515,7 +533,6 @@ impl Inbox {
         Some((row, account, messages))
     }
 
-    /// `uids` in `mailbox`, as an action names them.
     fn messages(&self, mailbox: MailboxId, uids: Vec<Uid>) -> Option<(AccountId, Messages)> {
         let mailbox = self.account_of(mailbox)?;
         if uids.is_empty() {
@@ -621,11 +638,11 @@ impl Inbox {
         );
     }
 
-    /// Marks the message the reader shows read; the rest of its thread stays as it is.
-    fn mark_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn mark_shown_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.reader.read(cx).key() else {
             return;
         };
+        crate::desktop::read(key, cx);
         let store = self.mail.read(cx).store();
         let shown = store.message_at(key.mailbox, key.uid).ok().flatten();
         let unread = shown.is_some_and(|message| !message.flags.seen);
@@ -904,7 +921,6 @@ fn role_name(role: MailboxRole) -> &'static str {
     }
 }
 
-/// Every account's mailboxes in sidebar order, with their unread counts.
 fn mailboxes(mail: &Mail) -> Vec<MailboxEntry> {
     let store = mail.store();
     let mut entries = Vec::new();

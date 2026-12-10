@@ -154,7 +154,6 @@ fn mailbox(name: &str, role: Option<MailboxRole>, messages: usize) -> Mailbox {
     }
 }
 
-/// Generated message `index`, counted from the newest, of `count`.
 fn generated(index: usize, count: usize, now: SystemTime, to: &str) -> MessageSummary {
     let number = count - index;
     let replies = index.is_multiple_of(REPLY_EVERY) && index + 1 < count;
