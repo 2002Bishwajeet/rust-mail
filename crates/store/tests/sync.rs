@@ -1040,3 +1040,114 @@ async fn save_queued_while_an_earlier_one_is_on_its_way_replaces_what_that_one_s
     };
     assert_eq!(next, Some(expected));
 }
+
+fn stale(action: Action) -> Action {
+    match action {
+        Action::Flag {
+            messages,
+            mode,
+            flags,
+        } => Action::Flag {
+            messages: Messages {
+                uid_validity: UidValidity::new(9).unwrap(),
+                ..messages
+            },
+            mode,
+            flags,
+        },
+        Action::Move { messages, to } => Action::Move {
+            messages: Messages {
+                uid_validity: UidValidity::new(9).unwrap(),
+                ..messages
+            },
+            to,
+        },
+        Action::Delete { messages } => Action::Delete {
+            messages: Messages {
+                uid_validity: UidValidity::new(9).unwrap(),
+                ..messages
+            },
+        },
+        other => other,
+    }
+}
+
+#[tokio::test]
+async fn queue_refuses_uids_taken_under_another_uid_validity() {
+    let server = server();
+    deliver(&server, "INBOX", [1]);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    let flag = Action::Flag {
+        messages: inbox_messages(&[1]),
+        mode: StoreMode::Add,
+        flags: seen(),
+    };
+    let delete = Action::Delete {
+        messages: inbox_messages(&[1]),
+    };
+    for action in [flag, archive(&[1]), delete] {
+        let result = store.queue(ACCOUNT, &stale(action));
+        assert!(matches!(result, Err(mail_store::Error::StaleUidValidity(_))));
+    }
+    assert_eq!(store.next_action(ACCOUNT).unwrap(), None);
+    assert_eq!(uids(&store, "INBOX"), [1]);
+}
+
+#[tokio::test]
+async fn restart_does_not_make_a_reused_draft_id_replace_another_drafts_copy() {
+    let server = server();
+    let fixture = open();
+    let (path, _dir) = (fixture.path.clone(), fixture.dir);
+    let mut store = fixture.store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    drop(store);
+    let mut store = Store::open(&path, &mail_store::Key::from_bytes([0x11; 32])).unwrap();
+    store.queue(ACCOUNT, &draft_save(2)).unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    assert_eq!(drafts_on_server(&server).await, [raw(1), raw(2)]);
+}
+
+#[tokio::test]
+async fn restart_keeps_a_queued_save_apart_from_a_reused_draft_id() {
+    let server = server();
+    let fixture = open();
+    let (path, _dir) = (fixture.path.clone(), fixture.dir);
+    let mut store = fixture.store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    drop(store);
+    let mut store = Store::open(&path, &mail_store::Key::from_bytes([0x11; 32])).unwrap();
+    store.queue(ACCOUNT, &draft_save(2)).unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    assert_eq!(drafts_on_server(&server).await, [raw(1), raw(2)]);
+}
+
+#[tokio::test]
+async fn cancelled_draft_saves_are_not_replayed_and_its_versions_are_handed_back() {
+    let server = server();
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    store.queue(ACCOUNT, &draft_save(2)).unwrap();
+    let versions = store.cancel_draft(ACCOUNT, 1).unwrap();
+    assert_eq!(store.next_action(ACCOUNT).unwrap(), None);
+    assert_eq!(versions.len(), 1);
+    assert_eq!(store.cancel_draft(ACCOUNT, 1).unwrap(), []);
+}
+
+#[tokio::test]
+async fn replaying_a_save_that_already_reached_the_server_leaves_one_copy() {
+    let server = server();
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    save_draft(&mut session(&server).await, &raw(1), &[])
+        .await
+        .unwrap();
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    assert_eq!(drafts_on_server(&server).await, [raw(1)]);
+}

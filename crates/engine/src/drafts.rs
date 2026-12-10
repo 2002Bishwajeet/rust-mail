@@ -40,8 +40,14 @@ pub async fn save_draft(
         draft: true,
         ..Flags::default()
     };
-    let uid = imap.append(&drafts, message, &flags).await?;
-    let current = current_versions(uid_validity, replaces);
+    let uid = match already_saved(imap, message).await? {
+        Some(uid) => Some(uid),
+        None => imap.append(&drafts, message, &flags).await?,
+    };
+    let current: Vec<SavedDraft> = current_versions(uid_validity, replaces)
+        .into_iter()
+        .filter(|d| Some(d.uid) != uid)
+        .collect();
     let stale = match expunge(imap, &current).await {
         Ok(()) => Vec::new(),
         Err(_) => current,
@@ -50,6 +56,42 @@ pub async fn save_draft(
         saved: uid.map(|uid| SavedDraft { uid_validity, uid }),
         stale,
     })
+}
+
+const HEADER_PEEK: u32 = 8192;
+
+/// The UID in the selected Drafts mailbox of a message with the Message-ID of `message`: an
+/// earlier try of this save that appended before its connection or the app died. `None` when
+/// `message` has no Message-ID.
+async fn already_saved(imap: &mut impl ImapSession, message: &[u8]) -> Result<Option<Uid>> {
+    let Some(id) = message_id(message) else {
+        return Ok(None);
+    };
+    for uid in imap.list_uids().await? {
+        let head = imap.fetch_body_chunk(uid, 0, HEADER_PEEK).await?;
+        if message_id(&head).as_deref() == Some(id.as_str()) {
+            return Ok(Some(uid));
+        }
+    }
+    Ok(None)
+}
+
+fn message_id(message: &[u8]) -> Option<String> {
+    let head = message
+        .split(|&b| b == b'\n')
+        .take_while(|l| !l.trim_ascii().is_empty());
+    head.filter_map(|line| {
+        let line = std::str::from_utf8(line).ok()?;
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("message-id").then(|| {
+            value
+                .trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_owned()
+        })
+    })
+    .find(|id| !id.is_empty())
 }
 
 /// Deletes a saved draft, e.g. once it has been sent.
@@ -173,6 +215,17 @@ mod tests {
         save_draft(&mut imap, b"other", &[]).await.unwrap();
         save_draft(&mut imap, b"v2", &[v1]).await.unwrap();
         assert_eq!(drafts(&mut imap).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn saving_a_message_already_in_drafts_keeps_one_copy() {
+        let server = server();
+        let mut imap = session(&server).await;
+        let message = b"Subject: x\r\nMessage-ID: <a@example.org>\r\n\r\nbody\r\n";
+        let first = save_draft(&mut imap, message, &[]).await.unwrap().saved.unwrap();
+        let again = save_draft(&mut imap, message, &[]).await.unwrap().saved.unwrap();
+        assert_eq!(again, first);
+        assert_eq!(drafts(&mut imap).await.len(), 1);
     }
 
     #[tokio::test]

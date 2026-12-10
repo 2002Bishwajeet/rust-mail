@@ -33,6 +33,8 @@ pub enum Error {
     NoSuchMessage(u64),
     #[error("no stored mailbox {0:?}")]
     NoSuchMailbox(String),
+    #[error("UIDVALIDITY of {0:?} is not the one the action was made under")]
+    StaleUidValidity(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -79,6 +81,7 @@ impl Store {
         ))?;
         let mut store = Store { conn };
         store.migrate()?;
+        store.detach_drafts()?;
         Ok(store)
     }
 
