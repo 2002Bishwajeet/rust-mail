@@ -1,5 +1,5 @@
-use crate::imap::mailbox_with_role;
-use crate::{Flags, ImapSession, MailboxRole, Result, StoreMode, Uid, UidValidity};
+use crate::imap::{delete_messages, mailbox_with_role};
+use crate::{Flags, ImapSession, MailboxRole, Result, Uid, UidValidity};
 
 /// Where a saved draft lives on the server, so the next save can replace it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,12 +67,7 @@ async fn expunge(imap: &mut impl ImapSession, drafts: &[SavedDraft]) -> Result<(
         return Ok(());
     }
     let uids: Vec<Uid> = drafts.iter().map(|d| d.uid).collect();
-    let deleted = Flags {
-        deleted: true,
-        ..Flags::default()
-    };
-    imap.store_flags(&uids, StoreMode::Add, &deleted).await?;
-    imap.expunge(&uids).await
+    delete_messages(imap, &uids).await
 }
 
 #[cfg(test)]

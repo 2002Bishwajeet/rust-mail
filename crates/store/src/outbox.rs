@@ -1,0 +1,144 @@
+use engine::{AccountId, Action, MailboxId, Messages, StoreMode, Uid, UidValidity};
+use rusqlite::types::Type;
+use rusqlite::{OptionalExtension, Row, Transaction, params};
+
+use crate::messages::{flag_bits, flags_from, flags_of, non_zero, remove_copies, set_flags};
+use crate::{Error, Result, Store};
+
+const MODES: [(StoreMode, &str); 3] = [
+    (StoreMode::Add, "add"),
+    (StoreMode::Remove, "remove"),
+    (StoreMode::Replace, "replace"),
+];
+
+impl Store {
+    /// Applies `action` to the stored messages and queues it for the server, in one transaction,
+    /// so the local change and the promise to make it on the server can't part.
+    pub fn queue(&mut self, account: AccountId, action: &Action) -> Result<()> {
+        let tx = self.write()?;
+        match action {
+            Action::Flag {
+                messages,
+                mode,
+                flags,
+            } => {
+                let mailbox = mailbox_id(&tx, account, &messages.mailbox)?;
+                for &uid in &messages.uids {
+                    if let Some(mut stored) = flags_of(&tx, mailbox, uid)?
+                        && stored.apply(*mode, flags)
+                    {
+                        set_flags(&tx, mailbox, uid, &stored, None)?;
+                    }
+                }
+            }
+            Action::Move { messages, .. } | Action::Delete { messages } => {
+                let mailbox = mailbox_id(&tx, account, &messages.mailbox)?;
+                remove_copies(&tx, mailbox, &messages.uids)?;
+            }
+            Action::AppendDraft { .. } => {}
+        }
+        insert(&tx, account, action)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The oldest action queued for `account`, with its queue id.
+    pub fn next_action(&self, account: AccountId) -> Result<Option<(u64, Action)>> {
+        let action = self.conn.query_row(
+            "SELECT id, action, mailbox, uid_validity, uids, mode, flags, keywords, target, message
+             FROM outbox WHERE account_id = ?1 ORDER BY id LIMIT 1",
+            [account.0],
+            |row| Ok((row.get(0)?, queued(row)?)),
+        );
+        Ok(action.optional()?)
+    }
+
+    pub fn dequeue(&mut self, id: u64) -> Result<()> {
+        self.conn.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+        Ok(())
+    }
+}
+
+fn mailbox_id(tx: &Transaction, account: AccountId, name: &str) -> Result<MailboxId> {
+    tx.query_row(
+        "SELECT id FROM mailboxes WHERE account_id = ?1 AND name = ?2",
+        params![account.0, name],
+        |row| Ok(MailboxId(row.get(0)?)),
+    )
+    .optional()?
+    .ok_or_else(|| Error::NoSuchMailbox(name.to_owned()))
+}
+
+fn insert(tx: &Transaction, account: AccountId, action: &Action) -> Result<()> {
+    let (kind, messages, mode, flags, target, message) = match action {
+        Action::Flag {
+            messages,
+            mode,
+            flags,
+        } => ("flag", Some(messages), Some(*mode), Some(flags), None, None),
+        Action::Move { messages, to } => ("move", Some(messages), None, None, Some(to), None),
+        Action::Delete { messages } => ("delete", Some(messages), None, None, None, None),
+        Action::AppendDraft { message } => ("draft", None, None, None, None, Some(message)),
+    };
+    let uids = messages.map(|m| {
+        let uids: Vec<String> = m.uids.iter().map(|uid| uid.get().to_string()).collect();
+        uids.join(" ")
+    });
+    tx.execute(
+        "INSERT INTO outbox (account_id, action, mailbox, uid_validity, uids, mode, flags, keywords,
+         target, message) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            account.0,
+            kind,
+            messages.map(|m| &m.mailbox),
+            messages.map(|m| m.uid_validity.get()),
+            uids,
+            mode.and_then(|mode| MODES.iter().find(|(m, _)| *m == mode).map(|(_, name)| *name)),
+            flags.map(flag_bits),
+            flags.map(|f| f.keywords.join(" ")),
+            target,
+            message,
+        ],
+    )?;
+    Ok(())
+}
+
+fn queued(row: &Row) -> rusqlite::Result<Action> {
+    let kind: String = row.get(1)?;
+    if kind == "draft" {
+        return Ok(Action::AppendDraft { message: row.get(9)? });
+    }
+    let uids: String = row.get(4)?;
+    let messages = Messages {
+        mailbox: row.get(2)?,
+        uid_validity: non_zero(UidValidity::new(row.get(3)?))?,
+        uids: uids
+            .split_whitespace()
+            .map(|n| non_zero(n.parse().ok().and_then(Uid::new)))
+            .collect::<rusqlite::Result<_>>()?,
+    };
+    match kind.as_str() {
+        "flag" => {
+            let mode: String = row.get(5)?;
+            Ok(Action::Flag {
+                messages,
+                mode: MODES
+                    .iter()
+                    .find(|(_, name)| *name == mode)
+                    .map(|(m, _)| *m)
+                    .ok_or_else(|| unknown(5, &mode))?,
+                flags: flags_from(row.get(6)?, &row.get::<_, String>(7)?),
+            })
+        }
+        "move" => Ok(Action::Move {
+            messages,
+            to: row.get(8)?,
+        }),
+        "delete" => Ok(Action::Delete { messages }),
+        _ => Err(unknown(1, &kind)),
+    }
+}
+
+fn unknown(column: usize, value: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(column, Type::Text, format!("unknown {value:?}").into())
+}

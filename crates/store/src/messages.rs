@@ -1,16 +1,12 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use engine::{
-    Account, AccountId, Address, Envelope, Flags, Identities, Identity, Mailbox, MailboxRole, MessageId,
-    MessageSummary, ModSeq, SyncState, ThreadId, TlsMode, Uid, UidValidity,
+    Account, AccountId, Address, Envelope, FlagUpdate, Flags, Identities, Identity, Mailbox, MailboxId,
+    MailboxRole, MessageId, MessageSummary, ModSeq, SyncState, ThreadId, TlsMode, Uid, UidValidity,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::{Error, Result, Store, contacts, thread};
-
-/// Local identifier of a stored mailbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct MailboxId(pub u64);
 
 /// A stored message with one of its mailbox copies: the first one stored. `summary` holds that
 /// copy's UID, flags and modseq.
@@ -29,6 +25,9 @@ const MESSAGE_COLUMNS: &str = "m.id, c.mailbox_id, m.thread_id, m.body_fetched, 
 
 const FIRST_COPY: &str = "JOIN mailbox_messages c ON c.rowid = \
     (SELECT min(rowid) FROM mailbox_messages WHERE message_id = m.id)";
+
+const MAILBOX_COLUMNS: &str =
+    "b.id, b.name, b.delimiter, b.role, b.uid_validity, b.uid_next, b.message_count, b.highest_modseq";
 
 impl Store {
     /// Inserts or replaces the account and its identities.
@@ -148,14 +147,7 @@ impl Store {
         if let (Some((id, Some(old))), Some(new)) = (stored, sync)
             && old != new.uid_validity.get()
         {
-            tx.execute(
-                "DELETE FROM messages WHERE id IN
-                 (SELECT message_id FROM mailbox_messages WHERE mailbox_id = ?1)
-                 AND NOT EXISTS (SELECT 1 FROM mailbox_messages c
-                     WHERE c.message_id = messages.id AND c.mailbox_id != ?1)",
-                [id],
-            )?;
-            tx.execute("DELETE FROM mailbox_messages WHERE mailbox_id = ?1", [id])?;
+            empty_mailbox(&tx, MailboxId(id))?;
         }
         let id = tx.query_row(
             "INSERT INTO mailboxes (account_id, name, delimiter, role, uid_validity, uid_next,
@@ -182,30 +174,60 @@ impl Store {
         Ok(MailboxId(id))
     }
 
+    /// Deletes the mailbox with its copies, and every message left with no copy.
+    pub fn remove_mailbox(&mut self, mailbox: MailboxId) -> Result<()> {
+        let tx = self.write()?;
+        empty_mailbox(&tx, mailbox)?;
+        tx.execute("DELETE FROM mailboxes WHERE id = ?1", [mailbox.0])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn mailboxes(&self, account: AccountId) -> Result<Vec<(MailboxId, Mailbox)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, delimiter, role, uid_validity, uid_next, message_count,
-             highest_modseq FROM mailboxes WHERE account_id = ?1 ORDER BY name",
-        )?;
-        let rows = stmt.query_map([account.0], |row| {
-            let sync = match (row.get(4)?, row.get(5)?) {
-                (Some(validity), Some(next)) => Some(SyncState {
-                    uid_validity: non_zero(UidValidity::new(validity))?,
-                    uid_next: non_zero(Uid::new(next))?,
-                    message_count: row.get(6)?,
-                    highest_modseq: row.get::<_, Option<u64>>(7)?.and_then(ModSeq::new),
-                }),
-                _ => None,
-            };
-            let mailbox = Mailbox {
-                name: row.get(1)?,
-                delimiter: row.get::<_, Option<String>>(2)?.and_then(|d| d.chars().next()),
-                role: row.get::<_, Option<String>>(3)?.as_deref().and_then(parse_role),
-                sync,
-            };
-            Ok((MailboxId(row.get(0)?), mailbox))
-        })?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MAILBOX_COLUMNS} FROM mailboxes b WHERE b.account_id = ?1 ORDER BY b.name"
+        ))?;
+        let rows = stmt.query_map([account.0], stored_mailbox)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The UIDs stored in `mailbox`, ascending.
+    pub fn uids(&self, mailbox: MailboxId) -> Result<Vec<Uid>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT uid FROM mailbox_messages WHERE mailbox_id = ?1 ORDER BY uid")?;
+        let rows = stmt.query_map([mailbox.0], |row| non_zero(Uid::new(row.get(0)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Sets the flags of the stored copies among `updates`; other UIDs are skipped.
+    pub fn update_flags(&mut self, mailbox: MailboxId, updates: &[FlagUpdate]) -> Result<()> {
+        let tx = self.write()?;
+        for update in updates {
+            set_flags(&tx, mailbox, update.uid, &update.flags, update.modseq)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Takes `uids` out of `mailbox`, and deletes every message left in no mailbox.
+    pub fn remove_messages(&mut self, mailbox: MailboxId, uids: &[Uid]) -> Result<()> {
+        let tx = self.write()?;
+        remove_copies(&tx, mailbox, uids)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The mailbox of the first stored copy of `message`, and its UID there.
+    pub fn copy_of(&self, message: MessageId) -> Result<Option<(Mailbox, Uid)>> {
+        let sql = format!(
+            "SELECT {MAILBOX_COLUMNS}, c.uid FROM mailbox_messages c
+             JOIN mailboxes b ON b.id = c.mailbox_id WHERE c.message_id = ?1 ORDER BY c.rowid LIMIT 1"
+        );
+        let copy = self.conn.query_row(&sql, [message.0], |row| {
+            Ok((stored_mailbox(row)?.1, non_zero(Uid::new(row.get(8)?))?))
+        });
+        Ok(copy.optional()?)
     }
 
     /// Stores new messages of one mailbox. A message whose Message-ID the account already has
@@ -254,6 +276,18 @@ impl Store {
         load(&self.conn, id)
     }
 
+    /// The message stored as `uid` in `mailbox`, with that copy's UID, flags and modseq.
+    pub fn message_at(&self, mailbox: MailboxId, uid: Uid) -> Result<Option<StoredMessage>> {
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM mailbox_messages c JOIN messages m ON m.id = c.message_id
+             WHERE c.mailbox_id = ?1 AND c.uid = ?2"
+        );
+        let message = self
+            .conn
+            .query_row(&sql, params![mailbox.0, uid.get()], stored_message);
+        Ok(message.optional()?)
+    }
+
     /// The messages of a thread, oldest first.
     pub fn thread(&self, thread: ThreadId) -> Result<Vec<StoredMessage>> {
         let mut stmt = self.conn.prepare(&format!(
@@ -282,6 +316,11 @@ impl Store {
         index(&tx, id.0, &message.summary.envelope, text)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Stores the raw message compressed and indexes its readable text.
+    pub fn save_body(&mut self, id: MessageId, raw: &[u8]) -> Result<()> {
+        self.set_body(id, raw, &mail_mime::parse(raw).plain_text())
     }
 
     /// The raw message, if its body has been fetched.
@@ -352,6 +391,70 @@ fn insert_copy(tx: &Transaction, id: u64, mailbox: MailboxId, message: &MessageS
     Ok(())
 }
 
+/// Leaves `modseq` as stored when `None`.
+pub(crate) fn set_flags(
+    tx: &Transaction,
+    mailbox: MailboxId,
+    uid: Uid,
+    flags: &Flags,
+    modseq: Option<ModSeq>,
+) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE mailbox_messages SET flags = ?3, keywords = ?4, modseq = coalesce(?5, modseq)
+         WHERE mailbox_id = ?1 AND uid = ?2",
+    )?
+    .execute(params![
+        mailbox.0,
+        uid.get(),
+        flag_bits(flags),
+        flags.keywords.join(" "),
+        modseq.map(ModSeq::get),
+    ])?;
+    Ok(())
+}
+
+/// The flags stored for `uid` in `mailbox`, if it is stored there.
+pub(crate) fn flags_of(tx: &Transaction, mailbox: MailboxId, uid: Uid) -> Result<Option<Flags>> {
+    Ok(tx
+        .prepare_cached("SELECT flags, keywords FROM mailbox_messages WHERE mailbox_id = ?1 AND uid = ?2")?
+        .query_row(params![mailbox.0, uid.get()], |row| {
+            Ok(flags_from(row.get(0)?, &row.get::<_, String>(1)?))
+        })
+        .optional()?)
+}
+
+/// Drops every copy in `mailbox`, and every message left with no copy.
+fn empty_mailbox(tx: &Transaction, mailbox: MailboxId) -> Result<()> {
+    tx.execute(
+        "DELETE FROM messages WHERE id IN
+         (SELECT message_id FROM mailbox_messages WHERE mailbox_id = ?1)
+         AND NOT EXISTS (SELECT 1 FROM mailbox_messages c
+             WHERE c.message_id = messages.id AND c.mailbox_id != ?1)",
+        [mailbox.0],
+    )?;
+    tx.execute("DELETE FROM mailbox_messages WHERE mailbox_id = ?1", [mailbox.0])?;
+    Ok(())
+}
+
+pub(crate) fn remove_copies(tx: &Transaction, mailbox: MailboxId, uids: &[Uid]) -> Result<()> {
+    let mut remove = tx.prepare_cached(
+        "DELETE FROM mailbox_messages WHERE mailbox_id = ?1 AND uid = ?2 RETURNING message_id",
+    )?;
+    let mut remove_orphan = tx.prepare_cached(
+        "DELETE FROM messages WHERE id = ?1
+         AND NOT EXISTS (SELECT 1 FROM mailbox_messages WHERE message_id = ?1)",
+    )?;
+    for uid in uids {
+        let message: Option<u64> = remove
+            .query_row(params![mailbox.0, uid.get()], |row| row.get(0))
+            .optional()?;
+        if let Some(message) = message {
+            remove_orphan.execute([message])?;
+        }
+    }
+    Ok(())
+}
+
 fn insert_message(tx: &Transaction, account: AccountId, envelope: &Envelope) -> Result<u64> {
     let mut stmt = tx.prepare_cached(
         "INSERT INTO messages (account_id, sender, recipients, cc, subject, date, message_id,
@@ -406,9 +509,27 @@ fn match_expression(query: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" "))
 }
 
+/// A row of [`MAILBOX_COLUMNS`].
+fn stored_mailbox(row: &Row) -> rusqlite::Result<(MailboxId, Mailbox)> {
+    let sync = match (row.get(4)?, row.get(5)?) {
+        (Some(validity), Some(next)) => Some(SyncState {
+            uid_validity: non_zero(UidValidity::new(validity))?,
+            uid_next: non_zero(Uid::new(next))?,
+            message_count: row.get(6)?,
+            highest_modseq: row.get::<_, Option<u64>>(7)?.and_then(ModSeq::new),
+        }),
+        _ => None,
+    };
+    let mailbox = Mailbox {
+        name: row.get(1)?,
+        delimiter: row.get::<_, Option<String>>(2)?.and_then(|d| d.chars().next()),
+        role: row.get::<_, Option<String>>(3)?.as_deref().and_then(parse_role),
+        sync,
+    };
+    Ok((MailboxId(row.get(0)?), mailbox))
+}
+
 fn stored_message(row: &Row) -> rusqlite::Result<StoredMessage> {
-    let flags = row.get::<_, u8>(6)?;
-    let keywords: String = row.get(7)?;
     let refs: String = row.get(15)?;
     Ok(StoredMessage {
         id: MessageId(row.get(0)?),
@@ -418,14 +539,7 @@ fn stored_message(row: &Row) -> rusqlite::Result<StoredMessage> {
         summary: MessageSummary {
             uid: non_zero(Uid::new(row.get(4)?))?,
             modseq: row.get::<_, Option<u64>>(5)?.and_then(ModSeq::new),
-            flags: Flags {
-                seen: flags & SEEN != 0,
-                answered: flags & ANSWERED != 0,
-                flagged: flags & FLAGGED != 0,
-                deleted: flags & DELETED != 0,
-                draft: flags & DRAFT != 0,
-                keywords: keywords.split_whitespace().map(String::from).collect(),
-            },
+            flags: flags_from(row.get(6)?, &row.get::<_, String>(7)?),
             envelope: Envelope {
                 from: decode_addresses(&row.get::<_, String>(8)?),
                 to: decode_addresses(&row.get::<_, String>(9)?),
@@ -448,7 +562,18 @@ const FLAGGED: u8 = 4;
 const DELETED: u8 = 8;
 const DRAFT: u8 = 16;
 
-fn flag_bits(flags: &Flags) -> u8 {
+pub(crate) fn flags_from(bits: u8, keywords: &str) -> Flags {
+    Flags {
+        seen: bits & SEEN != 0,
+        answered: bits & ANSWERED != 0,
+        flagged: bits & FLAGGED != 0,
+        deleted: bits & DELETED != 0,
+        draft: bits & DRAFT != 0,
+        keywords: keywords.split_whitespace().map(String::from).collect(),
+    }
+}
+
+pub(crate) fn flag_bits(flags: &Flags) -> u8 {
     [
         (flags.seen, SEEN),
         (flags.answered, ANSWERED),
@@ -490,7 +615,7 @@ fn address_text(list: &[Address]) -> String {
     words.join(" ")
 }
 
-fn non_zero<T>(value: Option<T>) -> rusqlite::Result<T> {
+pub(crate) fn non_zero<T>(value: Option<T>) -> rusqlite::Result<T> {
     value.ok_or_else(|| rusqlite::Error::IntegralValueOutOfRange(0, 0))
 }
 

@@ -3,7 +3,9 @@
 mod agent_log;
 mod contacts;
 mod key;
+mod local;
 mod messages;
+mod outbox;
 mod thread;
 
 use std::fs::File;
@@ -16,7 +18,7 @@ pub use agent_log::AgentCall;
 #[cfg(any(test, feature = "testing"))]
 pub use key::TestKey;
 pub use key::{Key, KeySource, KeyringKey};
-pub use messages::{MailboxId, StoredMessage};
+pub use messages::StoredMessage;
 
 /// Store errors. Messages are owned strings so the enum crosses FFI unchanged (ADR-0005).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -29,6 +31,8 @@ pub enum Error {
     Database(String),
     #[error("no stored message {0}")]
     NoSuchMessage(u64),
+    #[error("no stored mailbox {0:?}")]
+    NoSuchMailbox(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -42,6 +46,7 @@ impl From<rusqlite::Error> for Error {
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_contacts.sql"),
+    include_str!("../migrations/0003_outbox_actions.sql"),
 ];
 
 /// One profile's database. Not `Sync`: give each thread its own `Store`.

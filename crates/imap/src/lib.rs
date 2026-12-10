@@ -101,30 +101,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         })
     }
 
-    /// SELECT with QRESYNC (RFC 7162 §3.2.5): the mailbox state plus the UID ranges expunged
-    /// since `modseq`, which the server reports as VANISHED (EARLIER). The ranges may span UIDs
-    /// the caller never had, up to `1:4294967295`; intersect them with the cached UIDs. Needs
-    /// a prior [`login`] on a server offering QRESYNC; a changed UIDVALIDITY reports none.
-    ///
-    /// [`login`]: ImapSession::login
-    pub async fn select_qresync(
-        &mut self,
-        mailbox: &str,
-        uid_validity: UidValidity,
-        modseq: ModSeq,
-    ) -> Result<(SyncState, Vec<UidRange>)> {
-        self.conn.updates.begin_select();
-        let known = NonZeroU32::new(uid_validity.get()).unwrap_or(NonZeroU32::MIN);
-        let data = self
-            .conn
-            .select_qresync(mailbox_arg(mailbox)?, known, modseq.get(), &self.capabilities)
-            .await
-            .map_err(|e| select_error(e, mailbox))?
-            .data;
-        let vanished = convert::uid_ranges(&data.vanished_earlier);
-        Ok((convert::sync_state(&data)?, vanished))
-    }
-
     fn condstore(&self) -> bool {
         self.capabilities
             .iter()
@@ -147,6 +123,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             return Err(Error::Protocol(undecoded(out.skipped.len(), &out.partial)));
         }
         Ok(out.data.into_values().collect())
+    }
+
+    async fn flag_updates(
+        &mut self,
+        set: SequenceSet,
+        modifiers: Vec<FetchModifier>,
+    ) -> Result<Vec<FlagUpdate>> {
+        let mut items = vec![MessageDataItemName::Uid, MessageDataItemName::Flags];
+        if self.condstore() {
+            items.push(MessageDataItemName::ModSeq);
+        }
+        let fetched = self.fetch(set, items, modifiers).await?;
+        let mut updates: Vec<FlagUpdate> = fetched
+            .iter()
+            .filter_map(|items| Fetched::new(items.as_ref()).flag_update())
+            .collect();
+        updates.sort_by_key(|update| update.uid);
+        Ok(updates)
     }
 }
 
@@ -208,6 +202,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
         convert::sync_state(&data)
     }
 
+    /// Needs a prior [`login`](ImapSession::login), which enables QRESYNC when offered.
+    async fn select_qresync(
+        &mut self,
+        mailbox: &str,
+        uid_validity: UidValidity,
+        modseq: ModSeq,
+    ) -> Result<(SyncState, Option<Vec<UidRange>>)> {
+        if !self.capabilities.contains(&Capability::QResync) {
+            return Ok((self.select(mailbox).await?, None));
+        }
+        self.conn.updates.begin_select();
+        let known = NonZeroU32::new(uid_validity.get()).unwrap_or(NonZeroU32::MIN);
+        let data = self
+            .conn
+            .select_qresync(mailbox_arg(mailbox)?, known, modseq.get(), &self.capabilities)
+            .await
+            .map_err(|e| select_error(e, mailbox))?
+            .data;
+        let vanished = convert::uid_ranges(&data.vanished_earlier);
+        Ok((convert::sync_state(&data)?, Some(vanished)))
+    }
+
     async fn fetch_summaries(&mut self, uids: UidRange) -> Result<Vec<MessageSummary>> {
         let references = AString::try_from("REFERENCES").map_err(invalid)?;
         let mut items = vec![
@@ -233,26 +249,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
         Ok(summaries)
     }
 
+    async fn fetch_flags(&mut self, uids: UidRange) -> Result<Vec<FlagUpdate>> {
+        let mut updates = self.flag_updates(convert::uid_range(uids), Vec::new()).await?;
+        updates.retain(|update| uids.contains(update.uid));
+        Ok(updates)
+    }
+
     async fn fetch_flags_changed_since(&mut self, modseq: ModSeq) -> Result<Vec<FlagUpdate>> {
         if !self.condstore() {
             return Err(Error::Protocol("server lacks CONDSTORE".into()));
         }
         let since = NonZeroU64::new(modseq.get()).unwrap_or(NonZeroU64::MIN);
         let all = Sequence::Range(SeqOrUid::Value(NonZeroU32::MIN), SeqOrUid::Asterisk).into();
-        let items = vec![
-            MessageDataItemName::Uid,
-            MessageDataItemName::Flags,
-            MessageDataItemName::ModSeq,
-        ];
-        let fetched = self
-            .fetch(all, items, vec![FetchModifier::ChangedSince(since)])
-            .await?;
-        let mut updates: Vec<FlagUpdate> = fetched
-            .iter()
-            .filter_map(|items| Fetched::new(items.as_ref()).flag_update())
-            .collect();
-        updates.sort_by_key(|update| update.uid);
-        Ok(updates)
+        self.flag_updates(all, vec![FetchModifier::ChangedSince(since)])
+            .await
     }
 
     async fn list_uids(&mut self) -> Result<Vec<Uid>> {
@@ -561,7 +571,7 @@ mod tests {
             .select_qresync("INBOX", UidValidity::new(7).unwrap(), ModSeq::new(53).unwrap())
             .await
             .unwrap();
-        assert_eq!(vanished, [range(1, u32::MAX)]);
+        assert_eq!(vanished, Some(vec![range(1, u32::MAX)]));
     }
 
     #[tokio::test]

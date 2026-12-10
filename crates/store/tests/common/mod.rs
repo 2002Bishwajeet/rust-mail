@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 
 use engine::{
-    Account, AccountId, Address, Envelope, Flags, Identities, Identity, Mailbox, MailboxRole, MessageSummary,
-    TlsMode, Uid,
+    Account, AccountId, Address, Envelope, Flags, Identities, Identity, Mailbox, MailboxId, MailboxRole,
+    MessageSummary, TlsMode, Uid,
 };
-use mail_store::{Key, MailboxId, Store};
+use mail_store::{Key, Store};
 use tempfile::TempDir;
 
 pub struct Fixture {

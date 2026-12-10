@@ -175,7 +175,7 @@ async fn flags_changed_since_modseq_lists_only_the_stored_message() {
     assert_eq!(updates.len(), 1, "{updates:?}");
     assert_eq!(updates[0].uid, uid(5));
     assert!(updates[0].flags.flagged);
-    assert!(updates[0].modseq > before);
+    assert!(updates[0].modseq > Some(before));
 }
 
 #[tokio::test]
@@ -316,7 +316,7 @@ async fn qresync_reports_vanished_uids_on_reconnect_after_a_delete() {
         .select_qresync("INBOX", before.uid_validity, before.highest_modseq.unwrap())
         .await
         .unwrap();
-    assert_eq!(vanished, [range(3, 4)]);
+    assert_eq!(vanished, Some(vec![range(3, 4)]));
     assert_eq!(after.message_count, before.message_count - 2);
 }
 

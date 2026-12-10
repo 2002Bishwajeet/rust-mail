@@ -176,7 +176,7 @@ impl<'a> Fetched<'a> {
         Some(FlagUpdate {
             uid: self.uid?,
             flags: self.flags?,
-            modseq: self.modseq?,
+            modseq: self.modseq,
         })
     }
 }
@@ -459,7 +459,7 @@ mod tests {
                     flagged: true,
                     ..Flags::default()
                 },
-                modseq: ModSeq::new(60).unwrap(),
+                modseq: ModSeq::new(60),
             })
         );
     }

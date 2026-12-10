@@ -1,0 +1,60 @@
+use engine::{AccountId, Action, FlagUpdate, LocalStore, Mailbox, MailboxId, MessageId, MessageSummary, Uid};
+
+use crate::{Error, Store};
+
+impl From<Error> for engine::Error {
+    fn from(error: Error) -> Self {
+        engine::Error::Store(error.to_string())
+    }
+}
+
+impl LocalStore for Store {
+    fn mailboxes(&self, account: AccountId) -> engine::Result<Vec<(MailboxId, Mailbox)>> {
+        Ok(Store::mailboxes(self, account)?)
+    }
+
+    fn save_mailbox(&mut self, account: AccountId, mailbox: &Mailbox) -> engine::Result<MailboxId> {
+        Ok(Store::save_mailbox(self, account, mailbox)?)
+    }
+
+    fn remove_mailbox(&mut self, mailbox: MailboxId) -> engine::Result<()> {
+        Ok(Store::remove_mailbox(self, mailbox)?)
+    }
+
+    fn uids(&self, mailbox: MailboxId) -> engine::Result<Vec<Uid>> {
+        Ok(Store::uids(self, mailbox)?)
+    }
+
+    fn add_messages(&mut self, mailbox: MailboxId, messages: &[MessageSummary]) -> engine::Result<()> {
+        Store::add_messages(self, mailbox, messages)?;
+        Ok(())
+    }
+
+    fn update_flags(&mut self, mailbox: MailboxId, updates: &[FlagUpdate]) -> engine::Result<()> {
+        Ok(Store::update_flags(self, mailbox, updates)?)
+    }
+
+    fn remove_messages(&mut self, mailbox: MailboxId, uids: &[Uid]) -> engine::Result<()> {
+        Ok(Store::remove_messages(self, mailbox, uids)?)
+    }
+
+    fn body(&self, message: MessageId) -> engine::Result<Option<Vec<u8>>> {
+        Ok(Store::body(self, message)?)
+    }
+
+    fn copy_of(&self, message: MessageId) -> engine::Result<Option<(Mailbox, Uid)>> {
+        Ok(Store::copy_of(self, message)?)
+    }
+
+    fn save_body(&mut self, message: MessageId, raw: &[u8]) -> engine::Result<()> {
+        Ok(Store::save_body(self, message, raw)?)
+    }
+
+    fn next_action(&self, account: AccountId) -> engine::Result<Option<(u64, Action)>> {
+        Ok(Store::next_action(self, account)?)
+    }
+
+    fn dequeue(&mut self, id: u64) -> engine::Result<()> {
+        Ok(Store::dequeue(self, id)?)
+    }
+}

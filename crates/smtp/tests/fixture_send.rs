@@ -127,7 +127,20 @@ impl ImapSession for Imap {
         })
     }
 
+    async fn select_qresync(
+        &mut self,
+        _mailbox: &str,
+        _uid_validity: UidValidity,
+        _modseq: ModSeq,
+    ) -> Result<(SyncState, Option<Vec<UidRange>>)> {
+        not_needed()
+    }
+
     async fn fetch_summaries(&mut self, _uids: UidRange) -> Result<Vec<MessageSummary>> {
+        not_needed()
+    }
+
+    async fn fetch_flags(&mut self, _uids: UidRange) -> Result<Vec<FlagUpdate>> {
         not_needed()
     }
 

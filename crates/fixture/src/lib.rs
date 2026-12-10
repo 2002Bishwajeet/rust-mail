@@ -70,6 +70,12 @@ pub fn reset() {
     run("seed.sh");
 }
 
+/// Stops the server, keeping its data, as an outage would: connections drop and new ones are
+/// refused until [`start`].
+pub fn stop() {
+    run("stop.sh");
+}
+
 /// Number of messages [`reset`] puts in alice's `mailbox` (`INBOX`, `Archive` or `Sent`).
 pub fn seeded(mailbox: &str) -> usize {
     let dir = scripts().join("corpus").join(mailbox);
