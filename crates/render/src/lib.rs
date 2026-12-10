@@ -9,6 +9,7 @@ mod net;
 
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,7 @@ use blitz_dom::util::Color;
 use blitz_dom::{DocumentConfig, FontContext, UserAgentStylesheet, local_name};
 use blitz_html::HtmlDocument;
 use blitz_paint::paint_scene;
+use blitz_traits::net::{AbortController, AbortSignal};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use mail_mime::SanitizedHtml;
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
@@ -117,6 +119,26 @@ pub struct Rect {
     pub height: f32,
 }
 
+/// The renders of one message. [Cancelling](Self::cancel) it stops them while they wait on the
+/// network and between paint bands. While remote content is allowed they share what they fetch,
+/// so laying the message out again at another width fetches nothing new, and its cap on
+/// requests and bytes holds across them.
+#[derive(Clone, Default)]
+pub struct Session {
+    cancelled: Arc<AtomicBool>,
+    fetched: Arc<net::Fetched>,
+}
+
+impl Session {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
 /// Blitz could not render the message: it panicked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub String);
@@ -130,19 +152,42 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Lays out and paints `html` `width` logical pixels wide at `scale` physical pixels per
-/// logical one. Blocking and CPU-bound, and with [`Remote::Allowed`] it waits on the network:
-/// call it off the UI thread.
-pub fn render(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> Result<Page, Error> {
-    catch(|| render_page(html, width, scale, remote))
+/// logical one, or `None` once `session` is cancelled. Blocking and CPU-bound, and with
+/// [`Remote::Allowed`] it waits on the network: call it off the UI thread. Fetches still
+/// waiting when it returns are dropped.
+pub fn render(
+    html: &SanitizedHtml,
+    width: f32,
+    scale: f32,
+    remote: Remote,
+    session: &Session,
+) -> Result<Option<Page>, Error> {
+    let fetches = AbortController::default();
+    let page = catch(|| render_page(html, width, scale, remote, session, &fetches.signal));
+    fetches.abort();
+    page
 }
 
 fn catch<T>(f: impl FnOnce() -> T) -> Result<T, Error> {
     std::panic::catch_unwind(AssertUnwindSafe(f)).map_err(|panic| Error(panic_message(panic.as_ref())))
 }
 
-fn render_page(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> Page {
+fn render_page(
+    html: &SanitizedHtml,
+    width: f32,
+    scale: f32,
+    remote: Remote,
+    session: &Session,
+    fetches: &AbortSignal,
+) -> Option<Page> {
     let width_px = (width * scale).ceil().max(1.) as u32;
-    let net = (remote == Remote::Allowed).then(|| Arc::new(net::RemoteNet::new(&html.remote_resources)));
+    let net = (remote == Remote::Allowed).then(|| {
+        Arc::new(net::RemoteNet::new(
+            &html.remote_resources,
+            Arc::clone(&session.fetched),
+            fetches.clone(),
+        ))
+    });
     let mut doc = HtmlDocument::from_html(
         &html.html,
         DocumentConfig {
@@ -163,11 +208,15 @@ fn render_page(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> 
         let started = Instant::now();
         while (net.in_flight() > 0 || doc.has_pending_critical_resources())
             && started.elapsed() < REMOTE_TIMEOUT
+            && !session.cancelled()
         {
             std::thread::sleep(Duration::from_millis(10));
             doc.resolve_at_time_origin();
         }
         doc.resolve_at_time_origin();
+    }
+    if session.cancelled() {
+        return None;
     }
 
     let root = doc.root_element();
@@ -183,15 +232,18 @@ fn render_page(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> 
     let links = links(&doc);
     let bands = (0..height_px)
         .step_by(BAND_ROWS as usize)
-        .map(|top| paint_band(&mut doc, scale, width_px, top, BAND_ROWS.min(height_px - top)))
-        .collect();
-    Page {
+        .map(|top| {
+            (!session.cancelled())
+                .then(|| paint_band(&mut doc, scale, width_px, top, BAND_ROWS.min(height_px - top)))
+        })
+        .collect::<Option<_>>()?;
+    Some(Page {
         width,
         height,
         bands,
         truncated,
         links,
-    }
+    })
 }
 
 fn paint_band(doc: &mut HtmlDocument, scale: f32, width: u32, top: u32, rows: u32) -> Band {
@@ -285,7 +337,9 @@ mod tests {
             html: html.to_owned(),
             remote_resources: Vec::new(),
         };
-        render(&html, width, scale, Remote::Blocked).expect("renders")
+        render(&html, width, scale, Remote::Blocked, &Session::default())
+            .expect("renders")
+            .expect("not cancelled")
     }
 
     /// RGB of the physical pixel at (x, y), counted from the top of the page.
@@ -511,6 +565,17 @@ mod tests {
         .map(opens_externally)
         .into();
         assert_eq!(opens, [true, true, true, false, false, false, false]);
+    }
+
+    #[test]
+    fn a_cancelled_session_renders_nothing() {
+        let session = Session::default();
+        session.cancel();
+        let html = SanitizedHtml {
+            html: "<p>Hello</p>".to_owned(),
+            remote_resources: Vec::new(),
+        };
+        assert_eq!(render(&html, 100., 1., Remote::Blocked, &session), Ok(None));
     }
 
     #[test]

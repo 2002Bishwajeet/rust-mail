@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use image::{Frame, RgbaImage};
 use mail_mime::SanitizedHtml;
-use mail_render::{Link, Remote};
+use mail_render::{Link, Remote, Session};
 
 use crate::components::{EmptyState, ReaderHeader};
 use crate::messages::Message;
@@ -74,6 +74,7 @@ pub struct Reader {
     markdown: Option<SharedString>,
     render_in_flight: Option<Target>,
     _render: Option<Task<()>>,
+    session: Session,
 }
 
 impl Reader {
@@ -88,6 +89,7 @@ impl Reader {
             markdown: None,
             render_in_flight: None,
             _render: None,
+            session: Session::default(),
         }
     }
 
@@ -98,6 +100,7 @@ impl Reader {
         }
         self.message = message;
         self.remote = Remote::Blocked;
+        self.restart_session();
         self.failure = None;
         self.markdown = None;
         self.drop_page(cx);
@@ -109,7 +112,13 @@ impl Reader {
             Remote::Blocked => Remote::Allowed,
             Remote::Allowed => Remote::Blocked,
         };
+        self.restart_session();
         self.update_body(cx);
+    }
+
+    fn restart_session(&mut self) {
+        self.session.cancel();
+        self.session = Session::default();
     }
 
     pub fn toggle_simplified(&mut self, cx: &mut Context<Self>) {
@@ -178,26 +187,33 @@ impl Reader {
             return;
         }
         self.render_in_flight = Some(target);
+        let session = self.session.clone();
         let render = cx
             .background_executor()
-            .spawn(async move { render_page(&html, target) });
+            .spawn(async move { render_page(&html, target, &session) });
         self._render = Some(cx.spawn(async move |this, cx| {
             let page = render.await;
             this.update(cx, |this, cx| this.rendered(target, page, cx)).ok();
         }));
     }
 
-    fn rendered(&mut self, target: Target, page: Result<Page, mail_render::Error>, cx: &mut Context<Self>) {
+    fn rendered(
+        &mut self,
+        target: Target,
+        page: Result<Option<Page>, mail_render::Error>,
+        cx: &mut Context<Self>,
+    ) {
         self.render_in_flight = None;
         let shows_this_content = self
             .target()
             .is_some_and(|now| (now.uid, now.remote) == (target.uid, target.remote));
         if shows_this_content {
             match page {
-                Ok(page) => {
+                Ok(Some(page)) => {
                     self.drop_page(cx);
                     self.page = Some(page);
                 }
+                Ok(None) => {}
                 Err(error) => self.failure = Some(error),
             }
         }
@@ -461,9 +477,15 @@ fn render_page_element(page: &Page, cx: &App) -> impl IntoElement {
         .test_support()
 }
 
-fn render_page(html: &SanitizedHtml, target: Target) -> Result<Page, mail_render::Error> {
+fn render_page(
+    html: &SanitizedHtml,
+    target: Target,
+    session: &Session,
+) -> Result<Option<Page>, mail_render::Error> {
     let Viewport { width, scale } = target.viewport;
-    let page = mail_render::render(html, width, scale, target.remote)?;
+    let Some(page) = mail_render::render(html, width, scale, target.remote, session)? else {
+        return Ok(None);
+    };
     let mut top = 0.;
     let bands = page
         .bands
@@ -477,14 +499,14 @@ fn render_page(html: &SanitizedHtml, target: Target) -> Result<Page, mail_render
         })
         .collect::<Option<_>>()
         .ok_or_else(|| mail_render::Error("a band's pixels don't match its size".into()))?;
-    Ok(Page {
+    Ok(Some(Page {
         target,
         width: page.width,
         height: page.height,
         bands,
         truncated: page.truncated,
         links: page.links,
-    })
+    }))
 }
 
 /// GPUI's images are BGRA.
@@ -584,7 +606,10 @@ mod tests {
                 viewport: Viewport { width: 300., scale },
                 remote: Remote::Blocked,
             };
-            render_page(&html, target).unwrap().truncated
+            render_page(&html, target, &Session::default())
+                .unwrap()
+                .unwrap()
+                .truncated
         };
         assert_eq!((truncated(1.), truncated(2.)), (true, true));
     }
@@ -682,7 +707,7 @@ mod tests {
             truncated: false,
             links: Vec::new(),
         };
-        reader.update(cx, |reader, cx| reader.rendered(target, Ok(page), cx));
+        reader.update(cx, |reader, cx| reader.rendered(target, Ok(Some(page)), cx));
         assert_eq!(shown(cx, &reader), None);
     }
 
@@ -713,6 +738,59 @@ mod tests {
         assert_eq!(
             (blocked, allowed),
             ((Some(Remote::Blocked), 0), (Some(Remote::Allowed), 1))
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn resizing_lays_the_page_out_again_without_fetching_again(cx: &mut TestAppContext) {
+        let (url, requests) = missing_image_server();
+        let mut message = newsletters(1).into_iter().next().unwrap();
+        message.html = Some(Arc::new(SanitizedHtml {
+            html: r#"<img src="remote:0" width="40" height="40">"#.to_owned(),
+            remote_resources: vec![url],
+        }));
+        let reader = cx.new(|_| Reader::new());
+        reader.update(cx, |reader, cx| {
+            reader.show(Some(message), cx);
+            reader.toggle_remote_content(cx);
+            reader.set_viewport(VIEWPORT, cx);
+        });
+        cx.run_until_parked();
+        reader.update(cx, |reader, cx| {
+            reader.set_viewport(
+                Viewport {
+                    width: 400.,
+                    scale: 1.,
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            (
+                shown(cx, &reader).map(|target| target.viewport.width),
+                requests.load(Ordering::SeqCst)
+            ),
+            (Some(400.), 1)
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn showing_another_message_cancels_the_renders_of_the_last(cx: &mut TestAppContext) {
+        let mut messages = newsletters(1).into_iter();
+        let reader = cx.new(|_| Reader::new());
+        let first = reader.update(cx, |reader, cx| {
+            reader.show(messages.next(), cx);
+            reader.session.clone()
+        });
+        reader.update(cx, |reader, cx| reader.show(messages.next(), cx));
+        let html = SanitizedHtml {
+            html: "<p>Hello</p>".to_owned(),
+            remote_resources: Vec::new(),
+        };
+        assert_eq!(
+            mail_render::render(&html, 100., 1., Remote::Blocked, &first),
+            Ok(None)
         );
     }
 }
