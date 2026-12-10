@@ -1,19 +1,18 @@
 export const meta = {
   name: 'implement-epic',
-  description: 'Implement → check (gate script + review) → fix → PR → land on green CI, for rust-mail issues in dependency order, until a deadline',
+  description: 'Implement → check (gate script + review) → fix → PR (the lander merges on green CI), for rust-mail issues in dependency order, until a deadline',
   whenToUse: 'Run via /implement; args = { issues: [{number,title,size,area?,model?,effort?,dependsOn?,pr?,branch?}], repoRoot, deadline }',
   phases: [
     { title: 'Implement', detail: 'one worktree per issue, 2 at a time; model/effort follow Size' },
     { title: 'Simplify', detail: 'M/L or large diffs: a fresh agent removes duplication, over-engineering and comment noise' },
     { title: 'Check', detail: 'scripts/gate.sh decides; a fresh reviewer reads the diff for M/L issues; blockers and should-fix both fixed; 2 fix rounds' },
     { title: 'Publish', detail: 'PR on pass, STOP comment + blocked label otherwise', model: 'haiku' },
-    { title: 'Land', detail: 'merge-guard waits for CI, land agent reads screenshots + diff, squash-merge; CI fix rounds' },
+    { title: 'CI fix', detail: 'PRs the lander labelled ci-failed come back as fix items; CI itself is waited on by scripts/harness/lander.sh, never by an agent' },
   ],
 }
 
 const REPO = '2002Bishwajeet/rust-mail'
 const MAX_FIX_ROUNDS = 2
-const MAX_CI_ROUNDS = 2
 const MAX_FAILS_IN_A_ROW = 3
 const LANES = 3 // 16 GB machine: agents mostly think, and serial.sh runs one memory-capped (8 GB) build at a time
 const { issues = [], repoRoot, deadline, epic } = args || {}
@@ -84,16 +83,6 @@ const PUBLISH_SCHEMA = {
   type: 'object',
   properties: { result: { type: 'string', description: 'PR URL, or "stopped: <reason>"' } },
   required: ['result'],
-}
-
-const LAND_SCHEMA = {
-  type: 'object',
-  properties: {
-    outcome: { type: 'string', enum: ['merged', 'ci-failed', 'held', 'rejected'] },
-    pr: { type: 'string' },
-    reason: { type: 'string', description: 'why not merged; for ci-failed, the failing job, step and the key error lines' },
-  },
-  required: ['outcome', 'reason'],
 }
 
 const slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40).replace(/-$/, '')
@@ -197,7 +186,8 @@ ${NO_ATTRIBUTION} No PR. Return result "stopped: <condition>".`
 5. Only if there are should-fix notes: open one follow-up issue \`gh issue create -R ${REPO} --title ${JSON.stringify(`Follow-up to #${issue.number}: review notes`)} --body-file <file>\` with \`## Goal\`, \`## Scope\`, \`## Acceptance criteria\` (one box per note), \`## Verification\` (\`scripts/gate.sh\`), \`## STOP conditions\` (none beyond CLAUDE.md) and \`## Metadata\` (Size: S, Depends on: #${issue.number}, Area: ${issue.area || 'engine'}). ${/^Follow-up to /.test(issue.title)
     ? 'This issue is itself a follow-up, so do not schedule the new one: no agent-ready label (the owner decides), which keeps a run from feeding itself.'
     : `Schedule it: add the \`agent-ready\` label, and attach it to the epic so the next wave picks it up: \`p=$(gh api repos/${REPO}/issues/${issue.number}/parent --jq .number 2>/dev/null || echo ${epic || ''})\`; if p is set, \`gh api -X POST repos/${REPO}/issues/$p/sub_issues -F sub_issue_id=$(gh api repos/${REPO}/issues/<new number> --jq .id)\`.`}
-Don't merge or wait for CI. Return the PR URL.
+6. Owner-only items don't block merging: if there are any, copy them as \`- [ ]\` lines into a comment on the owner checklist issue (\`cat ${repoRoot}/.harness/owner-issue\`), headed "From <PR URL>".
+Don't merge or wait for CI: scripts/harness/lander.sh merges it when CI is green. Return the PR URL.
 
 Notes: ${JSON.stringify(impl.summary)}
 Gate: ${JSON.stringify(check?.gateJson || '')}
@@ -206,41 +196,13 @@ Should-fix: ${JSON.stringify(shouldFix.map((f) => `${f.file}: ${f.problem}`))}
 Owner-only: ${JSON.stringify(check?.ownerOnly || [])}`
 }
 
-function landPrompt(issue, impl, prUrl) {
-  const ui = UI_AREAS.test((issue.area || '').toLowerCase())
-  return `Land PR ${prUrl} (issue #${issue.number} of ${REPO}, branch ${impl.branch}). Work from ${repoRoot} for gh commands. Don't edit code. ${NO_ATTRIBUTION}
-
-1. \`gh pr view ${prUrl} --json isDraft,labels,body\`. A draft or a \`hold\` label → outcome "held". If the body has attribution lines, remove them with \`gh pr edit --body-file\`. Unchecked owner-only boxes don't block: copy them as \`- [ ]\` lines into a comment on the owner checklist issue (\`cat ${repoRoot}/.harness/owner-issue\`), headed "From ${prUrl}".
-2. \`scripts/harness/merge-guard.sh ${prUrl.split('/').pop()} > /tmp/rm-land-${issue.number}.log 2>&1; echo exit=$?\` in the foreground (600000 ms timeout; rerun once if it timed out with checks still running). Non-zero → outcome "ci-failed": find the failed run (\`gh pr checks ${prUrl}\`, \`gh run view <id> --log-failed | tail -80\`) and put the job, step and decisive error lines in reason.
-3. ${ui ? `Screenshots: \`gh run download <run id of this PR's head> -n evidence -D /tmp/rm-land-${issue.number}\` and open every .png with Read. Each must show what the issue asks for, rendered properly. Missing, blank or wrong → outcome "rejected" with what is wrong.` : 'No screenshots for this issue.'}
-4. Read \`gh pr diff ${prUrl}\`. Reject only for: files outside the issue's scope that the change doesn't need, an ADR or licence violation, committed secrets or credentials, or attribution lines. Taste is not a reason.
-5. \`scripts/harness/merge-guard.sh ${prUrl.split('/').pop()} --merge\`. If GitHub says the branch is behind or conflicts, \`gh pr update-branch ${prUrl}\` and go back to step 2 (at most 3 times); a real conflict → outcome "ci-failed" with reason "merge conflict with main: <files>".
-6. Once merged: \`git -C ${repoRoot} worktree remove --force ${impl.worktreePath} 2>/dev/null; git -C ${repoRoot} branch -D ${impl.branch} 2>/dev/null; git -C ${repoRoot} worktree prune; ${repoRoot}/scripts/harness/cleanup.sh > /dev/null 2>&1\`. Outcome "merged".`
-}
-
-function ciFixPrompt(issue, impl, prUrl, land) {
-  return `CI or landing failed on PR ${prUrl} (issue #${issue.number} of ${REPO}, branch ${impl.branch}). ${cdInto(impl)}; \`git fetch origin && git checkout ${impl.branch} && git pull --ff-only\`. ${CLOCK}
-Problem: ${land.reason}
-Fix it within the issue's scope. For a merge conflict, \`git merge origin/main\` and keep both sides' intent. ${HEAVY} Run \`scripts/harness/serial.sh scripts/gate.sh --changed\`, commit (\`fix: CI for #${issue.number}\`), \`git push\`, and return. ${NO_ATTRIBUTION}`
-}
-
-async function land(issue, impl, prUrl, model, effort) {
-  const tag = `#${issue.number}`
-  const ui = UI_AREAS.test((issue.area || '').toLowerCase())
-  for (let round = 0; ; round++) {
-    const res = await agent(landPrompt(issue, impl, prUrl), {
-      label: `land ${tag}${round ? ` (round ${round + 1})` : ''}`, phase: 'Land', schema: LAND_SCHEMA,
-      model: ui ? 'opus' : 'sonnet', effort: 'medium',
-    })
-    if (!res) return 'land agent died'
-    if (res.outcome === 'merged' || res.outcome === 'held') return `${res.outcome}: ${prUrl}${res.reason ? ` (${res.reason})` : ''}`
-    if (round === MAX_CI_ROUNDS) return `not merged (${res.outcome}): ${prUrl}: ${res.reason}`
-    log(`${tag}: ${res.outcome}: ${res.reason.slice(0, 160)}; CI fix round ${round + 1}`)
-    const fixed = await agent(ciFixPrompt(issue, impl, prUrl, res), {
-      label: `ci-fix ${tag} (round ${round + 1})`, phase: 'Land', schema: IMPL_SCHEMA, model, effort,
-    })
-    if (!fixed || fixed.status === 'stopped') return `not merged: ${prUrl}: CI fix stopped (${fixed?.condition || 'fixer died'})`
-  }
+function ciFixPrompt(issue) {
+  return `CI failed on PR ${issue.pr} (issue #${issue.number} of ${REPO}, branch ${issue.branch}). ${CLOCK}
+1. Find the worktree that has the branch: \`git -C ${repoRoot} worktree list --porcelain\` (the \`worktree\` line above \`branch refs/heads/${issue.branch}\`). If none, \`git -C ${repoRoot} fetch origin && git -C ${repoRoot} worktree add ${repoRoot}/.claude/worktrees/fix-${issue.number} ${issue.branch}\`. cd there, \`git fetch origin && git pull --ff-only\`.
+2. The failure is in the newest PR comment that starts with \`<!-- lander:ci-failed -->\` (\`gh pr view ${issue.pr} --comments\`). For more, \`gh pr checks ${issue.pr}\` and \`gh run view <id> --log-failed | tail -120\`.
+3. Fix it within the issue's scope. For a merge conflict, \`git merge origin/main\` and keep both sides' intent. ${HEAVY} Run \`scripts/harness/serial.sh scripts/gate.sh --changed\` until it passes (for UI changes also \`scripts/ui-check.sh\` and read the screenshots).
+4. Commit (\`fix: CI for #${issue.number}\`), \`git push\`, then \`gh pr edit ${issue.pr} -R ${REPO} --remove-label ci-failed\` so the lander picks it up again. Don't wait for CI. ${NO_ATTRIBUTION}
+Return status done, or stopped with the condition if a real STOP applies.`
 }
 
 async function runIssue(issue) {
@@ -249,9 +211,9 @@ async function runIssue(issue) {
   const effort = issue.effort || EFFORT[size] || 'high'
   const model = issue.model || (size === 'S' ? 'sonnet' : 'opus')
   if (issue.pr) {
-    const impl = { branch: issue.branch, worktreePath: `${repoRoot}/.claude/worktrees/land-${issue.number}` }
-    const result = await land(issue, impl, issue.pr, model, effort)
-    return { issue: issue.number, merged: result.startsWith('merged'), result }
+    const fixed = await agent(ciFixPrompt(issue), { label: `ci-fix ${tag}`, phase: 'CI fix', schema: IMPL_SCHEMA, model, effort })
+    if (!fixed || fixed.status === 'stopped') return { issue: issue.number, merged: false, deadline: fixed?.condition === 'deadline', result: `CI fix stopped (${fixed?.condition || 'fixer died'}): ${issue.pr}` }
+    return { issue: issue.number, published: true, result: `CI fix pushed: ${issue.pr}` }
   }
   let impl = await agent(implementPrompt(issue), {
     label: `implement ${tag}`, phase: 'Implement', schema: IMPL_SCHEMA, isolation: 'worktree', model, effort,
@@ -305,8 +267,7 @@ async function runIssue(issue) {
   })
   const prUrl = pub?.result?.match(/https:\/\/github\.com\/\S+\/pull\/\d+/)?.[0]
   if (!prUrl) return { issue: issue.number, merged: false, deadline: impl.condition === 'deadline', result: pub?.result || `publish failed (${impl.status})` }
-  const result = await land(issue, impl, prUrl, model, effort)
-  return { issue: issue.number, merged: result.startsWith('merged'), result }
+  return { issue: issue.number, published: true, result: `published: ${prUrl} (the lander merges it when CI is green)` }
 }
 
 if (!repoRoot) throw new Error('args.repoRoot is required')
@@ -355,11 +316,12 @@ await parallel(Array.from({ length: Math.min(LANES, issues.length) }, () => asyn
     inFlight++
     const row = await runIssue(issue).catch((e) => ({ issue: issue.number, merged: false, result: `error: ${e.message}` }))
     inFlight--
-    ;(row.merged ? merged : failed).add(issue.number)
+    if (row.merged) merged.add(issue.number)
+    else if (!row.published) failed.add(issue.number)
     report.push(row)
     log(`#${row.issue}: ${row.result}`)
     if (row.deadline) halted = 'deadline reached'
-    failsInARow = row.merged ? 0 : failsInARow + 1
+    failsInARow = row.merged || row.published ? 0 : failsInARow + 1
     if (failsInARow >= MAX_FAILS_IN_A_ROW) halted = `${failsInARow} issues in a row did not merge`
     signal()
   }
