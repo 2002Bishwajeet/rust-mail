@@ -2,18 +2,20 @@
 # The UI checks CI's `ui` job runs (ADR-0007). Builds the app in release with its headless driver,
 # plays every scripts/ui/*.txt flow through it under xvfb-run, writing screenshots into
 # $EVIDENCE_DIR, then the scripts/ui/fixture/*.txt flows against the local mail fixture when podman
-# can start it. Last it adds a demo account of 10,000 messages to the fixture flows' profile and
-# measures the idle RSS of the real window under Xvfb with that profile open (SPEC: under 100 MB).
+# can start it. Those share one profile, which holds a demo account of 10,000 messages next to the
+# fixture's (a profile of just the demo account without podman). Last it measures the idle RSS of
+# the real window under Xvfb with that profile and its 10,000-message Inbox open (SPEC: < 100 MB).
 # Renders with Mesa lavapipe when it is installed, so local and CI numbers compare; lavapipe's
-# LLVM adds ~50 MB of mapped code a GPU driver would not (docs/spikes/gpui-kit.md), which only
-# the total RSS budget counts. Exits non-zero on any failure.
+# LLVM adds ~50 MB of mapped code a GPU driver would not, and on NVIDIA machines glvnd adds ~35 MB
+# of NVIDIA's EGL (docs/spikes/gpui-kit.md), which only the total RSS budget counts. Exits
+# non-zero on any failure.
 #   scripts/ui-check.sh
-#   EVIDENCE_DIR=evidence/13 RSS_BUDGET_MB=100 RSS_TOTAL_BUDGET_MB=250 scripts/ui-check.sh
+#   EVIDENCE_DIR=evidence/13 RSS_BUDGET_MB=100 RSS_TOTAL_BUDGET_MB=300 scripts/ui-check.sh
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
 out=$(realpath -m "${EVIDENCE_DIR:-evidence}")
 budget=${RSS_BUDGET_MB:-100}
-export RSS_TOTAL_BUDGET_MB=${RSS_TOTAL_BUDGET_MB:-250}
+export RSS_TOTAL_BUDGET_MB=${RSS_TOTAL_BUDGET_MB:-300}
 lavapipe=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)
 [ -n "$lavapipe" ] && export VK_ICD_FILENAMES=$lavapipe
 xvfb=(xvfb-run -a -s '-screen 0 1280x800x24')
@@ -35,8 +37,8 @@ if command -v podman >/dev/null && scripts/fixture/up.sh && scripts/fixture/seed
   for flow in "$PWD"/scripts/ui/fixture/*.txt; do RUST_MAIL_HOME=$profile play "$flow"; done
 else
   echo "ui-check: SKIP scripts/ui/fixture (podman or the mail fixture is unavailable)"
+  echo "seed 10000" | RUST_MAIL_HOME=$profile GPUI_KIT_DRIVER=stdin "${xvfb[@]}" "$bin" >/dev/null ||
+    { echo "FAIL seeding 10,000 messages"; fail=1; }
 fi
-echo "seed 10000" | RUST_MAIL_HOME=$profile GPUI_KIT_DRIVER=stdin "${xvfb[@]}" "$bin" >/dev/null ||
-  { echo "FAIL seeding 10,000 messages"; fail=1; }
 RUST_MAIL_HOME=$profile "${xvfb[@]}" scripts/rss.sh "$budget" 5 "$bin" || { echo "FAIL idle RSS over budget"; fail=1; }
 exit $fail
