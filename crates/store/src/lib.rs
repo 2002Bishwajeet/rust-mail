@@ -1,5 +1,6 @@
 //! The local mail database: SQLCipher-encrypted SQLite with an FTS5 search index (ADR-0003).
 
+mod contacts;
 mod key;
 mod messages;
 mod thread;
@@ -36,12 +37,21 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_contacts.sql"),
+];
 
 /// One profile's database. Not `Sync`: give each thread its own `Store`.
 pub struct Store {
     conn: Connection,
 }
+
+/// Page cache per connection, in KiB. SQLite's default (about 2 MB) is smaller than the
+/// `contacts_rank` index at 20,000 contacts, so autocomplete would re-read and decrypt pages on
+/// every keystroke and miss its 5 ms target. The cost is at most 6 MB more resident memory per
+/// connection, and only after a large table has been scanned.
+const PAGE_CACHE_KIB: u32 = 8000;
 
 impl Store {
     /// Opens or creates the database at `path`, encrypted with `key`, and brings its schema up to
@@ -57,7 +67,9 @@ impl Store {
             other => other?,
         }
         enable_wal(&conn)?;
-        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(&format!(
+            "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -{PAGE_CACHE_KIB};"
+        ))?;
         let mut store = Store { conn };
         store.migrate()?;
         Ok(store)
@@ -210,6 +222,8 @@ mod tests {
             "agent_log",
             "attachments",
             "bodies",
+            "contacts",
+            "counted_messages",
             "identities",
             "mailbox_messages",
             "mailboxes",

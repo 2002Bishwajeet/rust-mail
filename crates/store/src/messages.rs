@@ -6,7 +6,7 @@ use engine::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use crate::{Error, Result, Store, thread};
+use crate::{Error, Result, Store, contacts, thread};
 
 /// Local identifier of a stored mailbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -217,11 +217,14 @@ impl Store {
         messages: &[MessageSummary],
     ) -> Result<Vec<MessageId>> {
         let tx = self.write()?;
-        let account = AccountId(tx.query_row(
-            "SELECT account_id FROM mailboxes WHERE id = ?1",
+        let (account, role) = tx.query_row(
+            "SELECT account_id, role FROM mailboxes WHERE id = ?1",
             [mailbox.0],
-            |row| row.get(0),
-        )?);
+            |row| {
+                let role: Option<String> = row.get(1)?;
+                Ok((AccountId(row.get(0)?), role.as_deref().and_then(parse_role)))
+            },
+        )?;
         let mut ids = Vec::with_capacity(messages.len());
         for message in messages {
             let envelope = &message.envelope;
@@ -239,6 +242,7 @@ impl Store {
                     id
                 }
             };
+            contacts::record_envelope(&tx, role, envelope)?;
             insert_copy(&tx, id, mailbox, message)?;
             ids.push(MessageId(id));
         }
