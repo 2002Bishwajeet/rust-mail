@@ -42,8 +42,9 @@ const ENCRYPTED_PLACEHOLDER: &str = "[This message is encrypted with OpenPGP. Ag
     encrypted mail of this account; the user can allow it in the app.]";
 const IMAP_TIMED_OUT: &str = "The mail server took too long to answer. The draft may not have been saved: \
     check the account's Drafts mailbox before trying again.";
-const LOG_FAILED: &str = "The agent activity log could not be written. The call itself completed; do not \
-    repeat it.";
+const LOG_FAILED: &str = "The agent activity log could not be written.";
+const LOG_FAILED_AFTER_SUCCESS: &str = "The agent activity log could not be written. The call itself \
+    completed; do not repeat it.";
 const UNDECRYPTABLE: &str = "[This message is encrypted with OpenPGP and could not be decrypted.]";
 
 /// Opens a logged-in IMAP session for an account, e.g. with its password from the OS keyring.
@@ -389,7 +390,12 @@ impl<C: Connect> ServerHandler for MailServer<C> {
         let logged = self.store().log_agent_call(&tool, &arguments, &outcome);
         match (logged, response) {
             (Err(_), Ok(CallToolResponse::Complete(mut result))) => {
-                result.content.push(ContentBlock::text(LOG_FAILED));
+                let note = if result.is_error == Some(true) {
+                    LOG_FAILED
+                } else {
+                    LOG_FAILED_AFTER_SUCCESS
+                };
+                result.content.push(ContentBlock::text(note));
                 Ok(CallToolResponse::Complete(result))
             }
             (Err(_), Err(_)) => Err(ErrorData::internal_error(LOG_FAILED, None)),

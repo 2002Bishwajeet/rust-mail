@@ -597,22 +597,24 @@ async fn stalled_imap_connections_release_their_permits() {
     let second = call(&client, "create_draft", args.clone());
     let (first, second) = tokio::join!(first, second);
     let third = call(&client, "create_draft", args).await;
+    let log = setup.log();
     assert_eq!(
         (
+            log.len(),
+            log[0].tool.as_str(),
+            log[0].outcome.contains("took too long"),
+            log[1].outcome.contains("took too long"),
             failed(&first),
             failed(&second),
             text(&first).contains("took too long"),
             failed(&third),
             setup.drafts().await.len()
         ),
-        (true, true, true, false, 1)
+        (3, "create_draft", true, true, true, true, true, false, 1)
     );
 }
 
-#[tokio::test]
-async fn failed_log_write_is_reported_after_the_draft_is_saved() {
-    let setup = setup();
-    let client = connect(setup.server()).await;
+fn block_log_writes(setup: &Setup) {
     let conn = rusqlite::Connection::open(&setup.path).unwrap();
     conn.execute_batch(&format!(
         "PRAGMA key = \"x'{}'\"; CREATE TRIGGER no_log BEFORE INSERT ON agent_log \
@@ -620,6 +622,13 @@ async fn failed_log_write_is_reported_after_the_draft_is_saved() {
         KEY.iter().map(|b| format!("{b:02x}")).collect::<String>()
     ))
     .unwrap();
+}
+
+#[tokio::test]
+async fn failed_log_write_is_reported_after_the_draft_is_saved() {
+    let setup = setup();
+    let client = connect(setup.server()).await;
+    block_log_writes(&setup);
     let args = json!({"to": ["bob@example.com"], "subject": "Lunch?", "body": "Noon?"});
     let result = call(&client, "create_draft", args).await;
     assert_eq!(
@@ -635,5 +644,23 @@ async fn failed_log_write_is_reported_after_the_draft_is_saved() {
             setup.drafts().await.len()
         ),
         (false, true, 2, true, 1)
+    );
+}
+
+#[tokio::test]
+async fn failed_log_write_on_a_failed_call_does_not_claim_completion() {
+    let setup = setup();
+    let client = connect(setup.server()).await;
+    block_log_writes(&setup);
+    let args = json!({"to": ["bob@example.com\r\nBcc: eve@evil.test"], "subject": "Hi", "body": ""});
+    let result = call(&client, "create_draft", args).await;
+    let note = result.content.last().unwrap().as_text().unwrap().text.clone();
+    assert_eq!(
+        (
+            failed(&result),
+            note.contains("could not be written"),
+            note.contains("do not repeat")
+        ),
+        (true, true, false)
     );
 }
