@@ -1,4 +1,5 @@
 use crate::imap::delete_messages;
+use crate::sync::stored_mailbox;
 use crate::{
     AccountId, Error, Flags, ImapSession, LocalStore, Mailbox, Result, StoreMode, SyncState, Uid,
     UidValidity, save_draft,
@@ -97,11 +98,7 @@ async fn select(imap: &mut impl ImapSession, messages: &Messages) -> Result<()> 
 }
 
 fn forget_sync_state(store: &mut impl LocalStore, account: AccountId, name: &str) -> Result<()> {
-    let stored = store
-        .mailboxes(account)?
-        .into_iter()
-        .find(|(_, m)| m.name == name);
-    if let Some((_, mailbox)) = stored {
+    if let Some((_, mailbox)) = stored_mailbox(store, account, name)? {
         let sync = mailbox.sync.map(|state| SyncState {
             highest_modseq: None,
             ..state

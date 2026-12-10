@@ -112,12 +112,20 @@ pub async fn sync_mailbox(
     name: &str,
     mut on_event: impl FnMut(SyncEvent),
 ) -> Result<()> {
-    let (id, mailbox) = store
-        .mailboxes(account)?
-        .into_iter()
-        .find(|(_, m)| m.name == name)
+    let (id, mailbox) = stored_mailbox(store, account, name)?
         .ok_or_else(|| Error::NotFound(format!("mailbox {name} is not stored")))?;
     update(imap, store, account, id, mailbox, &mut on_event).await
+}
+
+pub(crate) fn stored_mailbox(
+    store: &impl LocalStore,
+    account: AccountId,
+    name: &str,
+) -> Result<Option<(MailboxId, Mailbox)>> {
+    Ok(store
+        .mailboxes(account)?
+        .into_iter()
+        .find(|(_, m)| m.name == name))
 }
 
 /// `mailbox.sync` is the state its messages were last stored under, if any.
