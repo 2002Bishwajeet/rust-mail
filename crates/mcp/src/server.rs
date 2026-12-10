@@ -3,10 +3,10 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use engine::{Account, AccountId, Address, ImapSession, MessageId, save_draft};
+use engine::{Account, AccountId, Address, ImapSession, MailboxId, MessageId, save_draft};
 use mail_mime::{Draft, ParsedMessage, Pgp, build_message, display_address, parse, references};
 use mail_pgp::SecretKeyStore;
-use mail_store::{MailboxId, Store, StoredMessage};
+use mail_store::{Store, StoredMessage};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
@@ -182,7 +182,7 @@ impl<C: Connect> MailServer<C> {
         places: &Places,
         max_chars: usize,
     ) -> Result<Value, String> {
-        let envelope = &message.summary.envelope;
+        let envelope = &message.envelope;
         let raw = store.body(message.id).map_err(store_failed)?;
         let parsed = raw.as_deref().map(parse).unwrap_or_default();
         let encrypted = matches!(parsed.pgp, Some(Pgp::MimeEncrypted | Pgp::InlineEncrypted));
@@ -211,7 +211,7 @@ impl<C: Connect> MailServer<C> {
             "to": addresses(&envelope.to),
             "cc": addresses(&envelope.cc),
             "subject": envelope.subject,
-            "unread": !message.summary.flags.seen,
+            "unread": !message.flags.seen,
             "encrypted": encrypted,
             "body_downloaded": message.body_fetched,
             "body": body,
@@ -273,7 +273,7 @@ impl<C: Connect> MailServer<C> {
         }
         .ok_or("There is no such account. list_mailboxes shows them.")?;
         let identity = match &parent {
-            Some(parent) => account.identities.for_reply(&parent.summary.envelope),
+            Some(parent) => account.identities.for_reply(&parent.envelope),
             None => account.identities.default_identity(),
         };
         let mut draft = Draft::new(&identity);
@@ -286,7 +286,7 @@ impl<C: Connect> MailServer<C> {
             .collect();
         draft.subject = args.subject.clone();
         draft.text = args.body.clone();
-        if let Some(parent) = parent.map(|p| p.summary.envelope) {
+        if let Some(parent) = parent.map(|p| p.envelope) {
             draft.references = references(&parent).iter().map(|id| bare(id)).collect();
             draft.in_reply_to = parent.message_id.as_deref().map(bare);
         }
@@ -463,7 +463,7 @@ fn list_mailboxes(store: &Store) -> mail_store::Result<String> {
 }
 
 fn summary(message: &StoredMessage, places: &Places) -> Value {
-    let envelope = &message.summary.envelope;
+    let envelope = &message.envelope;
     json!({
         "id": message.id.0,
         "thread": message.thread.0,
@@ -471,7 +471,7 @@ fn summary(message: &StoredMessage, places: &Places) -> Value {
         "date": date(envelope.date),
         "from": addresses(&envelope.from),
         "subject": envelope.subject,
-        "unread": !message.summary.flags.seen,
+        "unread": !message.flags.seen,
     })
 }
 

@@ -14,8 +14,9 @@ const DELIMITER: char = '/';
 /// CONDSTORE, QRESYNC and IDLE until told otherwise.
 ///
 /// Envelopes are parsed from the appended bytes, From/To/Cc/Subject/Message-ID/
-/// In-Reply-To/References only, with `date` left `None`. `idle` never waits: it reports
-/// `Changed` if the selected mailbox changed since the last `select` or `idle`, else `TimedOut`.
+/// In-Reply-To/References only, with `date` left `None`. `idle` never waits, so `wake` goes
+/// unused: it reports `Changed` if the selected mailbox changed since the last `select` or
+/// `idle`, else `TimedOut`.
 #[derive(Clone)]
 pub struct FakeServer {
     state: Arc<Mutex<State>>,
@@ -432,7 +433,11 @@ impl ImapSession for FakeSession {
         self.server.lock().idle
     }
 
-    async fn idle(&mut self, _timeout: Duration) -> Result<IdleEvent> {
+    async fn idle(
+        &mut self,
+        _timeout: Duration,
+        _wake: impl Future<Output = ()> + Send,
+    ) -> Result<IdleEvent> {
         self.server.injected_failure("idle")?;
         if !self.can_idle() {
             return Err(Error::Protocol("IDLE: unknown command".into()));
@@ -514,6 +519,8 @@ fn parse_addresses(value: Option<String>) -> Vec<Address> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::pending;
+
     use super::*;
 
     const RAW: &[u8] = b"From: \"Ada Lovelace\" <ada@example.org>\r\n\
@@ -808,7 +815,7 @@ Hello.\r\n";
     #[tokio::test]
     async fn idle_times_out_when_nothing_changed() {
         let (_server, mut session, _) = inbox_with_one_message().await;
-        let event = session.idle(Duration::from_secs(1)).await.unwrap();
+        let event = session.idle(Duration::from_secs(1), pending()).await.unwrap();
         assert_eq!(event, IdleEvent::TimedOut);
     }
 
@@ -817,7 +824,7 @@ Hello.\r\n";
         let (server, mut idler, _) = inbox_with_one_message().await;
         let mut other = logged_in(&server).await;
         other.append("INBOX", RAW, &Flags::default()).await.unwrap();
-        let event = idler.idle(Duration::from_secs(1)).await.unwrap();
+        let event = idler.idle(Duration::from_secs(1), pending()).await.unwrap();
         assert_eq!(event, IdleEvent::Changed);
     }
 

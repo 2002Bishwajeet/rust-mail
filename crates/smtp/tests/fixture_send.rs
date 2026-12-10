@@ -203,7 +203,11 @@ impl ImapSession for Imap {
         false
     }
 
-    async fn idle(&mut self, _timeout: Duration) -> Result<IdleEvent> {
+    async fn idle(
+        &mut self,
+        _timeout: Duration,
+        _wake: impl Future<Output = ()> + Send,
+    ) -> Result<IdleEvent> {
         not_needed()
     }
 }

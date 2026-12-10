@@ -19,6 +19,13 @@ pub struct DraftSave {
     pub stale: Vec<SavedDraft>,
 }
 
+impl DraftSave {
+    /// Every version the save left in the Drafts mailbox: the next save should replace them.
+    pub fn versions(&self) -> Vec<SavedDraft> {
+        self.saved.iter().chain(&self.stale).copied().collect()
+    }
+}
+
 /// Appends `message` to the Drafts mailbox and deletes `replaces`, its earlier versions. Once
 /// the append succeeded, a failed delete only shows up in [`DraftSave::stale`].
 pub async fn save_draft(
@@ -149,8 +156,7 @@ mod tests {
         let v1 = save_draft(&mut imap, b"v1", &[]).await.unwrap().saved.unwrap();
         server.fail_next("expunge", Error::Network("connection reset".into()));
         let v2 = save_draft(&mut imap, b"v2", &[v1]).await.unwrap();
-        let replaces: Vec<SavedDraft> = v2.stale.into_iter().chain(v2.saved).collect();
-        let v3 = save_draft(&mut imap, b"v3", &replaces)
+        let v3 = save_draft(&mut imap, b"v3", &v2.versions())
             .await
             .unwrap()
             .saved

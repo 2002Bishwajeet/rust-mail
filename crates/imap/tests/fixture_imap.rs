@@ -1,6 +1,7 @@
 //! `imap::Session` against the local Stalwart fixture (scripts/fixture/). Each test resets the
 //! server, so nextest runs them one at a time (`.config/nextest.toml`).
 
+use std::future::pending;
 use std::time::{Duration, Instant};
 
 use engine::{Error, Flags, IdleEvent, ImapSession, MailboxRole, StoreMode, SyncState, Uid, UidRange};
@@ -326,7 +327,7 @@ async fn idle_times_out_when_nothing_changes() {
         return;
     }
     let (mut session, _) = inbox(fixture::BOB).await;
-    let event = session.idle(Duration::from_millis(500)).await.unwrap();
+    let event = session.idle(Duration::from_millis(500), pending()).await.unwrap();
     assert_eq!(event, IdleEvent::TimedOut);
     assert!(session.list_uids().await.unwrap().is_empty());
 }
@@ -343,7 +344,7 @@ async fn idle_after_select_qresync_does_not_report_its_own_answer() {
         .await
         .unwrap();
     assert_eq!(state.message_count, before.message_count);
-    let event = session.idle(Duration::from_millis(500)).await.unwrap();
+    let event = session.idle(Duration::from_millis(500), pending()).await.unwrap();
     assert_eq!(event, IdleEvent::TimedOut);
 }
 
@@ -364,7 +365,7 @@ async fn idle_wakes_within_two_seconds_of_an_append_by_another_session() {
         Instant::now()
     };
     let idle = async {
-        let event = watcher.idle(Duration::from_secs(10)).await.unwrap();
+        let event = watcher.idle(Duration::from_secs(10), pending()).await.unwrap();
         (event, Instant::now())
     };
     let (appended_at, (event, woke_at)) = tokio::join!(append, idle);
@@ -396,7 +397,7 @@ async fn idle_reports_an_append_announced_during_an_earlier_command() {
         .unwrap();
 
     let started = Instant::now();
-    let event = watcher.idle(Duration::from_secs(10)).await.unwrap();
+    let event = watcher.idle(Duration::from_secs(10), pending()).await.unwrap();
     assert_eq!(event, IdleEvent::Changed);
     assert!(
         started.elapsed() < Duration::from_secs(2),

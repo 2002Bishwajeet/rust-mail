@@ -9,6 +9,7 @@ mod updates;
 use std::fmt::Display;
 use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -59,6 +60,14 @@ const DONE_ANSWER: Duration = Duration::from_secs(10);
 pub struct Session<S = TlsStream<TcpStream>> {
     conn: Connection<S>,
     capabilities: Vec<Capability<'static>>,
+}
+
+type Wake<'a> = Pin<&'a mut (dyn Future<Output = ()> + Send + 'a)>;
+
+struct Idling<'a> {
+    done: &'a AtomicBool,
+    deadline: Instant,
+    wake: Wake<'a>,
 }
 
 struct Connection<S> {
@@ -357,27 +366,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
     }
 
     /// `Changed` at once when an earlier command's response already reported a change.
-    async fn idle(&mut self, timeout: Duration) -> Result<IdleEvent> {
+    async fn idle(&mut self, timeout: Duration, wake: impl Future<Output = ()> + Send) -> Result<IdleEvent> {
         if self.conn.updates.take_changed() {
             return Ok(IdleEvent::Changed);
         }
-        let idle_data = self.conn.idle(timeout).await?;
-        match idle_data | self.conn.updates.take_changed() {
-            true => Ok(IdleEvent::Changed),
-            false => Ok(IdleEvent::TimedOut),
-        }
+        let woken = AtomicBool::new(false);
+        let wake = pin!(async {
+            wake.await;
+            woken.store(true, Ordering::Relaxed);
+        });
+        let idle_data = self.conn.idle(timeout, wake).await?;
+        Ok(
+            match (
+                idle_data | self.conn.updates.take_changed(),
+                woken.load(Ordering::Relaxed),
+            ) {
+                (true, _) => IdleEvent::Changed,
+                (false, true) => IdleEvent::Woken,
+                (false, false) => IdleEvent::TimedOut,
+            },
+        )
     }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// Answers `coroutine`'s tag, read and write requests until it completes. With `idle`,
-    /// a read still pending at the deadline, or mailbox data arriving, raises the flag so the
-    /// IDLE coroutine sends DONE; the returned bool says whether mailbox data arrived. A server
-    /// that has not completed IDLE [`DONE_ANSWER`] after DONE is a `TimedOut` error.
+    /// a read still pending at the deadline or once the wake future completes, or mailbox data
+    /// arriving, raises the flag so the IDLE coroutine sends DONE; the returned bool says whether
+    /// mailbox data arrived. A server that has not completed IDLE [`DONE_ANSWER`] after DONE is a
+    /// `TimedOut` error.
     async fn drive<C>(
         &mut self,
         mut coroutine: C,
-        idle: Option<(&AtomicBool, Instant)>,
+        mut idle: Option<Idling<'_>>,
     ) -> io::Result<(C::Return, bool)>
     where
         C: ImapCoroutine + Send,
@@ -405,18 +426,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 }
                 ImapIdleYield::WantsRead => {
                     let read = self.stream.read(&mut buf);
-                    let n = match idle {
+                    let n = match &mut idle {
                         None => read.await?,
-                        Some((done, deadline)) => {
+                        Some(Idling { done, deadline, wake }) => {
                             let done_sent = done.load(Ordering::Relaxed);
                             let until = match done_sent {
                                 true => *done_answer_by.get_or_insert_with(|| Instant::now() + DONE_ANSWER),
-                                false => deadline,
+                                false => *deadline,
                             };
-                            match tokio::time::timeout_at(until, read).await {
-                                Ok(n) => n?,
-                                Err(_) if done_sent => return Err(io::ErrorKind::TimedOut.into()),
-                                Err(_) => {
+                            tokio::select! {
+                                read = tokio::time::timeout_at(until, read) => match read {
+                                    Ok(n) => n?,
+                                    Err(_) if done_sent => return Err(io::ErrorKind::TimedOut.into()),
+                                    Err(_) => {
+                                        done.store(true, Ordering::Relaxed);
+                                        arg = None;
+                                        continue;
+                                    }
+                                },
+                                () = wake.as_mut(), if !done_sent => {
                                     done.store(true, Ordering::Relaxed);
                                     arg = None;
                                     continue;
@@ -433,7 +461,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 ImapIdleYield::Event(event) => {
                     if !event.data.is_empty() {
                         changed = true;
-                        if let Some((done, _)) = idle {
+                        if let Some(Idling { done, .. }) = &idle {
                             done.store(true, Ordering::Relaxed);
                         }
                     }
@@ -443,8 +471,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         }
     }
 
-    /// IDLE (RFC 2177) until the selected mailbox reports a change or `timeout` passes.
-    async fn idle(&mut self, timeout: Duration) -> Result<bool> {
+    /// IDLE (RFC 2177) until the selected mailbox reports a change, `timeout` passes or `wake`
+    /// completes.
+    async fn idle(&mut self, timeout: Duration, wake: Wake<'_>) -> Result<bool> {
         let done = Arc::new(AtomicBool::new(false));
         let opts = ImapIdleOptions {
             timeout: Some(timeout),
@@ -452,7 +481,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         let coroutine = ImapIdle::new(done.clone(), opts);
         let deadline = Instant::now() + timeout;
         let (output, changed) = self
-            .drive(coroutine, Some((&done, deadline)))
+            .drive(
+                coroutine,
+                Some(Idling {
+                    done: &done,
+                    deadline,
+                    wake,
+                }),
+            )
             .await
             .map_err(network)?;
         output.map_err(|e| match e {
@@ -528,6 +564,8 @@ fn network(err: io::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::future::pending;
+
     use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
 
     use super::*;
@@ -614,7 +652,10 @@ mod tests {
         assert_eq!(session.fetch_flags_changed_since(since).await.unwrap().len(), 1);
 
         let started = Instant::now();
-        let event = session.idle(Duration::from_secs(29 * 60)).await.unwrap();
+        let event = session
+            .idle(Duration::from_secs(29 * 60), pending())
+            .await
+            .unwrap();
         assert_eq!((event, started.elapsed()), (IdleEvent::Changed, Duration::ZERO));
     }
 
@@ -626,7 +667,10 @@ mod tests {
         assert_eq!(state.message_count, 31);
 
         let started = Instant::now();
-        let event = session.idle(Duration::from_secs(29 * 60)).await.unwrap();
+        let event = session
+            .idle(Duration::from_secs(29 * 60), pending())
+            .await
+            .unwrap();
         assert_eq!((event, started.elapsed()), (IdleEvent::Changed, Duration::ZERO));
     }
 
@@ -641,7 +685,10 @@ mod tests {
         assert_eq!(state.message_count, 31);
 
         let started = Instant::now();
-        let event = session.idle(Duration::from_secs(29 * 60)).await.unwrap();
+        let event = session
+            .idle(Duration::from_secs(29 * 60), pending())
+            .await
+            .unwrap();
         assert_eq!((event, started.elapsed()), (IdleEvent::Changed, Duration::ZERO));
     }
 
@@ -667,8 +714,22 @@ mod tests {
             .fetch_flags_changed_since(ModSeq::new(53).unwrap())
             .await
             .unwrap();
-        let event = session.idle(Duration::from_secs(60)).await.unwrap();
+        let event = session.idle(Duration::from_secs(60), pending()).await.unwrap();
         assert_eq!(event, IdleEvent::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn woken_idle_sends_done_and_leaves_the_connection_usable() {
+        let search = "* SEARCH 4\r\nTAG OK done\r\n";
+        let mut session = scripted(&[SELECTED, "+ idling\r\n", "TAG OK idle done\r\n", search]).await;
+        session.select("INBOX").await.unwrap();
+        let started = Instant::now();
+        let wake = tokio::time::sleep(Duration::from_secs(5));
+        let event = session.idle(Duration::from_secs(29 * 60), wake).await.unwrap();
+        assert_eq!(
+            (event, started.elapsed(), session.list_uids().await.unwrap()),
+            (IdleEvent::Woken, Duration::from_secs(5), vec![uid(4)])
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -676,7 +737,7 @@ mod tests {
         let mut session = scripted(&[SELECTED, "+ idling\r\n"]).await;
         session.select("INBOX").await.unwrap();
         let started = Instant::now();
-        let result = session.idle(Duration::from_secs(60)).await;
+        let result = session.idle(Duration::from_secs(60), pending()).await;
         assert!(matches!(result, Err(Error::Network(_))), "{result:?}");
         assert_eq!(started.elapsed(), Duration::from_secs(60) + DONE_ANSWER);
     }

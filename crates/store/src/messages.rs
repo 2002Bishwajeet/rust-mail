@@ -1,11 +1,13 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use engine::{
-    Account, AccountId, Address, Envelope, FlagUpdate, Flags, Identities, Identity, Mailbox, MailboxId,
-    MailboxRole, MessageId, MessageSummary, ModSeq, SyncState, ThreadId, TlsMode, Uid, UidValidity,
+    Account, AccountId, Action, Address, Envelope, FlagUpdate, Flags, Identities, Identity, Mailbox,
+    MailboxId, MailboxRole, MessageId, MessageSummary, ModSeq, SyncState, ThreadId, TlsMode, Uid,
+    UidValidity,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
+use crate::outbox::queued_on;
 use crate::{Error, Result, Store, contacts, thread};
 
 /// A stored message with one of its mailbox copies: the first one stored. `uid`, `flags` and
@@ -204,11 +206,37 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Sets the flags of the stored copies among `updates`; other UIDs are skipped.
+    pub(crate) fn known_uids(&self, mailbox: MailboxId) -> Result<Vec<Uid>> {
+        let mut uids = self.uids(mailbox)?;
+        for action in queued_on(&self.conn, mailbox)? {
+            if let Action::Move { messages, .. } | Action::Delete { messages } = action {
+                uids.extend(messages.uids);
+            }
+        }
+        uids.sort_unstable();
+        uids.dedup();
+        Ok(uids)
+    }
+
+    /// Sets the flags of the stored copies among `updates`, with the flag changes still queued
+    /// for them made again on top; other UIDs are skipped.
     pub fn update_flags(&mut self, mailbox: MailboxId, updates: &[FlagUpdate]) -> Result<()> {
         let tx = self.write()?;
+        let queued = queued_on(&tx, mailbox)?;
         for update in updates {
-            set_flags(&tx, mailbox, update.uid, &update.flags, update.modseq)?;
+            let mut flags = update.flags.clone();
+            for action in &queued {
+                if let Action::Flag {
+                    messages,
+                    mode,
+                    flags: change,
+                } = action
+                    && messages.uids.contains(&update.uid)
+                {
+                    flags.apply(*mode, change);
+                }
+            }
+            set_flags(&tx, mailbox, update.uid, &flags, update.modseq)?;
         }
         tx.commit()?;
         Ok(())
@@ -403,7 +431,6 @@ fn insert_copy(tx: &Transaction, id: u64, mailbox: MailboxId, message: &MessageS
     Ok(())
 }
 
-/// Leaves `modseq` as stored when `None`.
 pub(crate) fn set_flags(
     tx: &Transaction,
     mailbox: MailboxId,
@@ -425,7 +452,6 @@ pub(crate) fn set_flags(
     Ok(())
 }
 
-/// The flags stored for `uid` in `mailbox`, if it is stored there.
 pub(crate) fn flags_of(tx: &Transaction, mailbox: MailboxId, uid: Uid) -> Result<Option<Flags>> {
     Ok(tx
         .prepare_cached("SELECT flags, keywords FROM mailbox_messages WHERE mailbox_id = ?1 AND uid = ?2")?
@@ -435,7 +461,6 @@ pub(crate) fn flags_of(tx: &Transaction, mailbox: MailboxId, uid: Uid) -> Result
         .optional()?)
 }
 
-/// Drops every copy in `mailbox`, and every message left with no copy.
 fn empty_mailbox(tx: &Transaction, mailbox: MailboxId) -> Result<()> {
     tx.execute(
         "DELETE FROM messages WHERE id IN
@@ -463,8 +488,6 @@ pub(crate) fn remove_copies(tx: &Transaction, mailbox: MailboxId, uids: &[Uid]) 
     Ok(())
 }
 
-/// Puts the copies of `uids` in `from` into `to` without a UID, until the sync of `to` stores
-/// the copies the server made. A message `to` already holds just leaves `from`.
 pub(crate) fn move_copies(tx: &Transaction, from: MailboxId, to: MailboxId, uids: &[Uid]) -> Result<()> {
     let mut move_copy = tx.prepare_cached(
         "UPDATE mailbox_messages SET mailbox_id = ?2, uid = NULL, modseq = NULL
@@ -478,7 +501,6 @@ pub(crate) fn move_copies(tx: &Transaction, from: MailboxId, to: MailboxId, uids
     remove_copies(tx, from, uids)
 }
 
-/// Deletes `message` if no mailbox holds it.
 pub(crate) fn remove_orphan(tx: &Transaction, message: u64) -> Result<()> {
     tx.prepare_cached(
         "DELETE FROM messages WHERE id = ?1
@@ -542,7 +564,6 @@ fn match_expression(query: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" "))
 }
 
-/// A row of [`MAILBOX_COLUMNS`].
 fn stored_mailbox(row: &Row) -> rusqlite::Result<(MailboxId, Mailbox)> {
     let sync = match (row.get(4)?, row.get(5)?) {
         (Some(validity), Some(next)) => Some(SyncState {

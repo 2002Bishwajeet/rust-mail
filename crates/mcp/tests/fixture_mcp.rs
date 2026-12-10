@@ -69,8 +69,7 @@ async fn seed(store: &mut Store) {
                 .fetch_body_chunk(summary.uid, 0, LARGEST_MESSAGE)
                 .await
                 .unwrap();
-            let text = mail_mime::parse(&raw).plain_text();
-            store.set_body(id, &raw, &text).unwrap();
+            store.save_body(id, &raw).unwrap();
         }
     }
 }

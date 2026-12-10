@@ -1,4 +1,6 @@
-use engine::{AccountId, Action, FlagUpdate, LocalStore, Mailbox, MailboxId, MessageId, MessageSummary, Uid};
+use engine::{
+    AccountId, Action, FlagUpdate, LocalStore, Mailbox, MailboxId, MessageId, MessageSummary, SavedDraft, Uid,
+};
 
 use crate::{Error, Store};
 
@@ -21,8 +23,8 @@ impl LocalStore for Store {
         Ok(Store::remove_mailbox(self, mailbox)?)
     }
 
-    fn uids(&self, mailbox: MailboxId) -> engine::Result<Vec<Uid>> {
-        Ok(Store::uids(self, mailbox)?)
+    fn known_uids(&self, mailbox: MailboxId) -> engine::Result<Vec<Uid>> {
+        Ok(Store::known_uids(self, mailbox)?)
     }
 
     fn add_messages(&mut self, mailbox: MailboxId, messages: &[MessageSummary]) -> engine::Result<()> {
@@ -56,6 +58,16 @@ impl LocalStore for Store {
 
     fn dequeue(&mut self, id: u64) -> engine::Result<()> {
         Ok(Store::dequeue(self, id)?)
+    }
+
+    fn draft_saved(
+        &mut self,
+        account: AccountId,
+        id: u64,
+        draft: u64,
+        versions: &[SavedDraft],
+    ) -> engine::Result<()> {
+        Ok(Store::draft_saved(self, account, id, draft, versions)?)
     }
 
     fn settle_moves(&mut self, mailbox: MailboxId) -> engine::Result<()> {

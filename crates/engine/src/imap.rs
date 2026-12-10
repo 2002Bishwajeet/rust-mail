@@ -10,6 +10,8 @@ use crate::{
 pub enum IdleEvent {
     Changed,
     TimedOut,
+    /// The `wake` future given to [`ImapSession::idle`] completed first.
+    Woken,
 }
 
 /// One IMAP connection. Commands after `select` act on the selected mailbox.
@@ -82,8 +84,13 @@ pub trait ImapSession: Send {
     /// Whether the server offers [`idle`](Self::idle) (RFC 2177; part of IMAP4rev2, RFC 9051).
     fn can_idle(&self) -> bool;
 
-    /// Waits until the selected mailbox changes or `timeout` passes.
-    fn idle(&mut self, timeout: Duration) -> impl Future<Output = Result<IdleEvent>> + Send;
+    /// Waits until the selected mailbox changes, `timeout` passes or `wake` completes, and leaves
+    /// the connection ready for the next command.
+    fn idle(
+        &mut self,
+        timeout: Duration,
+        wake: impl Future<Output = ()> + Send,
+    ) -> impl Future<Output = Result<IdleEvent>> + Send;
 }
 
 /// Sets `\Deleted` on `uids` in the selected mailbox and expunges them (RFC 4315 UID EXPUNGE).

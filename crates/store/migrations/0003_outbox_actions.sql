@@ -2,7 +2,7 @@
 -- its UIDVALIDITY, since the local rows they were taken on may be gone by the time they replay.
 DROP TABLE outbox;
 CREATE TABLE outbox (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
     action TEXT NOT NULL,
     mailbox TEXT,
@@ -12,9 +12,20 @@ CREATE TABLE outbox (
     flags INTEGER,
     keywords TEXT,
     target TEXT,
+    draft INTEGER,
     message BLOB
 );
 CREATE INDEX outbox_by_account ON outbox (account_id);
+
+-- The versions of each draft that saves through the outbox left on the server, so that the next
+-- save of the draft deletes them.
+CREATE TABLE draft_versions (
+    account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    draft INTEGER NOT NULL,
+    uid_validity INTEGER NOT NULL,
+    uid INTEGER NOT NULL,
+    PRIMARY KEY (account_id, draft, uid_validity, uid)
+);
 
 -- A copy with no UID is one a queued move put in its mailbox ahead of the server, so the message
 -- keeps its body and search entry; the mailbox's sync replaces it with the copy the server has.

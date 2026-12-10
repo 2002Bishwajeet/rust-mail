@@ -1,8 +1,8 @@
 use crate::imap::delete_messages;
 use crate::sync::stored_mailbox;
 use crate::{
-    AccountId, Error, Flags, ImapSession, LocalStore, Mailbox, Result, StoreMode, SyncState, Uid,
-    UidValidity, save_draft,
+    AccountId, DraftSave, Error, Flags, ImapSession, LocalStore, Mailbox, Result, SavedDraft, StoreMode,
+    SyncState, Uid, UidValidity, save_draft,
 };
 
 /// Messages of one mailbox, by their UIDs under its UIDVALIDITY.
@@ -30,9 +30,17 @@ pub enum Action {
     Delete {
         messages: Messages,
     },
-    /// Appends the message to the Drafts mailbox.
+    /// Saves a version of a draft in the Drafts mailbox and deletes the versions it supersedes,
+    /// as [`save_draft`] does.
     AppendDraft {
+        /// Names the draft across its versions, e.g. by its compose window. A version queued
+        /// while an earlier one still waits takes its place, and each version replaces the ones
+        /// saved before it.
+        draft: u64,
         message: Vec<u8>,
+        /// Versions saved some other way that this one supersedes, such as the draft being
+        /// edited.
+        replaces: Vec<SavedDraft>,
     },
 }
 
@@ -41,6 +49,9 @@ pub enum Action {
 pub struct Replay {
     /// Actions the server refused, dropped from the queue, each with its error.
     pub refused: Vec<(Action, Error)>,
+    /// The mailboxes moves put messages in. Until synced, they hold those messages without a
+    /// UID, so a body not yet stored can't be fetched.
+    pub moved_to: Vec<String>,
     /// The error that stopped the replay, leaving the action it hit and the later ones queued.
     pub stopped: Option<Error>,
 }
@@ -49,21 +60,25 @@ pub struct Replay {
 /// made. Stops at the first `Network` or `Auth` error, or store error. An action the server
 /// refuses is dropped and reported, and its mailbox is fully compared on the next sync, since
 /// the store already shows the action as made.
+///
+/// Two replays of one account at once would both make its oldest action, so only one task may
+/// call this. [`watch_inbox`](crate::watch_inbox) replays whenever it is woken: an app running
+/// it wakes it instead.
 pub async fn replay(imap: &mut impl ImapSession, store: &mut impl LocalStore, account: AccountId) -> Replay {
-    let mut refused = Vec::new();
-    let stopped = replay_into(imap, store, account, &mut refused).await.err();
-    Replay { refused, stopped }
+    let mut done = Replay::default();
+    let stopped = replay_into(imap, store, account, &mut done).await.err();
+    Replay { stopped, ..done }
 }
 
 async fn replay_into(
     imap: &mut impl ImapSession,
     store: &mut impl LocalStore,
     account: AccountId,
-    refused: &mut Vec<(Action, Error)>,
+    done: &mut Replay,
 ) -> Result<()> {
     while let Some((id, action)) = store.next_action(account)? {
-        match perform(imap, &action).await {
-            Ok(()) => store.dequeue(id)?,
+        let saved = match perform(imap, &action).await {
+            Ok(saved) => saved,
             Err(error @ (Error::Network(_) | Error::Auth(_))) => return Err(error),
             Err(error) => {
                 if let Action::Flag { messages, .. }
@@ -73,15 +88,28 @@ async fn replay_into(
                     forget_sync_state(store, account, &messages.mailbox)?;
                 }
                 store.dequeue(id)?;
-                refused.push((action, error));
+                done.refused.push((action, error));
+                continue;
             }
+        };
+        match (action, saved) {
+            (Action::AppendDraft { draft, .. }, Some(saved)) => {
+                store.draft_saved(account, id, draft, &saved.versions())?;
+            }
+            (Action::Move { to, .. }, _) => {
+                store.dequeue(id)?;
+                if !done.moved_to.contains(&to) {
+                    done.moved_to.push(to);
+                }
+            }
+            _ => store.dequeue(id)?,
         }
     }
     Ok(())
 }
 
-async fn perform(imap: &mut impl ImapSession, action: &Action) -> Result<()> {
-    match action {
+async fn perform(imap: &mut impl ImapSession, action: &Action) -> Result<Option<DraftSave>> {
+    let made = match action {
         Action::Flag {
             messages,
             mode,
@@ -98,8 +126,11 @@ async fn perform(imap: &mut impl ImapSession, action: &Action) -> Result<()> {
             select(imap, messages).await?;
             delete_messages(imap, &messages.uids).await
         }
-        Action::AppendDraft { message } => save_draft(imap, message, &[]).await.map(drop),
-    }
+        Action::AppendDraft {
+            message, replaces, ..
+        } => return save_draft(imap, message, replaces).await.map(Some),
+    };
+    made.map(|()| None)
 }
 
 /// After a UIDVALIDITY change the UIDs of `messages` name other messages, or none.

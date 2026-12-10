@@ -1,6 +1,6 @@
-use engine::{AccountId, Action, MailboxId, Messages, StoreMode, Uid, UidValidity};
+use engine::{AccountId, Action, MailboxId, Messages, SavedDraft, StoreMode, Uid, UidValidity};
 use rusqlite::types::Type;
-use rusqlite::{OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::messages::{
     flag_bits, flags_from, flags_of, move_copies, non_zero, remove_copies, remove_orphan, set_flags,
@@ -13,9 +13,12 @@ const MODES: [(StoreMode, &str); 3] = [
     (StoreMode::Replace, "replace"),
 ];
 
+const ACTION_COLUMNS: &str = "o.id, o.action, o.mailbox, o.uid_validity, o.uids, o.mode, o.flags, o.keywords, o.target, o.draft, o.message";
+
 impl Store {
     /// Applies `action` to the stored messages and queues it for the server, in one transaction,
-    /// so the local change and the promise to make it on the server can't part.
+    /// so the local change and the promise to make it on the server can't part. A draft save
+    /// takes the place of a save of the same draft still queued.
     pub fn queue(&mut self, account: AccountId, action: &Action) -> Result<()> {
         let tx = self.write()?;
         match action {
@@ -42,26 +45,63 @@ impl Store {
                 let mailbox = mailbox_id(&tx, account, &messages.mailbox)?;
                 remove_copies(&tx, mailbox, &messages.uids)?;
             }
-            Action::AppendDraft { .. } => {}
+            Action::AppendDraft { draft, replaces, .. } => {
+                tx.execute(
+                    "DELETE FROM outbox WHERE account_id = ?1 AND action = 'draft' AND draft = ?2",
+                    params![account.0, draft],
+                )?;
+                add_draft_versions(&tx, account, *draft, replaces)?;
+            }
         }
         insert(&tx, account, action)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// The oldest action queued for `account`, with its queue id.
+    /// The oldest action queued for `account`, with its queue id. A draft save replaces every
+    /// version of the draft known to be on the server.
     pub fn next_action(&self, account: AccountId) -> Result<Option<(u64, Action)>> {
-        let action = self.conn.query_row(
-            "SELECT id, action, mailbox, uid_validity, uids, mode, flags, keywords, target, message
-             FROM outbox WHERE account_id = ?1 ORDER BY id LIMIT 1",
-            [account.0],
-            |row| Ok((row.get(0)?, queued(row)?)),
-        );
-        Ok(action.optional()?)
+        let next = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {ACTION_COLUMNS} FROM outbox o WHERE o.account_id = ?1 ORDER BY o.id LIMIT 1"
+                ),
+                [account.0],
+                |row| Ok((row.get(0)?, queued(row)?)),
+            )
+            .optional()?;
+        let Some((id, mut action)) = next else {
+            return Ok(None);
+        };
+        if let Action::AppendDraft { draft, replaces, .. } = &mut action {
+            *replaces = draft_versions(&self.conn, account, *draft)?;
+        }
+        Ok(Some((id, action)))
     }
 
     pub fn dequeue(&mut self, id: u64) -> Result<()> {
         self.conn.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Dequeues `id`, a save of `draft` that left `versions` in the Drafts mailbox, and records
+    /// them as the versions the next save of `draft` replaces.
+    pub fn draft_saved(
+        &mut self,
+        account: AccountId,
+        id: u64,
+        draft: u64,
+        versions: &[SavedDraft],
+    ) -> Result<()> {
+        let tx = self.write()?;
+        tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+        tx.execute(
+            "DELETE FROM draft_versions WHERE account_id = ?1 AND draft = ?2",
+            params![account.0, draft],
+        )?;
+        add_draft_versions(&tx, account, draft, versions)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -87,6 +127,49 @@ impl Store {
     }
 }
 
+pub(crate) fn queued_on(conn: &Connection, mailbox: MailboxId) -> Result<Vec<Action>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {ACTION_COLUMNS} FROM outbox o JOIN mailboxes b ON b.account_id = o.account_id
+         AND b.name = o.mailbox AND b.uid_validity = o.uid_validity WHERE b.id = ?1 ORDER BY o.id"
+    ))?;
+    let actions = stmt.query_map([mailbox.0], queued)?;
+    Ok(actions.collect::<rusqlite::Result<_>>()?)
+}
+
+fn add_draft_versions(
+    tx: &Transaction,
+    account: AccountId,
+    draft: u64,
+    versions: &[SavedDraft],
+) -> Result<()> {
+    let mut add = tx.prepare_cached(
+        "INSERT OR IGNORE INTO draft_versions (account_id, draft, uid_validity, uid) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for version in versions {
+        add.execute(params![
+            account.0,
+            draft,
+            version.uid_validity.get(),
+            version.uid.get()
+        ])?;
+    }
+    Ok(())
+}
+
+fn draft_versions(conn: &Connection, account: AccountId, draft: u64) -> Result<Vec<SavedDraft>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT uid_validity, uid FROM draft_versions WHERE account_id = ?1 AND draft = ?2
+         ORDER BY uid_validity, uid",
+    )?;
+    let versions = stmt.query_map(params![account.0, draft], |row| {
+        Ok(SavedDraft {
+            uid_validity: non_zero(UidValidity::new(row.get(0)?))?,
+            uid: non_zero(Uid::new(row.get(1)?))?,
+        })
+    })?;
+    Ok(versions.collect::<rusqlite::Result<_>>()?)
+}
+
 fn mailbox_id(tx: &Transaction, account: AccountId, name: &str) -> Result<MailboxId> {
     tx.query_row(
         "SELECT id FROM mailboxes WHERE account_id = ?1 AND name = ?2",
@@ -98,15 +181,17 @@ fn mailbox_id(tx: &Transaction, account: AccountId, name: &str) -> Result<Mailbo
 }
 
 fn insert(tx: &Transaction, account: AccountId, action: &Action) -> Result<()> {
-    let (kind, messages, mode, flags, target, message) = match action {
+    let (kind, messages, mode, flags, target, draft, message) = match action {
         Action::Flag {
             messages,
             mode,
             flags,
-        } => ("flag", Some(messages), Some(*mode), Some(flags), None, None),
-        Action::Move { messages, to } => ("move", Some(messages), None, None, Some(to), None),
-        Action::Delete { messages } => ("delete", Some(messages), None, None, None, None),
-        Action::AppendDraft { message } => ("draft", None, None, None, None, Some(message)),
+        } => ("flag", Some(messages), Some(*mode), Some(flags), None, None, None),
+        Action::Move { messages, to } => ("move", Some(messages), None, None, Some(to), None, None),
+        Action::Delete { messages } => ("delete", Some(messages), None, None, None, None, None),
+        Action::AppendDraft { draft, message, .. } => {
+            ("draft", None, None, None, None, Some(draft), Some(message))
+        }
     };
     let uids = messages.map(|m| {
         let uids: Vec<String> = m.uids.iter().map(|uid| uid.get().to_string()).collect();
@@ -114,7 +199,7 @@ fn insert(tx: &Transaction, account: AccountId, action: &Action) -> Result<()> {
     });
     tx.execute(
         "INSERT INTO outbox (account_id, action, mailbox, uid_validity, uids, mode, flags, keywords,
-         target, message) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         target, draft, message) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             account.0,
             kind,
@@ -125,6 +210,7 @@ fn insert(tx: &Transaction, account: AccountId, action: &Action) -> Result<()> {
             flags.map(flag_bits),
             flags.map(|f| f.keywords.join(" ")),
             target,
+            draft,
             message,
         ],
     )?;
@@ -134,7 +220,11 @@ fn insert(tx: &Transaction, account: AccountId, action: &Action) -> Result<()> {
 fn queued(row: &Row) -> rusqlite::Result<Action> {
     let kind: String = row.get(1)?;
     if kind == "draft" {
-        return Ok(Action::AppendDraft { message: row.get(9)? });
+        return Ok(Action::AppendDraft {
+            draft: row.get(9)?,
+            message: row.get(10)?,
+            replaces: Vec::new(),
+        });
     }
     let uids: String = row.get(4)?;
     let messages = Messages {

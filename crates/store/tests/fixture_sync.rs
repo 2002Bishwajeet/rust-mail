@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::open;
+use common::{key, open};
 use engine::{
     AccountId, Action, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxId, MailboxRole,
     MessageSummary, Messages, ModSeq, Result, StoreMode, SyncEvent, SyncState, Uid, UidRange, UidValidity,
@@ -15,6 +15,7 @@ use engine::{
 use fixture::{ALICE, Account, BOB};
 use imap::Session;
 use mail_store::{Store, StoredMessage};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 const ACCOUNT: AccountId = AccountId(1);
@@ -34,7 +35,6 @@ fn flagged() -> Flags {
     }
 }
 
-/// Starts and resets the fixture; `false` (test skipped) without podman.
 fn fresh_fixture() -> bool {
     if !fixture::start() {
         return false;
@@ -98,7 +98,6 @@ fn inbox_messages(uid_validity: UidValidity, uids: &[u32]) -> Messages {
     }
 }
 
-/// Waits up to 20 s for an event that `wanted` accepts.
 async fn wait_for(
     events: &mut UnboundedReceiver<SyncEvent>,
     wanted: impl Fn(&SyncEvent) -> bool,
@@ -116,23 +115,24 @@ async fn wait_for(
         .expect("no such event within 20 s")
 }
 
-/// Runs `test` while `account`'s Inbox watcher keeps `store` in step, then stops the watcher.
 async fn watching(
     account: Account,
     store: &mut Store,
-    test: impl AsyncFnOnce(&mut UnboundedReceiver<SyncEvent>),
+    test: impl AsyncFnOnce(&mut UnboundedReceiver<SyncEvent>, &Notify),
 ) {
     let (sender, mut events) = unbounded_channel();
+    let wake = Notify::new();
     let watcher = watch_inbox(
         || login(account),
         tokio::time::sleep,
+        || wake.notified(),
         store,
         ACCOUNT,
         move |event| drop(sender.send(event)),
     );
     tokio::select! {
         stopped = watcher => panic!("the watcher stopped: {stopped:?}"),
-        () = test(&mut events) => {}
+        () = test(&mut events, &wake) => {}
     }
 }
 
@@ -259,8 +259,7 @@ async fn incremental_sync_with_qresync_stores_new_mail_flag_changes_and_deletion
     assert_eq!(events, [new_mail]);
 }
 
-/// A session that hides CONDSTORE and QRESYNC, as a server without them would.
-struct Plain(Session);
+struct WithoutCondstore(Session);
 
 fn without_modseq(mut updates: Vec<FlagUpdate>) -> Vec<FlagUpdate> {
     for update in &mut updates {
@@ -269,7 +268,7 @@ fn without_modseq(mut updates: Vec<FlagUpdate>) -> Vec<FlagUpdate> {
     updates
 }
 
-impl ImapSession for Plain {
+impl ImapSession for WithoutCondstore {
     async fn login(&mut self, username: &str, password: &str) -> Result<()> {
         self.0.login(username, password).await
     }
@@ -339,8 +338,8 @@ impl ImapSession for Plain {
         self.0.can_idle()
     }
 
-    async fn idle(&mut self, timeout: Duration) -> Result<IdleEvent> {
-        self.0.idle(timeout).await
+    async fn idle(&mut self, timeout: Duration, wake: impl Future<Output = ()> + Send) -> Result<IdleEvent> {
+        self.0.idle(timeout, wake).await
     }
 }
 
@@ -350,14 +349,13 @@ async fn incremental_sync_without_condstore_compares_uids_and_flags() {
         return;
     }
     let mut store = open().store;
-    let mut imap = Plain(login(ALICE).await.unwrap());
+    let mut imap = WithoutCondstore(login(ALICE).await.unwrap());
     sync(&mut imap, &mut store).await;
     change_alices_inbox().await;
     sync(&mut imap, &mut store).await;
     alices_changed_inbox_is_stored(&store);
 }
 
-/// Runs raw IMAP commands as `account`, for what `ImapSession` has no call for.
 fn raw_imap(account: &Account, commands: &[&str]) {
     let mut imap = fixture::Imap::login(account);
     for command in commands {
@@ -446,7 +444,7 @@ async fn idle_on_the_inbox_triggers_an_incremental_sync() {
         return;
     }
     let mut store = open().store;
-    watching(BOB, &mut store, async |events| {
+    watching(BOB, &mut store, async |events, _| {
         wait_for(events, |e| *e == SyncEvent::Watching).await;
         let mut writer = login(BOB).await.unwrap();
         writer
@@ -470,7 +468,7 @@ async fn watcher_reconnects_with_backoff_when_the_server_comes_back() {
     }
     let mut store = open().store;
     let mut pauses = Vec::new();
-    watching(BOB, &mut store, async |events| {
+    watching(BOB, &mut store, async |events, _| {
         wait_for(events, |e| *e == SyncEvent::Watching).await;
         fixture::stop();
         for _ in 0..2 {
@@ -536,7 +534,9 @@ async fn offline_actions_replay_in_order_once_the_server_is_back() {
             messages: inbox_messages(validity, &[7]),
         },
         Action::AppendDraft {
+            draft: 1,
             message: draft.clone(),
+            replaces: Vec::new(),
         },
     ];
     for action in &actions {
@@ -548,7 +548,7 @@ async fn offline_actions_replay_in_order_once_the_server_is_back() {
     assert!(!uids(&store, "INBOX").iter().any(|n| [7, 8].contains(n)));
 
     let mut refused = Vec::new();
-    watching(ALICE, &mut store, async |events| {
+    watching(ALICE, &mut store, async |events, _| {
         wait_for(events, |e| matches!(e, SyncEvent::Retrying { .. })).await;
         assert!(fixture::start());
         let back = |e: &SyncEvent| matches!(e, SyncEvent::Watching | SyncEvent::Refused { .. });
@@ -593,14 +593,38 @@ async fn offline_actions_replay_in_order_once_the_server_is_back() {
     assert_eq!((saved.len(), body), (1, draft));
 }
 
-/// `VmHWM` or `VmRSS` from /proc/self/status, in KiB.
+#[tokio::test]
+async fn action_queued_while_the_watcher_idles_reaches_the_server_once_woken() {
+    if !fresh_fixture() {
+        return;
+    }
+    let fixture = open();
+    let mut app = Store::open(&fixture.path, &key()).unwrap();
+    let mut store = fixture.store;
+    watching(ALICE, &mut store, async |events, wake| {
+        wait_for(events, |e| *e == SyncEvent::Watching).await;
+        let mailboxes = app.mailboxes(ACCOUNT).unwrap();
+        let inbox = mailboxes.iter().find(|(_, m)| m.name == "INBOX").unwrap();
+        let flag = Action::Flag {
+            messages: inbox_messages(inbox.1.sync.unwrap().uid_validity, &[5]),
+            mode: StoreMode::Add,
+            flags: flagged(),
+        };
+        app.queue(ACCOUNT, &flag).unwrap();
+        wake.notify_one();
+        wait_for(events, |e| *e == SyncEvent::Watching).await;
+    })
+    .await;
+    let inbox = on_server(ALICE, "INBOX").await;
+    assert!(inbox.iter().any(|s| s.uid == uid(5) && s.flags.flagged));
+}
+
 fn proc_status_kib(field: &str) -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = status.lines().find(|l| l.starts_with(field)).unwrap();
     line.split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
-/// Reads lines up to the tagged reply to `tag` and returns its status.
 fn reply(conn: &mut fixture::Connection, tag: &str) -> String {
     loop {
         let line = conn.line().unwrap();
