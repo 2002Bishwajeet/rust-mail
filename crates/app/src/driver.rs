@@ -6,7 +6,10 @@
 //! line on stdin, each gets a one-line JSON reply, and the exit code is 1 if any failed:
 //!
 //! ```text
+//! open gallery        open the component gallery (or `open inbox`) and drive that window
 //! key j 10            press a key, optionally repeated before the next frame
+//! hover archive       move the pointer over the element with that id
+//! wait 500            advance the clock 500 ms, so animations and timers run
 //! appearance dark     switch the theme to light or dark
 //! screenshot out.png  save the window as a PNG
 //! ```
@@ -16,23 +19,35 @@
 use std::io::BufRead as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::base::Root;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, HeadlessAppContext, InputEvent as _, KeyUpEvent, Keystroke, px, size,
+    AnyWindowHandle, AppContext as _, HeadlessAppContext, InputEvent as _, KeyUpEvent, Keystroke, Pixels,
+    SharedString, Size, px, size,
 };
 
 use crate::Inbox;
+use crate::gallery::Gallery;
 
 /// Set to `stdin` to run the driver instead of the app.
 pub const MODE_VARIABLE: &str = "GPUI_KIT_DRIVER";
 const SIZE_VARIABLE: &str = "GPUI_KIT_DRIVER_SIZE";
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum View {
+    Inbox,
+    Gallery,
+}
+
 #[derive(Debug, PartialEq)]
 enum Command {
+    Open(View),
     Key { key: String, count: usize },
+    Hover(String),
+    Wait(Duration),
     Appearance(ThemeMode),
     Screenshot(PathBuf),
 }
@@ -60,6 +75,18 @@ fn parse(line: &str) -> Result<Option<Command>, String> {
                 count,
             }
         }
+        "hover" if !argument.is_empty() => Command::Hover(argument.into()),
+        "hover" => return Err("hover: missing element id".into()),
+        "open" => match argument {
+            "inbox" => Command::Open(View::Inbox),
+            "gallery" => Command::Open(View::Gallery),
+            _ => return Err(format!("open: expected inbox or gallery, got {argument:?}")),
+        },
+        "wait" => Command::Wait(Duration::from_millis(
+            argument
+                .parse()
+                .map_err(|_| format!("wait: expected milliseconds, got {argument:?}"))?,
+        )),
         "appearance" => match argument {
             "light" => Command::Appearance(ThemeMode::Light),
             "dark" => Command::Appearance(ThemeMode::Dark),
@@ -79,10 +106,12 @@ fn parse_size(value: &str) -> Option<(f32, f32)> {
 
 /// Runs the commands on stdin against a headless `Inbox` window; returns the exit code.
 pub fn run() -> i32 {
-    let (width, height) = std::env::var(SIZE_VARIABLE)
+    let window_size = std::env::var(SIZE_VARIABLE)
         .ok()
         .and_then(|value| parse_size(&value))
-        .unwrap_or((1280., 800.));
+        .map_or_else(crate::theme::window_size, |(width, height)| {
+            size(px(width), px(height))
+        });
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
         Arc::new(crate::AppAssets),
@@ -92,21 +121,13 @@ pub fn run() -> i32 {
         gpui_kit::init(cx);
         crate::init(cx);
     });
-    let window = match cx.open_window(size(px(width), px(height)), |window, cx| {
-        let inbox = cx.new(|cx| Inbox::new(window, cx));
-        cx.new(|cx| Root::new(inbox, window, cx))
-    }) {
-        Ok(window) => AnyWindowHandle::from(window),
+    let mut window = match open(&mut cx, View::Inbox, window_size) {
+        Ok(window) => window,
         Err(error) => {
-            println!(
-                "{{\"ok\":false,\"error\":{:?}}}",
-                format!("cannot open window: {error:#}")
-            );
+            println!("{{\"ok\":false,\"error\":{error:?}}}");
             return 1;
         }
     };
-    cx.simulate_window_scale_factor_change(window, 1.);
-    cx.run_until_parked();
 
     let mut failed = false;
     for line in std::io::stdin().lock().lines() {
@@ -114,7 +135,9 @@ pub fn run() -> i32 {
             .map_err(|error| error.to_string())
             .and_then(|line| parse(&line))
             .and_then(|command| {
-                command.map_or(Ok(None), |command| execute(&mut cx, window, command).map(Some))
+                command.map_or(Ok(None), |command| {
+                    execute(&mut cx, &mut window, window_size, command).map(Some)
+                })
             });
         match result {
             Ok(None) => {}
@@ -128,11 +151,45 @@ pub fn run() -> i32 {
     i32::from(failed)
 }
 
+fn open(
+    cx: &mut HeadlessAppContext,
+    view: View,
+    window_size: Size<Pixels>,
+) -> Result<AnyWindowHandle, String> {
+    let window = match view {
+        View::Inbox => cx
+            .open_window(window_size, |window, cx| {
+                let inbox = cx.new(|cx| Inbox::new(window, cx));
+                cx.new(|cx| Root::new(inbox, window, cx))
+            })
+            .map(AnyWindowHandle::from),
+        View::Gallery => cx
+            .open_window(window_size, |window, cx| {
+                let gallery = cx.new(|cx| Gallery::new(window, cx));
+                cx.new(|cx| Root::new(gallery, window, cx))
+            })
+            .map(AnyWindowHandle::from),
+    }
+    .map_err(|error| format!("cannot open window: {error:#}"))?;
+    cx.simulate_window_scale_factor_change(window, 1.);
+    cx.run_until_parked();
+    Ok(window)
+}
+
 /// Extra reply fields, each starting with a comma.
-fn execute(cx: &mut HeadlessAppContext, window: AnyWindowHandle, command: Command) -> Result<String, String> {
+fn execute(
+    cx: &mut HeadlessAppContext,
+    window: &mut AnyWindowHandle,
+    window_size: Size<Pixels>,
+    command: Command,
+) -> Result<String, String> {
     match command {
+        Command::Open(view) => {
+            *window = open(cx, view, window_size)?;
+            Ok(format!(",\"view\":\"{view:?}\""))
+        }
         Command::Key { key, count } => {
-            cx.update_window(window, |_, window, cx| {
+            cx.update_window(*window, |_, window, cx| {
                 let keystroke = Keystroke::parse_with_os(&key, cx.platform_info().os)
                     .map_err(|error| error.to_string())?;
                 window.render_frame(cx);
@@ -152,16 +209,35 @@ fn execute(cx: &mut HeadlessAppContext, window: AnyWindowHandle, command: Comman
             cx.run_until_parked();
             Ok(format!(",\"key\":{key:?},\"count\":{count}"))
         }
+        Command::Hover(id) => {
+            cx.update_window(*window, |_, window, cx| {
+                window.render_frame(cx);
+                let id = SharedString::from(id.clone());
+                if window.try_find(id.clone()).is_none() {
+                    return Err(format!("hover: no element {id:?}"));
+                }
+                window.hover(id, cx);
+                Ok(())
+            })
+            .map_err(|error| error.to_string())??;
+            cx.run_until_parked();
+            Ok(format!(",\"hover\":{id:?}"))
+        }
+        Command::Wait(duration) => {
+            cx.advance_clock(duration);
+            cx.run_until_parked();
+            Ok(String::new())
+        }
         Command::Appearance(mode) => {
             cx.update(|cx| Theme::change(mode, None, cx));
             cx.run_until_parked();
             Ok(String::new())
         }
         Command::Screenshot(path) => {
-            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            cx.update_window(*window, |_, window, cx| window.render_frame(cx))
                 .map_err(|error| error.to_string())?;
             let image = cx
-                .capture_screenshot(window)
+                .capture_screenshot(*window)
                 .map_err(|error| format!("screenshot failed: {error:#}"))?;
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
@@ -212,6 +288,12 @@ mod tests {
     }
 
     #[test]
+    fn hover_names_an_element() {
+        assert_eq!(parse("hover archive"), Ok(Some(Command::Hover("archive".into()))));
+        assert!(parse("hover").is_err());
+    }
+
+    #[test]
     fn appearance_accepts_light_and_dark_only() {
         assert_eq!(
             parse("appearance dark"),
@@ -227,6 +309,21 @@ mod tests {
             Ok(Some(Command::Screenshot("evidence/11/a.png".into())))
         );
         assert!(parse("screenshot").is_err());
+    }
+
+    #[test]
+    fn open_names_a_window() {
+        assert_eq!(parse("open gallery"), Ok(Some(Command::Open(View::Gallery))));
+        assert!(parse("open settings").is_err());
+    }
+
+    #[test]
+    fn wait_takes_milliseconds() {
+        assert_eq!(
+            parse("wait 500"),
+            Ok(Some(Command::Wait(Duration::from_millis(500))))
+        );
+        assert!(parse("wait soon").is_err());
     }
 
     #[test]

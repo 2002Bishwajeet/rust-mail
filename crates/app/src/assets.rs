@@ -3,9 +3,24 @@ use std::borrow::Cow;
 use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::{AssetSource, Result, SharedString};
 
-icon_assets!(MailIcons, [Send, FilePen, Archive, Trash]);
+icon_assets!(
+    MailIcons,
+    [
+        Send,
+        FilePen,
+        Archive,
+        Trash,
+        Reply,
+        Lock,
+        LockOpen,
+        ShieldCheck,
+        ShieldAlert,
+        ShieldQuestionMark,
+        ImageOff
+    ]
+);
 
-/// GPUI Kit's component icons plus the mailbox icons the sidebar uses.
+/// GPUI Kit's component icons plus the mailbox, toolbar and trust icons the app uses.
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
@@ -32,6 +47,11 @@ mod tests {
     #[test]
     fn loads_mailbox_icons() {
         assert!(AppAssets.load("icons/trash.svg").unwrap().is_some());
+    }
+
+    #[test]
+    fn loads_trust_icons() {
+        assert!(AppAssets.load("icons/shield-check.svg").unwrap().is_some());
     }
 
     #[test]
