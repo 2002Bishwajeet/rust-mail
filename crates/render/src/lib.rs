@@ -296,6 +296,15 @@ mod tests {
     }
 
     #[test]
+    fn deeply_nested_sanitised_html_renders() {
+        let depth = 10_000;
+        let body = format!("{}deep{}", "<div>".repeat(depth), "</div>".repeat(depth));
+        let html = mail_mime::sanitize_html(&body, &[]);
+        let page = render(&html, 320., 1., Remote::Blocked).expect("renders");
+        assert!(!page.bands.is_empty());
+    }
+
+    #[test]
     fn page_has_the_requested_width() {
         let page = page("<p>Hello</p>", 320., 1.);
         assert_eq!((page.width, page.bands[0].width), (320., 320));

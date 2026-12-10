@@ -17,6 +17,14 @@ pub struct SanitizedHtml {
     pub remote_resources: Vec<String>,
 }
 
+/// Elements nested deeper than this lose their tags and keep their content: the Markdown
+/// converter and Blitz recurse per level, so a hostile body could overflow the stack.
+const MAX_DEPTH: usize = 256;
+
+const VOID_ELEMENTS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
+];
+
 /// Sanitises an HTML body. `attachments` are the message's, to resolve `cid:` images.
 pub fn sanitize_html(html: &str, attachments: &[Attachment]) -> SanitizedHtml {
     let resolver = Arc::new(Resolver {
@@ -49,6 +57,7 @@ pub fn sanitize_html(html: &str, attachments: &[Attachment]) -> SanitizedHtml {
         .attribute_filter(move |element, attribute, value| filter.attribute(element, attribute, value))
         .clean(html)
         .to_string();
+    let html = flatten_deep_nesting(&html);
     let mut remote: Vec<_> = std::mem::take(&mut *resolver.remote()).into_iter().collect();
     remote.sort_unstable_by_key(|&(_, index)| index);
     let remote_resources = remote.into_iter().map(|(url, _)| url).collect();
@@ -56,6 +65,52 @@ pub fn sanitize_html(html: &str, attachments: &[Attachment]) -> SanitizedHtml {
         html,
         remote_resources,
     }
+}
+
+/// Drops the tags nested deeper than [`MAX_DEPTH`] in serialised, well-formed HTML.
+fn flatten_deep_nesting(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut kept = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let tag_len = tag_len(&rest[start..]);
+        let tag = &rest[start..start + tag_len];
+        rest = &rest[start + tag_len..];
+        let name = tag
+            .trim_start_matches(['<', '/'])
+            .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .next()
+            .unwrap_or_default();
+        if tag.starts_with("</") {
+            if kept.pop().unwrap_or(true) {
+                out.push_str(tag);
+            }
+        } else if VOID_ELEMENTS.iter().any(|void| name.eq_ignore_ascii_case(void)) {
+            out.push_str(tag);
+        } else {
+            let keep = kept.len() < MAX_DEPTH;
+            kept.push(keep);
+            if keep {
+                out.push_str(tag);
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Bytes of the tag at the start of `html`, up to its `>` outside double-quoted attributes.
+fn tag_len(html: &str) -> usize {
+    let mut quoted = false;
+    for (i, c) in html.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '>' if !quoted => return i + 1,
+            _ => {}
+        }
+    }
+    html.len()
 }
 
 /// Plain text of an HTML body, for previews, search and the fallback reader.
@@ -145,6 +200,15 @@ mod tests {
 
     fn clean(html: &str) -> SanitizedHtml {
         sanitize_html(html, &[])
+    }
+
+    #[test]
+    fn deep_nesting_is_flattened() {
+        let depth = 10_000;
+        let body = format!("{}deep text{}", "<div>".repeat(depth), "</div>".repeat(depth));
+        let html = clean(&body).html;
+        assert!(html.contains("deep text"));
+        assert!(html.matches("<div>").count() <= MAX_DEPTH);
     }
 
     fn image(content_id: &str) -> Attachment {

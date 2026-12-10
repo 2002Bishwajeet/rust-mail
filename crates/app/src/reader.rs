@@ -72,6 +72,8 @@ pub struct Reader {
     page: Option<Page>,
     failure: Option<mail_render::Error>,
     markdown: Option<SharedString>,
+    markdown_in_flight: bool,
+    _markdown: Option<Task<()>>,
     render_in_flight: Option<Target>,
     _render: Option<Task<()>>,
 }
@@ -86,6 +88,8 @@ impl Reader {
             page: None,
             failure: None,
             markdown: None,
+            markdown_in_flight: false,
+            _markdown: None,
             render_in_flight: None,
             _render: None,
         }
@@ -162,8 +166,16 @@ impl Reader {
             return;
         };
         if self.view == BodyView::Simplified || self.failure.is_some() {
-            if self.markdown.is_none() {
-                self.markdown = Some(mail_render::to_markdown(&html.html).into());
+            if self.markdown.is_none() && !self.markdown_in_flight {
+                self.markdown_in_flight = true;
+                let uid = self.uid();
+                let conversion = cx
+                    .background_executor()
+                    .spawn(async move { mail_render::to_markdown(&html.html) });
+                self._markdown = Some(cx.spawn(async move |this, cx| {
+                    let markdown = conversion.await;
+                    this.update(cx, |this, cx| this.converted(uid, markdown, cx)).ok();
+                }));
             }
             return;
         }
@@ -185,6 +197,16 @@ impl Reader {
             let page = render.await;
             this.update(cx, |this, cx| this.rendered(target, page, cx)).ok();
         }));
+    }
+
+    fn converted(&mut self, uid: Option<u64>, markdown: String, cx: &mut Context<Self>) {
+        self.markdown_in_flight = false;
+        if uid == self.uid() {
+            self.markdown = Some(markdown.into());
+        } else {
+            self.update_body(cx);
+        }
+        cx.notify();
     }
 
     fn rendered(&mut self, target: Target, page: Result<Page, mail_render::Error>, cx: &mut Context<Self>) {
