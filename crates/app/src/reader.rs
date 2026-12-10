@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
@@ -208,10 +209,11 @@ impl Reader {
             .child(div().text_xl().font_semibold().child(message.subject.clone()))
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(message.sender.clone())
+                    .child(div().min_w_0().truncate().child(message.sender.clone()))
                     .child("·")
                     .child(message.date_label())
                     .child(div().flex_1())
@@ -222,6 +224,7 @@ impl Reader {
                                 .small()
                                 .icon(Icon::new(IconName::FileText))
                                 .label("Simplified")
+                                .selected(simplified)
                                 .toggled(simplified)
                                 .tooltip_with_action(
                                     "Show the message as simplified text",
@@ -244,6 +247,7 @@ impl Reader {
         };
         Some(
             h_flex()
+                .flex_wrap()
                 .mx_6()
                 .mb_3()
                 .pl_3()
@@ -255,7 +259,7 @@ impl Reader {
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
                 .child(Icon::new(IconName::ImageOff).small())
-                .child(div().flex_1().child(text))
+                .child(div().flex_1().min_w(rems(10.)).child(text))
                 .child(
                     Button::new("toggle-remote-content")
                         .ghost()
