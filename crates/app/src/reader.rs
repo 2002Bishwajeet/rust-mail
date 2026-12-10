@@ -10,11 +10,12 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, ThemeStyled as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render,
-    RenderImage, Role, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task,
-    TestSupportExt as _, Window, actions, canvas, div, img, prelude::FluentBuilder as _, px,
+    AnyElement, App, ClickEvent, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    KeyboardButton, ObjectFit, ParentElement as _, Pixels, Render, RenderImage, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task, TestSupportExt as _,
+    Window, actions, canvas, div, img, point, prelude::FluentBuilder as _, px,
 };
 use image::{Frame, RgbaImage};
 use mail_mime::SanitizedHtml;
@@ -24,7 +25,20 @@ use crate::components::{EmptyState, ReaderHeader};
 use crate::messages::Message;
 use crate::theme::{self, StyledText as _, TextRole};
 
-actions!(reader, [ToggleRemoteContent, ToggleSimplified]);
+actions!(
+    reader,
+    [
+        ToggleRemoteContent,
+        ToggleSimplified,
+        LineUp,
+        LineDown,
+        PageUp,
+        PageDown
+    ]
+);
+
+/// The key context of the message body, where the scroll keys apply.
+pub(crate) const KEY_CONTEXT: &str = "Reader";
 
 /// How an HTML body is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,10 +88,15 @@ pub struct Reader {
     markdown: Option<SharedString>,
     render_in_flight: Option<Target>,
     _render: Option<Task<()>>,
+    focus_handle: FocusHandle,
+    scroll: ScrollHandle,
+    /// One Tab stop per link of the page, in document order.
+    link_focus: Vec<FocusHandle>,
+    revealed_link: Option<usize>,
 }
 
 impl Reader {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             message: None,
             view: BodyView::Original,
@@ -88,6 +107,10 @@ impl Reader {
             markdown: None,
             render_in_flight: None,
             _render: None,
+            focus_handle: cx.focus_handle().tab_stop(true),
+            scroll: ScrollHandle::new(),
+            link_focus: Vec::new(),
+            revealed_link: None,
         }
     }
 
@@ -101,6 +124,9 @@ impl Reader {
         self.failure = None;
         self.markdown = None;
         self.drop_page(cx);
+        self.link_focus.clear();
+        self.revealed_link = None;
+        self.scroll = ScrollHandle::new();
         self.update_body(cx);
     }
 
@@ -196,12 +222,47 @@ impl Reader {
             match page {
                 Ok(page) => {
                     self.drop_page(cx);
+                    self.link_focus
+                        .resize_with(page.links.len(), || cx.focus_handle().tab_stop(true));
                     self.page = Some(page);
                 }
                 Err(error) => self.failure = Some(error),
             }
         }
         self.update_body(cx);
+    }
+
+    fn scroll_by(&mut self, delta: Pixels, cx: &mut Context<Self>) {
+        let offset = self.scroll.offset();
+        self.scroll.set_offset(point(offset.x, offset.y - delta));
+        cx.notify();
+    }
+
+    /// A page down keeps the last line of the page above in view.
+    fn page_height(&self, window: &Window) -> Pixels {
+        (self.scroll.bounds().size.height - window.line_height()).max(window.line_height())
+    }
+
+    /// Scrolls a link that just took focus into view, with a line of room for its focus ring. The
+    /// page is the scroll content's first child, so a link's rectangle is in scroll content coordinates.
+    fn reveal_focused_link(&mut self, window: &Window) {
+        let focused = self.link_focus.iter().position(|focus| focus.is_focused(window));
+        if focused == self.revealed_link {
+            return;
+        }
+        self.revealed_link = focused;
+        let rect = focused.and_then(|ix| self.page.as_ref()?.links.get(ix)?.rects.first().copied());
+        if let Some(rect) = rect {
+            let offset = self.scroll.offset();
+            let room = window.line_height();
+            let top = revealed_scroll_top(
+                -offset.y,
+                self.scroll.bounds().size.height,
+                px(rect.y) - room,
+                px(rect.y + rect.height) + room,
+            );
+            self.scroll.set_offset(point(offset.x, -top));
+        }
     }
 
     /// GPUI keeps an image in its atlas until told to drop it.
@@ -290,7 +351,7 @@ impl Reader {
         )
     }
 
-    fn render_body(&self, message: &Message, cx: &Context<Self>) -> AnyElement {
+    fn render_body(&self, message: &Message, window: &Window, cx: &Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         if message.html.is_none() {
             return div()
@@ -329,7 +390,7 @@ impl Reader {
         match &self.page {
             Some(page) => v_flex()
                 .gap(cx.theme().spacing_tokens().md)
-                .child(render_page_element(page, cx))
+                .child(render_page_element(page, &self.link_focus, window, cx))
                 .when(page.truncated, |body| {
                     body.child(
                         div()
@@ -346,14 +407,14 @@ impl Reader {
     }
 }
 
-impl Default for Reader {
-    fn default() -> Self {
-        Self::new()
+impl Focusable for Reader {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
     }
 }
 
 impl Render for Reader {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(message) = self.message.clone() else {
             return v_flex()
                 .flex_1()
@@ -381,8 +442,11 @@ impl Render for Reader {
         )
         .absolute()
         .size_full();
+        self.reveal_focused_link(window);
+        let body_focus_visible = self.focus_handle.is_focused(window) && window.last_input_was_keyboard();
         v_flex()
             .flex_1()
+            .h_full()
             .min_w_0()
             .min_h_0()
             .child(self.render_header(&message, cx))
@@ -393,33 +457,90 @@ impl Render for Reader {
                     .and_then(|html| self.render_remote_bar(html, cx)),
             )
             .child(
-                div()
-                    .px(space.xl)
-                    .pb(space.xl)
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
                     .child(
                         div()
-                            .id(("message-content", message.uid))
-                            .relative()
-                            .w_full()
-                            .child(width_probe)
-                            .child(self.render_body(&message, cx))
-                            .test_support(),
+                            .id(("message-body", message.uid))
+                            .test_support()
+                            .track_focus(&self.focus_handle)
+                            .key_context(KEY_CONTEXT)
+                            .role(Role::Document)
+                            .aria_label(message.subject.clone())
+                            .on_action(cx.listener(|this, _: &LineUp, window, cx| {
+                                this.scroll_by(-window.line_height(), cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &LineDown, window, cx| {
+                                this.scroll_by(window.line_height(), cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &PageUp, window, cx| {
+                                this.scroll_by(-this.page_height(window), cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &PageDown, window, cx| {
+                                this.scroll_by(this.page_height(window), cx);
+                            }))
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(
+                                div().px(space.xl).pb(space.xl).child(
+                                    div()
+                                        .id(("message-content", message.uid))
+                                        .relative()
+                                        .w_full()
+                                        .child(width_probe)
+                                        .child(self.render_body(&message, window, cx))
+                                        .test_support(),
+                                ),
+                            ),
                     )
-                    .overflow_y_scrollbar()
-                    .id(("message-body", message.uid))
-                    .flex_1()
-                    .min_h_0(),
+                    // The pane meets the window's edges, where an outer focus ring would be cut off.
+                    .when(body_focus_visible, |frame| {
+                        frame.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .border_1()
+                                .border_color(cx.theme().ring),
+                        )
+                    })
+                    .vertical_scrollbar(&self.scroll),
             )
     }
 }
 
-fn render_page_element(page: &Page, cx: &App) -> impl IntoElement {
+/// Where a viewport `height` tall, now scrolled to `scroll_top`, scrolls to show `top..bottom`,
+/// moving as little as it can and showing the top of anything taller than itself.
+fn revealed_scroll_top(scroll_top: Pixels, height: Pixels, top: Pixels, bottom: Pixels) -> Pixels {
+    if top < scroll_top {
+        top
+    } else if bottom > scroll_top + height {
+        (bottom - height).min(top)
+    } else {
+        scroll_top
+    }
+}
+
+fn render_page_element(
+    page: &Page,
+    link_focus: &[FocusHandle],
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
     let hotspots = page
         .links
         .iter()
-        .flat_map(|link| link.rects.iter().map(move |rect| (link, rect)))
+        .zip(link_focus)
+        .flat_map(|(link, focus)| {
+            let focus_visible = focus.is_focused(window) && window.last_input_was_keyboard();
+            link.rects.iter().enumerate().map(move |(rect_index, rect)| {
+                (link, (rect_index == 0).then_some(focus), focus_visible, rect)
+            })
+        })
         .enumerate()
-        .map(|(index, (link, rect))| {
+        .map(|(index, (link, focus, focus_visible, rect))| {
             let href = link.href.clone();
             let tooltip = SharedString::from(link.href.clone());
             let label = if link.text.is_empty() {
@@ -429,6 +550,8 @@ fn render_page_element(page: &Page, cx: &App) -> impl IntoElement {
             };
             div()
                 .id(("link", index))
+                .test_support()
+                .when_some(focus, |hotspot, focus| hotspot.track_focus(focus))
                 .absolute()
                 .left(px(rect.x))
                 .top(px(rect.y))
@@ -437,28 +560,39 @@ fn render_page_element(page: &Page, cx: &App) -> impl IntoElement {
                 .cursor_pointer()
                 .role(Role::Link)
                 .aria_label(label)
+                .when(focus_visible, |hotspot| hotspot.focus_ring_style(window, cx))
                 .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                .on_click(move |_, _, cx| cx.open_url(&href))
-                .test_support()
+                .on_click(move |event, _, cx| {
+                    // Space scrolls the reader, as in a browser; Enter and the pointer open the link.
+                    if !matches!(event, ClickEvent::Keyboard(click) if click.button == KeyboardButton::Space)
+                    {
+                        cx.open_url(&href);
+                    }
+                })
         });
     div()
-        .id(("page", page.target.uid))
         .relative()
         .w(px(page.width))
         .h(px(page.height))
-        .rounded(cx.theme().radius)
-        .overflow_hidden()
-        .children(page.bands.iter().map(|band| {
-            img(band.image.clone())
-                .absolute()
-                .left_0()
-                .top(px(band.top))
-                .w(px(page.width))
-                .h(px(band.height))
-                .object_fit(ObjectFit::Fill)
-        }))
+        .child(
+            div()
+                .id(("page", page.target.uid))
+                .relative()
+                .size_full()
+                .rounded(cx.theme().radius)
+                .overflow_hidden()
+                .children(page.bands.iter().map(|band| {
+                    img(band.image.clone())
+                        .absolute()
+                        .left_0()
+                        .top(px(band.top))
+                        .w(px(page.width))
+                        .h(px(band.height))
+                        .object_fit(ObjectFit::Fill)
+                }))
+                .test_support(),
+        )
         .children(hotspots)
-        .test_support()
 }
 
 fn render_page(html: &SanitizedHtml, target: Target) -> Result<Page, mail_render::Error> {
@@ -504,7 +638,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowOptions, point};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions, point};
 
     use super::*;
     use crate::messages::newsletters;
@@ -539,7 +673,7 @@ mod tests {
         let opening = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
                 cx.new(|cx| {
-                    let mut reader = Reader::new();
+                    let mut reader = Reader::new(cx);
                     reader.show(Some(message), cx);
                     reader.toggle_simplified(cx);
                     reader
@@ -566,6 +700,106 @@ mod tests {
         let ssh = click_simplified_link(cx, "ssh://attacker.example").await;
         let https = click_simplified_link(cx, "https://example.com/").await;
         assert_eq!((ssh, https.as_deref()), (None, Some("https://example.com/")));
+    }
+
+    #[test]
+    fn a_visible_link_keeps_the_scroll_position() {
+        assert_eq!(
+            revealed_scroll_top(px(100.), px(500.), px(200.), px(220.)),
+            px(100.)
+        );
+    }
+
+    #[test]
+    fn a_link_above_the_viewport_scrolls_to_its_top() {
+        assert_eq!(revealed_scroll_top(px(100.), px(500.), px(40.), px(60.)), px(40.));
+    }
+
+    #[test]
+    fn a_link_below_the_viewport_scrolls_until_its_bottom_shows() {
+        assert_eq!(
+            revealed_scroll_top(px(100.), px(500.), px(900.), px(920.)),
+            px(420.)
+        );
+    }
+
+    #[test]
+    fn a_link_taller_than_the_viewport_shows_its_top() {
+        assert_eq!(
+            revealed_scroll_top(px(0.), px(500.), px(900.), px(1600.)),
+            px(900.)
+        );
+    }
+
+    const FAR_APART_LINKS: &str = r#"<p><a href="https://example.com/near">Near</a></p>
+        <div style="height:3000px"></div>
+        <p><a href="https://example.com/far">Far</a></p>"#;
+
+    /// A reader window showing `html`, with the keyboard focus in its body.
+    async fn focused_reader(cx: &mut TestAppContext, html: &str) -> AnyWindowHandle {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let mut message = newsletters(1).into_iter().next().unwrap();
+        message.html = Some(Arc::new(SanitizedHtml {
+            html: html.to_owned(),
+            remote_resources: Vec::new(),
+        }));
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| {
+                    let mut reader = Reader::new(cx);
+                    reader.show(Some(message), cx);
+                    reader
+                })
+            })
+        });
+        let (window, reader) = opening.await.expect("open the reader window");
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        cx.update_window(window, |_, window, cx| {
+            reader.focus_handle(cx).focus(window, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        window
+    }
+
+    #[gpui_kit::test]
+    async fn tabbing_to_a_link_below_the_fold_scrolls_it_into_view(cx: &mut TestAppContext) {
+        let window = focused_reader(cx, FAR_APART_LINKS).await;
+        let (focused, visible) = cx
+            .update_window(window, |_, window, cx| {
+                window.press("tab", cx);
+                window.press("tab", cx);
+                let body = window.find(("message-body", 1u64)).bounds();
+                let far = window.find(("link", 1usize));
+                let far_bounds = far.bounds();
+                (
+                    far.focused(),
+                    far_bounds.top() >= body.top() && far_bounds.bottom() <= body.bottom(),
+                )
+            })
+            .unwrap();
+        assert_eq!((focused, visible), (Some(true), true));
+    }
+
+    #[gpui_kit::test]
+    async fn space_on_a_focused_link_scrolls_instead_of_opening_it(cx: &mut TestAppContext) {
+        let window = focused_reader(cx, FAR_APART_LINKS).await;
+        let (before, after) = cx
+            .update_window(window, |_, window, cx| {
+                window.press("tab", cx);
+                let before = window.find(("link", 0usize)).bounds().top();
+                window.press("space", cx);
+                (before, window.find(("link", 0usize)).bounds().top())
+            })
+            .unwrap();
+        assert_eq!((cx.opened_url(), after < before), (None, true));
     }
 
     fn shown(cx: &mut TestAppContext, reader: &Entity<Reader>) -> Option<Target> {
@@ -600,7 +834,7 @@ mod tests {
         let opening = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
                 cx.new(|cx| {
-                    let mut reader = Reader::new();
+                    let mut reader = Reader::new(cx);
                     reader.show(Some(message), cx);
                     reader
                 })
@@ -623,7 +857,7 @@ mod tests {
     #[gpui_kit::test]
     async fn a_failed_render_falls_back_to_the_simplified_text(cx: &mut TestAppContext) {
         let reader = cx.new(|cx| {
-            let mut reader = Reader::new();
+            let mut reader = Reader::new(cx);
             reader.show(newsletters(1).into_iter().next(), cx);
             reader.viewport = Some(VIEWPORT);
             reader
@@ -647,7 +881,7 @@ mod tests {
     #[gpui_kit::test]
     async fn the_next_message_renders_without_waiting_for_the_last(cx: &mut TestAppContext) {
         let mut messages = newsletters(1).into_iter();
-        let reader = cx.new(|_| Reader::new());
+        let reader = cx.new(Reader::new);
         reader.update(cx, |reader, cx| {
             reader.show(messages.next(), cx);
             reader.set_viewport(VIEWPORT, cx);
@@ -664,7 +898,7 @@ mod tests {
     #[gpui_kit::test]
     async fn a_page_with_remote_content_is_not_shown_once_it_is_blocked(cx: &mut TestAppContext) {
         let reader = cx.new(|cx| {
-            let mut reader = Reader::new();
+            let mut reader = Reader::new(cx);
             reader.show(newsletters(1).into_iter().next(), cx);
             reader.viewport = Some(VIEWPORT);
             reader
@@ -694,7 +928,7 @@ mod tests {
             html: r#"<img src="remote:0" width="40" height="40">"#.to_owned(),
             remote_resources: vec![url],
         }));
-        let reader = cx.new(|_| Reader::new());
+        let reader = cx.new(Reader::new);
         reader.update(cx, |reader, cx| {
             reader.show(Some(message), cx);
             reader.set_viewport(VIEWPORT, cx);
