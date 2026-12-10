@@ -315,17 +315,39 @@ let inFlight = 0
 // started (a dependency merged through the lander), instead of idling until the slowest lane finishes.
 const REFILL_SCHEMA = {
   type: 'object',
-  properties: { ready: { type: 'array', items: { type: 'object' }, description: 'the "ready" rows of select.mjs --json, verbatim' } },
-  required: ['ready'],
+  properties: {
+    ready: { type: 'array', items: { type: 'object' }, description: 'the "ready" rows of select.mjs --json, verbatim' },
+    ciFailed: { type: 'array', items: { type: 'object', properties: { number: { type: 'number' }, pr: { type: 'string' }, branch: { type: 'string' } }, required: ['number', 'pr', 'branch'] }, description: 'open agent-harness PRs labelled ci-failed' },
+  },
+  required: ['ready', 'ciFailed'],
 }
 let refilling = null
+const busyPrs = new Set()
+const ciTries = new Map()
+// A lane waiting on a long dependency wakes when the lander merges or flags a PR (or after 9 minutes), so a
+// ci-failed PR is fixed mid-wave instead of after the slowest lane. wait-prs.sh does the waiting, not the agent.
+let watching = null
+function watchPrs() {
+  if (!watching) {
+    watching = agent(`In ${repoRoot}, run \`scripts/harness/wait-prs.sh 9\` in the foreground (600000 ms timeout) and return its last line. Do nothing else.`, {
+      label: 'watch PRs', phase: 'Implement', model: 'haiku', effort: 'low',
+    }).finally(() => { watching = null })
+  }
+  return watching
+}
 async function refill() {
   if (!refilling) {
-    refilling = agent(`In ${repoRoot}, run \`node scripts/harness/select.mjs ${epic || issues.map((i) => i.number).join(' ')} --json\` (600000 ms timeout) and return its "ready" array verbatim. Do nothing else.`, {
+    refilling = agent(`In ${repoRoot}, run \`node scripts/harness/select.mjs ${epic || issues.map((i) => i.number).join(' ')} --json\` (600000 ms timeout) and return its "ready" array verbatim. Also run \`gh pr list -R ${REPO} --state open --label agent-harness --label ci-failed --json number,url,headRefName\` and return each as { number: <the issue number in the branch name agent/<n>-…>, pr: <url>, branch: <headRefName> } in "ciFailed". Do nothing else.`, {
       label: 'refill', phase: 'Implement', schema: REFILL_SCHEMA, model: 'haiku', effort: 'low',
     }).then((r) => {
       const fresh = (r?.ready || []).filter((i) => i?.number && !inRun.has(i.number))
-      for (const i of fresh) { inRun.add(i.number); pending.push(i) }
+      for (const i of fresh) inRun.add(i.number)
+      // A PR the lander flagged mid-wave comes back as a CI-fix row, at most twice per wave (the lander blocks it after its own cap).
+      for (const i of r?.ciFailed || []) {
+        if (!i?.pr || busyPrs.has(i.pr) || (ciTries.get(i.pr) || 0) >= 2) continue
+        ciTries.set(i.pr, (ciTries.get(i.pr) || 0) + 1); busyPrs.add(i.pr); fresh.push({ ...i, dependsOn: [] })
+      }
+      pending.push(...fresh)
       if (fresh.length) log(`refill: ${fresh.map((i) => `#${i.number}`).join(', ')}`)
       return fresh.length
     }).finally(() => { refilling = null })
@@ -343,12 +365,14 @@ await parallel(Array.from({ length: LANES }, () => async () => {
         for (const i of pending.splice(0)) report.push({ issue: i.number, merged: false, result: `skipped: waiting on ${depsOf(i).filter((d) => !merged.has(d)).map((d) => `#${d}`).join(', ')}` })
         signal(); break
       }
-      await new Promise((r) => { const prev = wake; wake = () => { prev?.(); r() } })
+      if (await refill()) continue
+      await Promise.race([new Promise((r) => { const prev = wake; wake = () => { prev?.(); r() } }), watchPrs()])
       continue
     }
     inFlight++
     const row = await runIssue(issue).catch((e) => ({ issue: issue.number, merged: false, result: `error: ${e.message}` }))
     inFlight--
+    if (issue.pr) busyPrs.delete(issue.pr)
     if (row.merged) merged.add(issue.number)
     else if (!row.published) failed.add(issue.number)
     report.push(row)
