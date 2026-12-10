@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use engine::{Account, AccountId, Address, ImapSession, MessageId, save_draft};
-use mail_mime::{Draft, ParsedMessage, Pgp, build_message, parse};
+use mail_mime::{Draft, ParsedMessage, Pgp, build_message, display_address, parse};
 use mail_pgp::SecretKeyStore;
 use mail_store::{MailboxId, Store, StoredMessage};
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -479,12 +479,7 @@ fn summary(message: &StoredMessage, places: &Places) -> Value {
 }
 
 fn addresses(list: &[Address]) -> Vec<String> {
-    list.iter()
-        .map(|a| match &a.name {
-            Some(name) => format!("{name} <{}>", a.email),
-            None => a.email.clone(),
-        })
-        .collect()
+    list.iter().map(display_address).collect()
 }
 
 fn date(date: Option<SystemTime>) -> Option<String> {
