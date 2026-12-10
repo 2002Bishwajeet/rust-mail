@@ -1,0 +1,242 @@
+//! Scripted, headless runs of the real `Inbox` that end in screenshots (#11).
+//!
+//! GPUI Kit's own driver (`gpui-kit/driver`) is not in the published 0.13.0, so this is the
+//! subset the UI checks need, with the same command names. It renders offscreen through
+//! GPUI's WGPU headless renderer (Mesa lavapipe works without a GPU). Commands come one per
+//! line on stdin, each gets a one-line JSON reply, and the exit code is 1 if any failed:
+//!
+//! ```text
+//! key j 10            press a key, optionally repeated before the next frame
+//! appearance dark     switch the theme to light or dark
+//! screenshot out.png  save the window as a PNG
+//! ```
+//!
+//! `GPUI_KIT_DRIVER_SIZE=1280x800` sets the window size (the default) at scale factor 1.
+
+use std::io::BufRead as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui_kit::base::Root;
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, HeadlessAppContext, InputEvent as _, KeyUpEvent, Keystroke, px, size,
+};
+
+use crate::Inbox;
+
+/// Set to `stdin` to run the driver instead of the app.
+pub const MODE_VARIABLE: &str = "GPUI_KIT_DRIVER";
+const SIZE_VARIABLE: &str = "GPUI_KIT_DRIVER_SIZE";
+
+#[derive(Debug, PartialEq)]
+enum Command {
+    Key { key: String, count: usize },
+    Appearance(ThemeMode),
+    Screenshot(PathBuf),
+}
+
+/// `None` for blank lines and `#` comments.
+fn parse(line: &str) -> Result<Option<Command>, String> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return Ok(None);
+    }
+    let (name, argument) = line.split_once(' ').unwrap_or((line, ""));
+    let argument = argument.trim();
+    let command = match name {
+        "key" => {
+            let (key, count) = argument.split_once(' ').unwrap_or((argument, "1"));
+            let count = count
+                .trim()
+                .parse()
+                .map_err(|_| format!("key: bad count {count:?}"))?;
+            if key.is_empty() {
+                return Err("key: missing key".into());
+            }
+            Command::Key {
+                key: key.into(),
+                count,
+            }
+        }
+        "appearance" => match argument {
+            "light" => Command::Appearance(ThemeMode::Light),
+            "dark" => Command::Appearance(ThemeMode::Dark),
+            _ => return Err(format!("appearance: expected light or dark, got {argument:?}")),
+        },
+        "screenshot" if !argument.is_empty() => Command::Screenshot(argument.into()),
+        "screenshot" => return Err("screenshot: missing path".into()),
+        _ => return Err(format!("unknown command {name:?}")),
+    };
+    Ok(Some(command))
+}
+
+fn parse_size(value: &str) -> Option<(f32, f32)> {
+    let (width, height) = value.split_once('x')?;
+    Some((width.parse().ok()?, height.parse().ok()?))
+}
+
+/// Runs the commands on stdin against a headless `Inbox` window; returns the exit code.
+pub fn run() -> i32 {
+    let (width, height) = std::env::var(SIZE_VARIABLE)
+        .ok()
+        .and_then(|value| parse_size(&value))
+        .unwrap_or((1280., 800.));
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(crate::AppAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::init(cx);
+    });
+    let window = match cx.open_window(size(px(width), px(height)), |window, cx| {
+        let inbox = cx.new(|cx| Inbox::new(window, cx));
+        cx.new(|cx| Root::new(inbox, window, cx))
+    }) {
+        Ok(window) => AnyWindowHandle::from(window),
+        Err(error) => {
+            println!(
+                "{{\"ok\":false,\"error\":{:?}}}",
+                format!("cannot open window: {error:#}")
+            );
+            return 1;
+        }
+    };
+    cx.simulate_window_scale_factor_change(window, 1.);
+    cx.run_until_parked();
+
+    let mut failed = false;
+    for line in std::io::stdin().lock().lines() {
+        let result = line
+            .map_err(|error| error.to_string())
+            .and_then(|line| parse(&line))
+            .and_then(|command| {
+                command.map_or(Ok(None), |command| execute(&mut cx, window, command).map(Some))
+            });
+        match result {
+            Ok(None) => {}
+            Ok(Some(reply)) => println!("{{\"ok\":true{reply}}}"),
+            Err(error) => {
+                failed = true;
+                println!("{{\"ok\":false,\"error\":{error:?}}}");
+            }
+        }
+    }
+    i32::from(failed)
+}
+
+/// Extra reply fields, each starting with a comma.
+fn execute(cx: &mut HeadlessAppContext, window: AnyWindowHandle, command: Command) -> Result<String, String> {
+    match command {
+        Command::Key { key, count } => {
+            cx.update_window(window, |_, window, cx| {
+                let keystroke = Keystroke::parse_with_os(&key, cx.platform_info().os)
+                    .map_err(|error| error.to_string())?;
+                window.render_frame(cx);
+                for _ in 0..count {
+                    window.dispatch_keystroke(keystroke.clone(), cx);
+                    window.dispatch_event(
+                        KeyUpEvent {
+                            keystroke: keystroke.clone(),
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                }
+                Ok::<_, String>(())
+            })
+            .map_err(|error| error.to_string())??;
+            cx.run_until_parked();
+            Ok(format!(",\"key\":{key:?},\"count\":{count}"))
+        }
+        Command::Appearance(mode) => {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.run_until_parked();
+            Ok(String::new())
+        }
+        Command::Screenshot(path) => {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .map_err(|error| error.to_string())?;
+            let image = cx
+                .capture_screenshot(window)
+                .map_err(|error| format!("screenshot failed: {error:#}"))?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+            }
+            image
+                .save(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            Ok(format!(
+                ",\"path\":{:?},\"width\":{},\"height\":{}",
+                path.display().to_string(),
+                image.width(),
+                image.height()
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_lines_and_comments_are_skipped() {
+        assert_eq!(parse("  # scroll down"), Ok(None));
+        assert_eq!(parse(""), Ok(None));
+    }
+
+    #[test]
+    fn key_defaults_to_one_press() {
+        assert_eq!(
+            parse("key j"),
+            Ok(Some(Command::Key {
+                key: "j".into(),
+                count: 1
+            }))
+        );
+    }
+
+    #[test]
+    fn key_takes_a_repeat_count() {
+        assert_eq!(
+            parse("key down 4999"),
+            Ok(Some(Command::Key {
+                key: "down".into(),
+                count: 4999
+            }))
+        );
+    }
+
+    #[test]
+    fn appearance_accepts_light_and_dark_only() {
+        assert_eq!(
+            parse("appearance dark"),
+            Ok(Some(Command::Appearance(ThemeMode::Dark)))
+        );
+        assert!(parse("appearance sepia").is_err());
+    }
+
+    #[test]
+    fn screenshot_needs_a_path() {
+        assert_eq!(
+            parse("screenshot evidence/11/a.png"),
+            Ok(Some(Command::Screenshot("evidence/11/a.png".into())))
+        );
+        assert!(parse("screenshot").is_err());
+    }
+
+    #[test]
+    fn unknown_commands_are_errors() {
+        assert!(parse("click label:Save").is_err());
+    }
+
+    #[test]
+    fn size_parses_width_by_height() {
+        assert_eq!(parse_size("900x700"), Some((900., 700.)));
+        assert_eq!(parse_size("900"), None);
+    }
+}
