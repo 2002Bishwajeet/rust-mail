@@ -1,0 +1,31 @@
+# The five corpus newsletters in the reader (#12): laid out by Blitz, then as simplified text.
+# Remote content stays blocked: nothing here touches the network.
+appearance light
+screenshot reader-01-original.png
+key v
+screenshot reader-01-simplified.png
+key v
+key j
+screenshot reader-29-original.png
+key v
+screenshot reader-29-simplified.png
+key v
+key j
+screenshot reader-30-original.png
+key v
+screenshot reader-30-simplified.png
+key v
+key j
+screenshot reader-31-original.png
+key v
+screenshot reader-31-simplified.png
+key v
+key j
+screenshot reader-32-original.png
+key v
+screenshot reader-32-simplified.png
+key v
+appearance dark
+screenshot reader-32-original-dark.png
+key k
+screenshot reader-31-original-dark.png

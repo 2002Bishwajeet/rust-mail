@@ -12,6 +12,10 @@ driver = ["gpui-kit/test-support"]
 [dependencies]
 # Default features: GPUI (gpui-pre), components, icons, X11; Wayland is always on for Linux.
 gpui-kit = "=0.13.0"
+# GPUI's `RenderImage` is built from `image` frames; GPUI itself already depends on it.
+image = { version = "0.25", default-features = false }
+mail-mime = { path = "../mime" }
+mail-render = { path = "../render" }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", features = ["test-support"] }

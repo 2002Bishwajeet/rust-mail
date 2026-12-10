@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use gpui_kit::SharedString;
+use mail_mime::SanitizedHtml;
 
 const SENDERS: [&str; 16] = [
     "Ada Lovelace",
@@ -53,13 +56,25 @@ const MONTHS: [(&str, u32); 12] = [
     ("Dec", 31),
 ];
 
+/// The corpus newsletters the reader spike renders (#12), newest first.
+const NEWSLETTERS: [&[u8]; 5] = [
+    include_bytes!("../../mime/tests/corpus/01-newsletter-tables.eml"),
+    include_bytes!("../../mime/tests/corpus/29-newsletter-essay.eml"),
+    include_bytes!("../../mime/tests/corpus/30-newsletter-receipt.eml"),
+    include_bytes!("../../mime/tests/corpus/31-newsletter-release-notes.eml"),
+    include_bytes!("../../mime/tests/corpus/32-newsletter-promo-columns.eml"),
+];
+
 /// A fake message summary for the list spike (#11); real data arrives with the store.
+#[derive(Clone)]
 pub struct Message {
     pub(crate) uid: u64,
-    pub(crate) sender: &'static str,
+    pub(crate) sender: SharedString,
     pub(crate) subject: SharedString,
     pub(crate) unread: bool,
     minutes_ago: u32,
+    /// The sanitised HTML body; the fake messages have none.
+    pub(crate) html: Option<Arc<SanitizedHtml>>,
 }
 
 impl Message {
@@ -90,12 +105,40 @@ pub fn fake_messages(count: usize) -> Vec<Message> {
             let uid = (count - index) as u64;
             Message {
                 uid,
-                sender: SENDERS[index % SENDERS.len()],
+                sender: SENDERS[index % SENDERS.len()].into(),
                 subject: SUBJECTS[index % SUBJECTS.len()]
                     .replace("{}", &uid.to_string())
                     .into(),
                 unread: index % 3 == 0,
                 minutes_ago: index as u32 * MINUTES_BETWEEN_MESSAGES,
+                html: None,
+            }
+        })
+        .collect()
+}
+
+/// The corpus newsletters as unread messages from "now", numbered on from `first_uid`.
+pub fn newsletters(first_uid: u64) -> Vec<Message> {
+    NEWSLETTERS
+        .iter()
+        .zip(first_uid..)
+        .map(|(raw, uid)| {
+            let message = mail_mime::parse(raw);
+            let sender = message
+                .envelope
+                .from
+                .first()
+                .map(|from| from.name.clone().unwrap_or_else(|| from.email.clone()));
+            Message {
+                uid,
+                sender: sender.unwrap_or_default().into(),
+                subject: message.envelope.subject.clone().unwrap_or_default().into(),
+                unread: true,
+                minutes_ago: 0,
+                html: message
+                    .html
+                    .as_deref()
+                    .map(|html| Arc::new(mail_mime::sanitize_html(html, &message.attachments))),
             }
         })
         .collect()
@@ -129,6 +172,27 @@ mod tests {
     #[test]
     fn todays_messages_show_the_time() {
         assert_eq!(fake_messages(2)[1].date_label(), "17:23");
+    }
+
+    #[test]
+    fn newsletters_have_sender_subject_and_html() {
+        let newsletters = newsletters(1);
+        let first = &newsletters[0];
+        assert_eq!(
+            (
+                newsletters.len(),
+                first.sender.as_ref(),
+                first.subject.as_ref(),
+                newsletters.iter().all(|message| message.html.is_some())
+            ),
+            (5, "Example News", "Weekly Digest #42 — Rust mail clients", true)
+        );
+    }
+
+    #[test]
+    fn newsletters_number_their_uids_on() {
+        let uids: Vec<_> = newsletters(10_001).iter().map(|message| message.uid).collect();
+        assert_eq!(uids, [10_001, 10_002, 10_003, 10_004, 10_005]);
     }
 
     #[test]

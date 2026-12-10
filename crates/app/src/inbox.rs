@@ -9,30 +9,42 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
-use crate::messages::{Message, fake_messages};
+use crate::messages::{Message, fake_messages, newsletters};
+use crate::reader::{Reader, ToggleRemoteContent, ToggleSimplified};
 
 const MESSAGE_COUNT: usize = 10_000;
-const KEY_CONTEXT: &str = "MessageList";
+const LIST_KEY_CONTEXT: &str = "MessageList";
+/// The whole window, where the reader's keys work.
+pub(crate) const KEY_CONTEXT: &str = "Inbox";
 
-/// Binds the message list's keys. Call once after `gpui_kit::init`.
+/// Binds the message list's and the reader's keys. Call once after `gpui_kit::init`.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("j", SelectDown, Some(KEY_CONTEXT)),
-        KeyBinding::new("k", SelectUp, Some(KEY_CONTEXT)),
+        KeyBinding::new("j", SelectDown, Some(LIST_KEY_CONTEXT)),
+        KeyBinding::new("k", SelectUp, Some(LIST_KEY_CONTEXT)),
+        KeyBinding::new("i", ToggleRemoteContent, Some(KEY_CONTEXT)),
+        KeyBinding::new("v", ToggleSimplified, Some(KEY_CONTEXT)),
     ]);
 }
 
-/// The main window: mailboxes, the message list and the selected message's header.
+/// The main window: mailboxes, the message list and the selected message.
 pub struct Inbox {
     list: Entity<ListState<MessageList>>,
+    reader: Entity<Reader>,
     unread: usize,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Inbox {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let messages = fake_messages(MESSAGE_COUNT);
+        let mut messages = newsletters(MESSAGE_COUNT as u64 + 1);
+        messages.extend(fake_messages(MESSAGE_COUNT));
         let unread = messages.iter().filter(|message| message.unread).count();
+        let reader = cx.new(|cx| {
+            let mut reader = Reader::new();
+            reader.show(messages.first().cloned(), cx);
+            reader
+        });
         let list = cx.new(|cx| {
             let mut list = ListState::new(MessageList { messages }, window, cx);
             list.set_selected_index(Some(IndexPath::new(0)), window, cx);
@@ -40,13 +52,22 @@ impl Inbox {
             list
         });
         let subscriptions = vec![
-            cx.subscribe(&list, |_, _, _: &ListEvent, cx| cx.notify()),
+            cx.subscribe(&list, |this, list, _: &ListEvent, cx| {
+                let list = list.read(cx);
+                let selected = list
+                    .selected_index()
+                    .and_then(|index| list.delegate().messages.get(index.row))
+                    .cloned();
+                this.reader.update(cx, |reader, cx| reader.show(selected, cx));
+                cx.notify();
+            }),
             cx.observe_window_appearance(window, |_, window, cx| {
                 Theme::sync_system_appearance(Some(window), cx);
             }),
         ];
         Self {
             list,
+            reader,
             unread,
             _subscriptions: subscriptions,
         }
@@ -55,6 +76,10 @@ impl Inbox {
     /// Row of the selected message, if any.
     pub fn selected_row(&self, cx: &App) -> Option<usize> {
         self.list.read(cx).selected_index().map(|index| index.row)
+    }
+
+    pub fn reader(&self) -> &Entity<Reader> {
+        &self.reader
     }
 
     fn render_sidebar(&self) -> impl IntoElement {
@@ -81,41 +106,19 @@ impl Inbox {
                     .child(SidebarMenuItem::new("Trash").icon(Icon::new(IconName::Trash))),
             )
     }
-
-    fn render_reader(&self, cx: &App) -> impl IntoElement {
-        let selected = self
-            .selected_row(cx)
-            .map(|row| &self.list.read(cx).delegate().messages[row]);
-        v_flex()
-            .flex_1()
-            .min_w_0()
-            .p_6()
-            .gap_1()
-            .map(|reader| match selected {
-                Some(message) => reader
-                    .child(div().text_xl().font_semibold().child(message.subject.clone()))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(message.sender)
-                            .child("·")
-                            .child(message.date_label()),
-                    ),
-                None => reader
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No message selected."),
-            })
-    }
 }
 
 impl Render for Inbox {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &ToggleRemoteContent, _, cx| {
+                this.reader
+                    .update(cx, |reader, cx| reader.toggle_remote_content(cx));
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSimplified, _, cx| {
+                this.reader.update(cx, |reader, cx| reader.toggle_simplified(cx));
+            }))
             .items_stretch()
             .size_full()
             .bg(cx.theme().background)
@@ -123,7 +126,7 @@ impl Render for Inbox {
             .child(self.render_sidebar())
             .child(
                 v_flex()
-                    .key_context(KEY_CONTEXT)
+                    .key_context(LIST_KEY_CONTEXT)
                     .w_96()
                     .flex_shrink_0()
                     .border_r_1()
@@ -143,7 +146,7 @@ impl Render for Inbox {
                     )
                     .child(List::new(&self.list).flex_1().min_h_0()),
             )
-            .child(self.render_reader(cx))
+            .child(self.reader.clone())
     }
 }
 
@@ -209,7 +212,7 @@ impl ListDelegate for MessageList {
                                                 .min_w_0()
                                                 .truncate()
                                                 .font_weight(weight)
-                                                .child(message.sender),
+                                                .child(message.sender.clone()),
                                         )
                                         .child(
                                             div()

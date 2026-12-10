@@ -5,6 +5,9 @@ mod assets;
 pub mod driver;
 mod inbox;
 mod messages;
+mod reader;
 
 pub use assets::AppAssets;
 pub use inbox::{Inbox, init};
+pub use mail_render::Remote;
+pub use reader::{BodyView, Reader, ToggleRemoteContent, ToggleSimplified};

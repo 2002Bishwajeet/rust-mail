@@ -374,6 +374,9 @@ name = "app"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "image",
+ "mail-mime",
+ "mail-render",
 ]
 
 [[package]]

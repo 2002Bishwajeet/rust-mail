@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::{AssetSource, Result, SharedString};
 
-icon_assets!(MailIcons, [Send, FilePen, Archive, Trash]);
+icon_assets!(MailIcons, [Send, FilePen, Archive, Trash, FileText, ImageOff]);
 
 /// GPUI Kit's component icons plus the mailbox icons the sidebar uses.
 pub struct AppAssets;
