@@ -2,6 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use engine::{Address, Envelope, MailboxRole};
 use rusqlite::{Transaction, params};
+use sha2::{Digest, Sha256};
 
 use crate::{Result, Store};
 
@@ -66,6 +67,14 @@ pub(crate) fn record_envelope(
                 }
             }
         }
+        _ if sent_by_own_identity(tx, envelope)? => {
+            let message_id = envelope.message_id.as_deref();
+            if first_count(tx, Direction::Sent, message_id, envelope)? {
+                for recipient in envelope.to.iter().chain(&envelope.cc) {
+                    record(tx, recipient, Direction::Sent, at)?;
+                }
+            }
+        }
         _ => {
             let message_id = envelope.message_id.as_deref();
             if first_count(tx, Direction::Received, message_id, envelope)? {
@@ -79,7 +88,8 @@ pub(crate) fn record_envelope(
 }
 
 /// Marks a message as counted in `direction`; false if it already was. Without a Message-ID the
-/// message is told apart by its date, subject and people.
+/// message is told apart by its date, subject and people. The key is a truncated hash of stable
+/// fields, and the `counted_messages` table is append-only.
 fn first_count(
     tx: &Transaction,
     direction: Direction,
@@ -90,22 +100,58 @@ fn first_count(
         Direction::Sent => 'S',
         Direction::Received => 'R',
     };
-    let key = match message_id {
-        Some(id) => format!("{prefix}<{id}"),
-        None => format!(
-            "{prefix}#{:?}|{:?}|{:?}|{:?}|{:?}",
-            envelope.date, envelope.subject, envelope.from, envelope.to, envelope.cc
-        ),
-    };
+    let mut hash = Sha256::new();
+    hash.update([prefix as u8]);
+    match message_id {
+        Some(id) => {
+            hash.update(b"<");
+            hash.update(id.as_bytes());
+        }
+        None => {
+            hash.update(b"#");
+            let secs = envelope
+                .date
+                .and_then(|d| d.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            hash.update(format!(
+                "{secs:?}\n{}",
+                envelope.subject.as_deref().unwrap_or("").trim()
+            ));
+            for list in [&envelope.from, &envelope.to, &envelope.cc] {
+                hash.update(b"\n|");
+                for address in list {
+                    hash.update(address.email.trim().to_lowercase());
+                    hash.update(b"\n");
+                }
+            }
+        }
+    }
+    let key = hash.finalize()[..16].to_vec();
     let added = tx
         .prepare_cached("INSERT OR IGNORE INTO counted_messages (key) VALUES (?1)")?
         .execute([key])?;
     Ok(added > 0)
 }
 
+fn is_own_address(tx: &Transaction, email: &str) -> Result<bool> {
+    Ok(tx
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM identities WHERE lower(email) = ?1)")?
+        .query_row([email], |row| row.get(0))?)
+}
+
+/// A copy of a sent message can sit outside Sent (All Mail, Archive), so its sender decides.
+fn sent_by_own_identity(tx: &Transaction, envelope: &Envelope) -> Result<bool> {
+    for sender in &envelope.from {
+        if is_own_address(tx, &sender.email.trim().to_lowercase())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn record(tx: &Transaction, address: &Address, direction: Direction, at: SystemTime) -> Result<()> {
     let email = address.email.trim().to_lowercase();
-    if email.is_empty() {
+    if email.is_empty() || is_own_address(tx, &email)? {
         return Ok(());
     }
     let name = address.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
@@ -438,6 +484,42 @@ mod tests {
     }
 
     #[test]
+    fn own_addresses_are_never_suggested_and_their_copies_count_recipients_as_sent() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let archive = mailbox(&mut store, "All Mail", Some(MailboxRole::Archive));
+        let mut mine = message(
+            1,
+            person("Me Myself", "Me@Example.com"),
+            vec![person("", "to@example.com"), person("", "me@example.com")],
+            5,
+        );
+        mine.envelope.message_id = Some("own@example.com".into());
+        store.add_messages(archive, &[mine]).unwrap();
+        assert!(store.suggest("me", 5).unwrap().is_empty());
+        assert_eq!(count(&store, "sent_count", "to@example.com"), 1);
+        assert_eq!(count(&store, "received_count", "to@example.com"), 0);
+    }
+
+    #[test]
+    fn a_message_without_an_id_is_counted_once_under_a_stable_key() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let inbox = mailbox(&mut store, "INBOX", Some(MailboxRole::Inbox));
+        let summary = message(1, person("", "a@example.com"), vec![], 7);
+        store.add_messages(inbox, std::slice::from_ref(&summary)).unwrap();
+        let key: Vec<u8> = store
+            .conn
+            .query_row("SELECT key FROM counted_messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(key.len(), 16);
+        let mut again = summary;
+        again.uid = Uid::new(9).unwrap();
+        store.add_messages(inbox, &[again]).unwrap();
+        assert_eq!(count(&store, "received_count", "a@example.com"), 1);
+    }
+
+    #[test]
     fn suggests_within_5_ms_among_20000_contacts() {
         let dir = TempDir::new().unwrap();
         let mut store = store(&dir);
@@ -450,6 +532,6 @@ mod tests {
         let found = store.suggest("number1", 8).unwrap();
         let elapsed = started.elapsed();
         assert_eq!(found.len(), 8);
-        assert!(elapsed < Duration::from_millis(25), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(5), "{elapsed:?}");
     }
 }
