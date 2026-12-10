@@ -9,13 +9,13 @@ mod net;
 
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use anyrender::{AntiAliasing, PaintScene as _, render_to_buffer};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::util::Color;
-use blitz_dom::{DocumentConfig, local_name};
+use blitz_dom::{DocumentConfig, UserAgentStylesheet, local_name};
 use blitz_html::HtmlDocument;
 use blitz_paint::paint_scene;
 use blitz_traits::shell::{ColorScheme, Viewport};
@@ -35,6 +35,11 @@ const VIEWPORT_HEIGHT: f32 = 800.;
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Email is written for a white page; dark themes show it on white too.
 const PAPER: Color = Color::WHITE;
+/// Defaults for email on top of the browser's, from Aviary's `MAIL_UA_CSS`: the sanitiser drops
+/// `<body>` and its style, the reader pane has its own margin, and 600 px newsletters must fit
+/// a narrower pane.
+const MAIL_CSS: &str = "body { margin: 0; font-family: sans-serif; } table { max-width: 100%; }";
+static MAIL_SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| UserAgentStylesheet::parse(MAIL_CSS));
 
 /// Whether remote images, stylesheets and fonts are fetched (SPEC §3.3: blocked by default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +126,7 @@ fn render_page(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> 
                 ColorScheme::Light,
             )),
             net_provider: net.clone().map(|net| net as _),
+            ua_stylesheets: vec![UserAgentStylesheet::default_sheet(), MAIL_SHEET.clone()],
             ..Default::default()
         },
     );
@@ -275,6 +281,23 @@ mod tests {
             1.,
         );
         assert_eq!(pixel(&page, 50, 20), [255, 0, 0]);
+    }
+
+    #[test]
+    fn the_body_has_no_margin() {
+        let page = page(r#"<div style="height:20px;background:#ff0000"></div>"#, 100., 1.);
+        assert_eq!(pixel(&page, 0, 0), [255, 0, 0]);
+    }
+
+    #[test]
+    fn wide_layout_tables_shrink_to_the_page() {
+        let page = page(
+            r#"<table width="600"><tr><td><a href="https://example.com/" style="display:block">x</a></td></tr></table>"#,
+            300.,
+            1.,
+        );
+        let link = page.links[0].rects[0];
+        assert!(link.x + link.width <= 300., "{link:?}");
     }
 
     #[test]
