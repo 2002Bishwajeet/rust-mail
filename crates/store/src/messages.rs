@@ -4,7 +4,7 @@ use engine::{
     Account, AccountId, Address, Envelope, Flags, Identities, Identity, Mailbox, MailboxRole, MessageId,
     MessageSummary, ModSeq, SyncState, ThreadId, TlsMode, Uid, UidValidity,
 };
-use rusqlite::{OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::{Error, Result, Store, thread};
 
@@ -12,7 +12,8 @@ use crate::{Error, Result, Store, thread};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MailboxId(pub u64);
 
-/// A message row: its summary plus where it lives locally.
+/// A stored message with one of its mailbox copies: the first one stored. `summary` holds that
+/// copy's UID, flags and modseq.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredMessage {
     pub id: MessageId,
@@ -22,14 +23,17 @@ pub struct StoredMessage {
     pub summary: MessageSummary,
 }
 
-const MESSAGE_COLUMNS: &str = "m.id, m.mailbox_id, m.thread_id, m.body_fetched, m.uid, m.modseq, \
-    m.flags, m.keywords, m.sender, m.recipients, m.cc, m.subject, m.date, m.message_id, \
+const MESSAGE_COLUMNS: &str = "m.id, c.mailbox_id, m.thread_id, m.body_fetched, c.uid, c.modseq, \
+    c.flags, c.keywords, m.sender, m.recipients, m.cc, m.subject, m.date, m.message_id, \
     m.in_reply_to, m.refs";
+
+const FIRST_COPY: &str = "JOIN mailbox_messages c ON c.rowid = \
+    (SELECT min(rowid) FROM mailbox_messages WHERE message_id = m.id)";
 
 impl Store {
     /// Inserts or replaces the account and its identities.
     pub fn save_account(&mut self, account: &Account) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write()?;
         tx.execute(
             "INSERT INTO accounts (id, host, port, tls, username) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (id) DO UPDATE SET host = ?2, port = ?3, tls = ?4, username = ?5",
@@ -177,13 +181,15 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Stores new messages of one mailbox, threads them and adds them to the search index.
+    /// Stores new messages of one mailbox. A message whose Message-ID the account already has
+    /// becomes another copy of that message and keeps its id; any other is threaded and added to
+    /// the search index.
     pub fn add_messages(
         &mut self,
         mailbox: MailboxId,
         messages: &[MessageSummary],
     ) -> Result<Vec<MessageId>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write()?;
         let account = AccountId(tx.query_row(
             "SELECT account_id FROM mailboxes WHERE id = ?1",
             [mailbox.0],
@@ -191,19 +197,22 @@ impl Store {
         )?);
         let mut ids = Vec::with_capacity(messages.len());
         for message in messages {
-            let id = insert_message(&tx, account, mailbox, message)?;
-            thread::assign(&tx, account, id, &message.envelope)?;
-            let mut add_ref =
-                tx.prepare_cached("INSERT INTO message_refs (message_id, ref) VALUES (?1, ?2)")?;
-            for reference in message
-                .envelope
-                .in_reply_to
-                .iter()
-                .chain(&message.envelope.references)
-            {
-                add_ref.execute(params![id, reference])?;
-            }
-            index(&tx, id, &message.envelope, "")?;
+            let envelope = &message.envelope;
+            let id = match existing(&tx, account, envelope)? {
+                Some(id) => id,
+                None => {
+                    let id = insert_message(&tx, account, envelope)?;
+                    thread::assign(&tx, account, id, envelope)?;
+                    let mut add_ref =
+                        tx.prepare_cached("INSERT INTO message_refs (message_id, ref) VALUES (?1, ?2)")?;
+                    for reference in envelope.in_reply_to.iter().chain(&envelope.references) {
+                        add_ref.execute(params![id, reference])?;
+                    }
+                    index(&tx, id, envelope, "")?;
+                    id
+                }
+            };
+            insert_copy(&tx, id, mailbox, message)?;
             ids.push(MessageId(id));
         }
         tx.commit()?;
@@ -211,26 +220,20 @@ impl Store {
     }
 
     pub fn message(&self, id: MessageId) -> Result<Option<StoredMessage>> {
-        Ok(self
-            .conn
-            .query_row(
-                &format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.id = ?1"),
-                [id.0],
-                stored_message,
-            )
-            .optional()?)
+        load(&self.conn, id)
     }
 
     /// The messages of a thread, oldest first.
     pub fn thread(&self, thread: ThreadId) -> Result<Vec<StoredMessage>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.thread_id = ?1 ORDER BY m.date, m.id"
+            "SELECT {MESSAGE_COLUMNS} FROM messages m {FIRST_COPY}
+             WHERE m.thread_id = ?1 ORDER BY m.date, m.id"
         ))?;
         let rows = stmt.query_map([thread.0], stored_message)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Deletes the message with its body, attachments and search entry.
+    /// Deletes the message with every mailbox copy, its body, attachments and search entry.
     pub fn remove_message(&mut self, id: MessageId) -> Result<()> {
         self.conn.execute("DELETE FROM messages WHERE id = ?1", [id.0])?;
         Ok(())
@@ -238,8 +241,8 @@ impl Store {
 
     /// Stores the raw message compressed and indexes `text`, its readable body.
     pub fn set_body(&mut self, id: MessageId, raw: &[u8], text: &str) -> Result<()> {
-        let message = self.message(id)?.ok_or(Error::NoSuchMessage(id.0))?;
-        let tx = self.conn.transaction()?;
+        let tx = self.write()?;
+        let message = load(&tx, id)?.ok_or(Error::NoSuchMessage(id.0))?;
         tx.execute(
             "INSERT OR REPLACE INTO bodies (message_id, raw) VALUES (?1, ?2)",
             params![id.0, miniz_oxide::deflate::compress_to_vec(raw, 6)],
@@ -275,33 +278,57 @@ impl Store {
         };
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT {MESSAGE_COLUMNS} FROM search JOIN messages m ON m.id = search.rowid
-             WHERE search MATCH ?1 ORDER BY search.rank LIMIT ?2"
+             {FIRST_COPY} WHERE search MATCH ?1 ORDER BY search.rank LIMIT ?2"
         ))?;
         let rows = stmt.query_map(params![expression, limit], stored_message)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 
-fn insert_message(
-    tx: &Transaction,
-    account: AccountId,
-    mailbox: MailboxId,
-    message: &MessageSummary,
-) -> Result<u64> {
-    let envelope = &message.envelope;
+fn load(conn: &Connection, id: MessageId) -> Result<Option<StoredMessage>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {MESSAGE_COLUMNS} FROM messages m {FIRST_COPY} WHERE m.id = ?1"),
+            [id.0],
+            stored_message,
+        )
+        .optional()?)
+}
+
+fn existing(tx: &Transaction, account: AccountId, envelope: &Envelope) -> Result<Option<u64>> {
+    let Some(message_id) = &envelope.message_id else {
+        return Ok(None);
+    };
+    Ok(tx
+        .prepare_cached("SELECT id FROM messages WHERE account_id = ?1 AND message_id = ?2")?
+        .query_row(params![account.0, message_id], |row| row.get(0))
+        .optional()?)
+}
+
+fn insert_copy(tx: &Transaction, id: u64, mailbox: MailboxId, message: &MessageSummary) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO mailbox_messages (message_id, mailbox_id, uid, modseq, flags, keywords)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![
+        id,
+        mailbox.0,
+        message.uid.get(),
+        message.modseq.map(ModSeq::get),
+        flag_bits(&message.flags),
+        message.flags.keywords.join(" "),
+    ])?;
+    Ok(())
+}
+
+fn insert_message(tx: &Transaction, account: AccountId, envelope: &Envelope) -> Result<u64> {
     let mut stmt = tx.prepare_cached(
-        "INSERT INTO messages (account_id, mailbox_id, uid, modseq, flags, keywords, sender,
-         recipients, cc, subject, date, message_id, in_reply_to, refs)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) RETURNING id",
+        "INSERT INTO messages (account_id, sender, recipients, cc, subject, date, message_id,
+         in_reply_to, refs) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id",
     )?;
     Ok(stmt.query_row(
         params![
             account.0,
-            mailbox.0,
-            message.uid.get(),
-            message.modseq.map(ModSeq::get),
-            flag_bits(&message.flags),
-            message.flags.keywords.join(" "),
             encode_addresses(&envelope.from),
             encode_addresses(&envelope.to),
             encode_addresses(&envelope.cc),

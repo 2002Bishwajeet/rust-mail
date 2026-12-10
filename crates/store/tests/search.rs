@@ -2,8 +2,8 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Fixture, address, message, open};
-use engine::{MessageId, MessageSummary};
+use common::{Fixture, address, mailbox, message, open};
+use engine::{AccountId, MessageId, MessageSummary};
 
 fn add(fixture: &mut Fixture, messages: &[MessageSummary]) -> Vec<MessageId> {
     fixture.store.add_messages(fixture.inbox, messages).unwrap()
@@ -140,6 +140,21 @@ fn removed_message_leaves_the_index() {
     let id = add(&mut fixture, &[message(1, "Invoice")])[0];
     fixture.store.remove_message(id).unwrap();
     assert_eq!(found(&fixture, "invoice"), []);
+}
+
+#[test]
+fn message_in_two_mailboxes_is_one_hit() {
+    let mut fixture = open();
+    let id = add(&mut fixture, &[message(1, "Invoice")])[0];
+    let archive = fixture
+        .store
+        .save_mailbox(AccountId(1), &mailbox("Archive"))
+        .unwrap();
+    let copy = fixture
+        .store
+        .add_messages(archive, &[message(1, "Invoice")])
+        .unwrap()[0];
+    assert_eq!((copy, found(&fixture, "invoice")), (id, vec![id]));
 }
 
 #[test]

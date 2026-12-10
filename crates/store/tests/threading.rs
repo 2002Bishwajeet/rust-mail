@@ -84,7 +84,7 @@ fn replies_with_an_empty_subject_are_not_grouped_by_subject() {
 }
 
 #[test]
-fn copy_in_another_mailbox_shares_the_thread() {
+fn copy_in_another_mailbox_is_one_thread_entry() {
     let mut fixture = open();
     let original = add(&mut fixture, &[message(1, "Hello")])[0];
     let archive = fixture
@@ -95,7 +95,14 @@ fn copy_in_another_mailbox_shares_the_thread() {
         .store
         .add_messages(archive, &[message(1, "Hello")])
         .unwrap()[0];
-    assert_eq!(thread_of(&fixture, copy), thread_of(&fixture, original));
+    let listed: Vec<MessageId> = fixture
+        .store
+        .thread(thread_of(&fixture, original))
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!((copy, listed), (original, vec![original]));
 }
 
 #[test]

@@ -5,8 +5,9 @@ mod messages;
 mod thread;
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 
 #[cfg(any(test, feature = "testing"))]
 pub use key::TestKey;
@@ -54,23 +55,48 @@ impl Store {
             }
             other => other?,
         }
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
-        )?;
+        enable_wal(&conn)?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let mut store = Store { conn };
         store.migrate()?;
         Ok(store)
     }
 
     fn migrate(&mut self) -> Result<()> {
-        let applied: usize = self.conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        for (version, sql) in MIGRATIONS.iter().enumerate().skip(applied) {
-            let tx = self.conn.transaction()?;
-            tx.execute_batch(sql)?;
-            tx.pragma_update(None, "user_version", version + 1)?;
-            tx.commit()?;
+        let tx = self.write()?;
+        let applied: usize = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if applied < MIGRATIONS.len() {
+            for sql in &MIGRATIONS[applied..] {
+                tx.execute_batch(sql)?;
+            }
+            tx.pragma_update(None, "user_version", MIGRATIONS.len())?;
         }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Takes the write lock up front: a deferred transaction that reads first fails with
+    /// SQLITE_BUSY, without waiting, when another connection commits before its first write.
+    fn write(&mut self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+}
+
+/// SQLite does not call the busy handler for the switch to WAL, which upgrades a read lock: a
+/// connection racing another one on a new file gets SQLITE_BUSY at once, so retry it ourselves.
+fn enable_wal(conn: &Connection) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())) {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == ErrorCode::DatabaseBusy && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return Ok(other?),
+        }
     }
 }
 
@@ -168,6 +194,7 @@ mod tests {
             "attachments",
             "bodies",
             "identities",
+            "mailbox_messages",
             "mailboxes",
             "message_refs",
             "messages",
@@ -178,5 +205,28 @@ mod tests {
             expected.iter().all(|t| tables.iter().any(|n| n == t)),
             "{tables:?}"
         );
+    }
+
+    #[test]
+    fn every_foreign_key_is_indexed() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(&dir.path().join("mail.db"), &test_key()).unwrap();
+        let mut stmt = store
+            .conn
+            .prepare(
+                "SELECT t.name, f.\"from\" FROM sqlite_master t, pragma_foreign_key_list(t.name) f
+                 WHERE t.type = 'table'
+                 AND NOT EXISTS (SELECT 1 FROM pragma_index_list(t.name) i,
+                     pragma_index_info(i.name) c WHERE c.seqno = 0 AND c.name = f.\"from\")
+                 AND NOT EXISTS (SELECT 1 FROM pragma_table_info(t.name) p
+                     WHERE p.pk = 1 AND p.type = 'INTEGER' AND p.name = f.\"from\")",
+            )
+            .unwrap();
+        let unindexed: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(unindexed.is_empty(), "{unindexed:?}");
     }
 }

@@ -23,9 +23,9 @@ pub(crate) fn base_subject(subject: &str) -> (String, bool) {
 }
 
 /// Puts the just-inserted message `id` into a thread: the threads of the messages it names in
-/// In-Reply-To/References, of the messages that name it, and of copies with the same Message-ID,
-/// merged into one. A reply that links to nothing stored joins the latest thread with the same
-/// base subject; anything else starts its own thread.
+/// In-Reply-To/References and of the messages that name it, merged into one. A reply that links
+/// to nothing stored joins the latest thread with the same base subject; anything else starts its
+/// own thread.
 pub(crate) fn assign(
     tx: &Transaction,
     account: AccountId,
@@ -37,12 +37,7 @@ pub(crate) fn assign(
     let mut by_message_id = tx.prepare_cached(
         "SELECT thread_id FROM messages WHERE account_id = ?1 AND message_id = ?2 AND id != ?3",
     )?;
-    let named = envelope
-        .message_id
-        .iter()
-        .chain(&envelope.in_reply_to)
-        .chain(&envelope.references);
-    for message_id in named {
+    for message_id in envelope.in_reply_to.iter().chain(&envelope.references) {
         for thread in by_message_id.query_map(params![account.0, message_id, id], |r| r.get(0))? {
             threads.push(thread?);
         }

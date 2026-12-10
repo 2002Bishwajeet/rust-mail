@@ -1,11 +1,14 @@
 mod common;
 
 use std::fs;
+use std::sync::Barrier;
+use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 use common::{account, address, mailbox, message, open};
 use engine::{AccountId, Address, Flags, Identity, MessageId, ModSeq, SyncState, ThreadId, Uid, UidValidity};
 use mail_store::{Error, Store};
+use tempfile::TempDir;
 
 #[test]
 fn account_round_trips_with_its_identities() {
@@ -210,4 +213,64 @@ fn new_message_starts_its_own_thread() {
         .unwrap()[0];
     let thread = fixture.store.message(id).unwrap().unwrap().thread;
     assert_eq!(thread, ThreadId(id.0));
+}
+
+#[test]
+fn message_reports_its_first_stored_copy() {
+    let mut fixture = open();
+    let archive = fixture
+        .store
+        .save_mailbox(AccountId(1), &mailbox("Archive"))
+        .unwrap();
+    let id = fixture
+        .store
+        .add_messages(fixture.inbox, &[message(1, "Hi")])
+        .unwrap()[0];
+    let mut copy = message(1, "Hi");
+    copy.uid = Uid::new(9).unwrap();
+    copy.flags.seen = true;
+    fixture.store.add_messages(archive, &[copy]).unwrap();
+    let stored = fixture.store.message(id).unwrap().unwrap();
+    assert_eq!(
+        (stored.mailbox, stored.summary),
+        (fixture.inbox, message(1, "Hi"))
+    );
+}
+
+#[test]
+fn messages_without_a_message_id_are_never_merged() {
+    let mut fixture = open();
+    let mut first = message(1, "Hi");
+    first.envelope.message_id = None;
+    let mut second = message(2, "Hi");
+    second.envelope.message_id = None;
+    let ids = fixture
+        .store
+        .add_messages(fixture.inbox, &[first, second])
+        .unwrap();
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[test]
+fn two_stores_on_one_new_file_write_at_once() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("mail.db");
+    let start = Barrier::new(2);
+    thread::scope(|scope| {
+        for name in ["INBOX", "Archive"] {
+            let (path, start) = (&path, &start);
+            scope.spawn(move || {
+                start.wait();
+                let mut store = Store::open(path, &common::key()).unwrap();
+                store.save_account(&account(1)).unwrap();
+                let folder = store.save_mailbox(AccountId(1), &mailbox(name)).unwrap();
+                for uid in 1..=50 {
+                    let id = store.add_messages(folder, &[message(uid, "Shared")]).unwrap()[0];
+                    store.set_body(id, b"raw", "shared text").unwrap();
+                }
+            });
+        }
+    });
+    let store = Store::open(&path, &common::key()).unwrap();
+    assert_eq!(store.search("shared", 100).unwrap().len(), 50);
 }

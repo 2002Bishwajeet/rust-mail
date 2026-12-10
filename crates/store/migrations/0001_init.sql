@@ -31,14 +31,10 @@ CREATE TABLE mailboxes (
     UNIQUE (account_id, name)
 );
 
+-- One row per message, however many mailboxes hold a copy of it.
 CREATE TABLE messages (
     id INTEGER PRIMARY KEY,
     account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
-    mailbox_id INTEGER NOT NULL REFERENCES mailboxes (id) ON DELETE CASCADE,
-    uid INTEGER NOT NULL,
-    modseq INTEGER,
-    flags INTEGER NOT NULL,
-    keywords TEXT NOT NULL,
     sender TEXT NOT NULL,
     recipients TEXT NOT NULL,
     cc TEXT NOT NULL,
@@ -49,12 +45,23 @@ CREATE TABLE messages (
     refs TEXT NOT NULL,
     thread_subject TEXT NOT NULL DEFAULT '',
     thread_id INTEGER NOT NULL DEFAULT 0,
-    body_fetched INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (mailbox_id, uid)
+    body_fetched INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX messages_by_message_id ON messages (account_id, message_id);
+CREATE UNIQUE INDEX messages_by_message_id ON messages (account_id, message_id);
 CREATE INDEX messages_by_thread_subject ON messages (account_id, thread_subject);
 CREATE INDEX messages_by_thread ON messages (thread_id);
+
+-- A message's copy in one mailbox, under that mailbox's UID.
+CREATE TABLE mailbox_messages (
+    message_id INTEGER NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+    mailbox_id INTEGER NOT NULL REFERENCES mailboxes (id) ON DELETE CASCADE,
+    uid INTEGER NOT NULL,
+    modseq INTEGER,
+    flags INTEGER NOT NULL,
+    keywords TEXT NOT NULL,
+    PRIMARY KEY (mailbox_id, uid)
+);
+CREATE INDEX mailbox_messages_by_message ON mailbox_messages (message_id);
 
 -- Every In-Reply-To and References id, so a parent arriving after its replies finds them.
 CREATE TABLE message_refs (
@@ -62,6 +69,7 @@ CREATE TABLE message_refs (
     ref TEXT NOT NULL
 );
 CREATE INDEX message_refs_by_ref ON message_refs (ref);
+CREATE INDEX message_refs_by_message ON message_refs (message_id);
 
 -- The raw RFC 5322 message, deflate-compressed (RFC 1951).
 CREATE TABLE bodies (
@@ -77,6 +85,7 @@ CREATE TABLE attachments (
     mime_type TEXT NOT NULL,
     size INTEGER NOT NULL
 );
+CREATE INDEX attachments_by_message ON attachments (message_id);
 
 CREATE TABLE outbox (
     id INTEGER PRIMARY KEY,
@@ -87,6 +96,7 @@ CREATE TABLE outbox (
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT
 );
+CREATE INDEX outbox_by_account ON outbox (account_id);
 
 CREATE TABLE agent_log (
     id INTEGER PRIMARY KEY,
