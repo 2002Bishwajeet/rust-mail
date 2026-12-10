@@ -11,7 +11,6 @@ fn main() {
     }
     #[cfg(any(debug_assertions, feature = "driver"))]
     let gallery = std::env::args().any(|argument| argument == "--gallery");
-    // Feeds two fake messages through the notifications after 5 s, for checking them by hand.
     #[cfg(debug_assertions)]
     let demo_mail = std::env::args().any(|argument| argument == "--demo-mail");
 
