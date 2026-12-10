@@ -18,7 +18,7 @@ impl Store {
     /// Counts `recipients` of the sent message `message_id` as sent-to at `at`. A message is
     /// counted once however often it is recorded or synced, so the copy that later arrives in
     /// Sent does not count again. `message_id` may be given with or without angle brackets,
-    /// as in `Envelope::message_id`.
+    /// and matches the synced copy either way.
     pub fn record_sent(&mut self, message_id: &str, recipients: &[Address], at: SystemTime) -> Result<()> {
         let tx = self.write()?;
         if first_count(&tx, Direction::Sent, Some(message_id), &Envelope::default())? {
