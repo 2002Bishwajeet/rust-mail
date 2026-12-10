@@ -703,6 +703,24 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn a_multi_megabyte_body_is_converted_in_the_background_and_cut_off(cx: &mut TestAppContext) {
+        let mut message = newsletters(1).into_iter().next().unwrap();
+        message.html = Some(Arc::new(mail_mime::SanitizedHtml {
+            html: "<p>filler text</p>".repeat(400_000),
+            remote_resources: Vec::new(),
+        }));
+        let reader = cx.new(|_| Reader::new());
+        reader.update(cx, |reader, cx| {
+            reader.show(Some(message), cx);
+            reader.toggle_simplified(cx);
+        });
+        let before = markdown(cx, &reader);
+        cx.run_until_parked();
+        let after = markdown(cx, &reader).unwrap_or_default();
+        assert!(before.is_none() && after.ends_with("*Message truncated.*") && after.len() < 4 << 20);
+    }
+
+    #[gpui_kit::test]
     async fn switching_messages_mid_conversion_converts_the_new_one(cx: &mut TestAppContext) {
         let reader = cx.new(|_| Reader::new());
         let mut second = deep_message("second");

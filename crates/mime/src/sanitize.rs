@@ -21,9 +21,14 @@ pub struct SanitizedHtml {
 /// converter and Blitz recurse per level, so a hostile body could overflow the stack.
 const MAX_DEPTH: usize = 256;
 
+/// Longer HTML bodies are cut before conversion to text, which would otherwise take seconds.
+const MAX_TEXT_INPUT_BYTES: usize = 2 << 20;
+
 const VOID_ELEMENTS: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
 ];
+
+const IMPLICITLY_CLOSED: &[&str] = &["p", "li", "dt", "dd", "tr", "td", "th", "option"];
 
 /// Sanitises an HTML body. `attachments` are the message's, to resolve `cid:` images.
 pub fn sanitize_html(html: &str, attachments: &[Attachment]) -> SanitizedHtml {
@@ -100,19 +105,30 @@ fn flatten_deep_nesting(html: &str) -> String {
     out
 }
 
-/// Whether more than [`MAX_DEPTH`] tags are open at once, counting every unclosed tag as open.
-fn is_nested_too_deep(html: &str) -> bool {
-    let mut depth = 0usize;
+/// Whether the HTML could parse to more than [`MAX_DEPTH`] nested elements. Conservative: it counts
+/// every start tag that can nest, self-closing syntax and stray end tags included, because HTML
+/// parsers honour neither. Void and implicitly closed elements are not counted.
+fn may_nest_too_deep(html: &str) -> bool {
+    let mut count = 0usize;
     let mut rest = html;
     while let Some(start) = rest.find('<') {
         let tag_len = tag_len(&rest[start..]);
-        let tag = &rest[start..start + tag_len];
+        let tag = &rest[start + 1..start + tag_len];
         rest = &rest[start + tag_len..];
-        if tag.starts_with("</") {
-            depth = depth.saturating_sub(1);
-        } else if !tag.starts_with("<!") && !tag.ends_with("/>") {
-            depth += 1;
-            if depth > MAX_DEPTH {
+        if tag.starts_with(['/', '!', '?']) {
+            continue;
+        }
+        let name = tag
+            .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .next()
+            .unwrap_or_default();
+        let flat = VOID_ELEMENTS
+            .iter()
+            .chain(IMPLICITLY_CLOSED)
+            .any(|flat| name.eq_ignore_ascii_case(flat));
+        if !flat {
+            count += 1;
+            if count > MAX_DEPTH {
                 return true;
             }
         }
@@ -135,8 +151,13 @@ fn tag_len(html: &str) -> usize {
 
 /// Plain text of an HTML body, for previews, search and the fallback reader.
 pub fn html_to_text(html: &str) -> String {
+    let mut end = html.len().min(MAX_TEXT_INPUT_BYTES);
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let html = &html[..end];
     let sanitised;
-    let html = if is_nested_too_deep(html) {
+    let html = if may_nest_too_deep(html) {
         sanitised = sanitize_html(html, &[]).html;
         &sanitised
     } else {
@@ -243,6 +264,20 @@ mod tests {
         let depth = 10_000;
         let body = format!("{}deep text{}", "<div>".repeat(depth), "</div>".repeat(depth));
         assert_eq!(html_to_text(&body).trim(), "deep text");
+    }
+
+    #[test]
+    fn hostile_nesting_shapes_convert_to_text() {
+        for unit in ["<div/>", "<div></span>", "<div><br></span>"] {
+            let body = format!("{}deep text", unit.repeat(10_000));
+            assert!(html_to_text(&body).contains("deep text"), "{unit}");
+        }
+    }
+
+    #[test]
+    fn many_void_tags_keep_their_text() {
+        let body = format!("{}<a href=\"https://x.test\">link</a>", "<br>".repeat(300));
+        assert!(html_to_text(&body).contains("link"));
     }
 
     fn image(content_id: &str) -> Attachment {
