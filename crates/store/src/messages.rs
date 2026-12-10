@@ -131,7 +131,8 @@ impl Store {
         Ok(result)
     }
 
-    /// Inserts the mailbox, or updates the one with the same name in `account`. A new
+    /// Inserts the mailbox, or updates the one with the same name in `account`. A mailbox with no
+    /// sync state (as LIST reports it) keeps the stored one. A new
     /// UIDVALIDITY drops every stored copy in the mailbox, since its old UIDs no longer name the
     /// same messages (RFC 9051 §2.3.1.1), and every message left with no copy.
     pub fn save_mailbox(&mut self, account: AccountId, mailbox: &Mailbox) -> Result<MailboxId> {
@@ -160,7 +161,9 @@ impl Store {
             "INSERT INTO mailboxes (account_id, name, delimiter, role, uid_validity, uid_next,
              message_count, highest_modseq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (account_id, name) DO UPDATE SET delimiter = ?3, role = ?4,
-             uid_validity = ?5, uid_next = ?6, message_count = ?7, highest_modseq = ?8
+             uid_validity = IIF(?9, ?5, uid_validity), uid_next = IIF(?9, ?6, uid_next),
+             message_count = IIF(?9, ?7, message_count),
+             highest_modseq = IIF(?9, ?8, highest_modseq)
              RETURNING id",
             params![
                 account.0,
@@ -171,6 +174,7 @@ impl Store {
                 sync.map(|s| s.uid_next.get()),
                 sync.map(|s| s.message_count),
                 sync.and_then(|s| s.highest_modseq).map(ModSeq::get),
+                sync.is_some(),
             ],
             |row| row.get(0),
         )?;

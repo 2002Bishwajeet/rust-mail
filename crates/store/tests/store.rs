@@ -102,6 +102,26 @@ fn new_uid_validity_drops_the_old_copies() {
 }
 
 #[test]
+fn listing_a_mailbox_between_selects_keeps_its_uid_validity() {
+    let mut fixture = open();
+    fixture.store.save_mailbox(AccountId(1), &inbox_at(1)).unwrap();
+    fixture
+        .store
+        .add_messages(fixture.inbox, &[message(5, "Old")])
+        .unwrap();
+    fixture
+        .store
+        .save_mailbox(AccountId(1), &mailbox("INBOX"))
+        .unwrap();
+    assert_eq!(fixture.store.mailboxes(AccountId(1)).unwrap()[0].1, inbox_at(1));
+    fixture.store.save_mailbox(AccountId(1), &inbox_at(2)).unwrap();
+    let mut replacement = message(5, "New");
+    replacement.envelope.message_id = Some("new@example.com".into());
+    fixture.store.add_messages(fixture.inbox, &[replacement]).unwrap();
+    assert!(fixture.store.search("old", 10).unwrap().is_empty());
+}
+
+#[test]
 fn new_uid_validity_keeps_copies_in_other_mailboxes() {
     let mut fixture = open();
     let archive = fixture
