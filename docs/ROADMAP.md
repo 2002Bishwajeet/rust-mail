@@ -9,6 +9,8 @@ Engine types, local IMAP/SMTP fixture, io-imap spike, encrypted store + FTS5, MI
 
 ## M1 — Daily driver (epic: M1)
 
+Protocol scope (owner, 2026-12-10): IMAP, POP3 and SMTP, with initial OpenPGP. JMAP, CalDAV/CardDAV, Gmail/Graph APIs and the rest come later.
+
 | Feature | Seen in | Plan |
 |---|---|---|
 | Design system per `docs/DESIGN.md` (theme, type, spacing, light/dark) | all | ✓ |
@@ -19,6 +21,7 @@ Engine types, local IMAP/SMTP fixture, io-imap spike, encrypted store + FTS5, MI
 | Snooze and scheduled send (local, survives restarts) | Spark, Superhuman, Gmail | ✓ |
 | Attachments: inline images, save/open, image preview | all | ✓ |
 | Signatures and sending identities/aliases | all | ✓ |
+| POP3 accounts (UIDL, leave on server) into the same store and inbox | Thunderbird, Apple Mail, Flectar | ✓ |
 | Contact autocomplete from mail history | all | ✓ |
 | Settings: accounts, appearance, density, PGP keys, MCP permissions | all | ✓ |
 | MCP send with in-app approval; agent activity log view | — (our differentiator) | ✓ |
