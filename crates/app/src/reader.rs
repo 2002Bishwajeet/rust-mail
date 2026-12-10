@@ -29,9 +29,7 @@ actions!(reader, [ToggleRemoteContent, ToggleSimplified]);
 /// How an HTML body is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyView {
-    /// Laid out as the sender designed it.
     Original,
-    /// Text, headings, lists and links only.
     Simplified,
 }
 
@@ -53,6 +51,7 @@ struct Page {
     width: f32,
     height: f32,
     bands: Vec<Band>,
+    truncated: bool,
     links: Vec<Link>,
 }
 
@@ -90,7 +89,6 @@ impl Reader {
         }
     }
 
-    /// Shows `message`, with its remote content blocked.
     pub fn show(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
         if message.as_ref().map(|m| m.uid) == self.uid() {
             return;
@@ -326,7 +324,20 @@ impl Reader {
                 .into_any_element();
         }
         match &self.page {
-            Some(page) => render_page_element(page, cx).into_any_element(),
+            Some(page) => v_flex()
+                .gap(cx.theme().spacing_tokens().md)
+                .child(render_page_element(page, cx))
+                .when(page.truncated, |body| {
+                    body.child(
+                        div()
+                            .id(("truncated-notice", message.uid))
+                            .text_role(TextRole::Chrome)
+                            .text_color(muted)
+                            .child("This message is too long to show in full. Switch to the simplified text (V) to read all of it.")
+                            .test_support(),
+                    )
+                })
+                .into_any_element(),
             None => div().into_any_element(),
         }
     }
@@ -468,6 +479,7 @@ fn render_page(html: &SanitizedHtml, target: Target) -> Result<Page, mail_render
         width: page.width,
         height: page.height,
         bands,
+        truncated: page.truncated,
         links: page.links,
     })
 }
@@ -499,7 +511,6 @@ mod tests {
         scale: 1.,
     };
 
-    /// Answers every request with 404 on a local port; returns its URL and the requests seen.
     fn missing_image_server() -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/pixel.png", listener.local_addr().unwrap());
@@ -516,8 +527,6 @@ mod tests {
         (url, requests)
     }
 
-    /// Shows a message whose body is one link to `href` as simplified text, clicks the link and
-    /// returns the URL opened so far.
     async fn click_simplified_link(cx: &mut TestAppContext, href: &str) -> Option<String> {
         let mut message = newsletters(1).into_iter().next().unwrap();
         message.html = Some(Arc::new(SanitizedHtml {
@@ -558,6 +567,54 @@ mod tests {
 
     fn shown(cx: &mut TestAppContext, reader: &Entity<Reader>) -> Option<Target> {
         cx.update(|cx| reader.read(cx).page.as_ref().map(|page| page.target))
+    }
+
+    #[test]
+    fn pages_cut_by_the_pixel_cap_are_marked_truncated_at_scale_1_and_2() {
+        let html = SanitizedHtml {
+            html: r#"<div style="height:90000px"></div>"#.to_owned(),
+            remote_resources: Vec::new(),
+        };
+        let truncated = |scale| {
+            let target = Target {
+                uid: 1,
+                viewport: Viewport { width: 300., scale },
+                remote: Remote::Blocked,
+            };
+            render_page(&html, target).unwrap().truncated
+        };
+        assert_eq!((truncated(1.), truncated(2.)), (true, true));
+    }
+
+    #[gpui_kit::test]
+    async fn a_truncated_page_shows_a_notice(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut message = newsletters(1).into_iter().next().unwrap();
+        message.html = Some(Arc::new(SanitizedHtml {
+            html: r#"<div style="height:90000px"></div>"#.to_owned(),
+            remote_resources: Vec::new(),
+        }));
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| {
+                    let mut reader = Reader::new();
+                    reader.show(Some(message), cx);
+                    reader
+                })
+            })
+        });
+        let (window, _) = opening.await.expect("open the reader window");
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        let notice = cx
+            .update_window(window, |_, window, _| {
+                window.try_find(("truncated-notice", 1u64)).is_some()
+            })
+            .unwrap();
+        assert!(notice);
     }
 
     #[gpui_kit::test]
@@ -619,6 +676,7 @@ mod tests {
             width: VIEWPORT.width,
             height: 1.,
             bands: Vec::new(),
+            truncated: false,
             links: Vec::new(),
         };
         reader.update(cx, |reader, cx| reader.rendered(target, Ok(page), cx));

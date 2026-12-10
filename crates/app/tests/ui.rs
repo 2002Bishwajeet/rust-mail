@@ -67,7 +67,6 @@ async fn arrow_keys_move_the_selection(cx: &mut TestAppContext) {
     assert_eq!(selected_row(cx, &inbox), Some(1));
 }
 
-/// Renders frames until the reader's background render has landed.
 fn settle(cx: &mut TestAppContext, window: AnyWindowHandle) {
     for _ in 0..3 {
         cx.run_until_parked();
@@ -76,7 +75,6 @@ fn settle(cx: &mut TestAppContext, window: AnyWindowHandle) {
     }
 }
 
-/// The first corpus newsletter, which the inbox opens with.
 const NEWEST_UID: u64 = 10_001;
 
 fn reader(cx: &mut TestAppContext, inbox: &Entity<Inbox>) -> Entity<Reader> {
@@ -91,8 +89,6 @@ async fn the_selected_newsletter_is_laid_out_by_blitz(cx: &mut TestAppContext) {
     assert!(cx.update(|cx| reader.read(cx).shows_page()));
 }
 
-/// The width of the newest message's page and of the box it is laid out in, rounded down to a
-/// whole logical pixel as the reader rounds it.
 fn page_and_body_widths(cx: &mut TestAppContext, window: AnyWindowHandle) -> (f32, f32) {
     cx.update_window(window, |_, window, _| {
         let page = window.find(("page", NEWEST_UID)).bounds().size.width;
@@ -181,7 +177,6 @@ async fn the_simplified_text_is_shown_as_markdown(cx: &mut TestAppContext) {
     assert!(markdown.is_some());
 }
 
-/// In the simplified view nothing is fetched, so the toggle can be tested without a network.
 #[gpui_kit::test]
 async fn pressing_i_toggles_remote_content(cx: &mut TestAppContext) {
     let (window, inbox) = open_inbox(cx).await;
