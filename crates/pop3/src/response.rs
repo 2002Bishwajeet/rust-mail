@@ -46,13 +46,17 @@ fn code(text: &str) -> Option<&str> {
     Some(code)
 }
 
+/// A line that is neither `+OK` nor `-ERR` leaves no way to tell where the server's answer ends,
+/// so the connection is as good as lost.
 pub(crate) fn status(line: &[u8]) -> Result<Reply> {
     let line = String::from_utf8_lossy(trim_end(line));
     let (word, text) = line.split_once(' ').unwrap_or((&line, ""));
     match word {
         "+OK" => Ok(Reply::Ok(text.to_owned())),
         "-ERR" => Ok(Reply::Err(text.to_owned())),
-        _ => Err(Error::Protocol(format!("not a POP3 status line: {line:?}"))),
+        _ => Err(Error::Network(format!(
+            "the POP3 server is out of step, it answered {line:?}"
+        ))),
     }
 }
 
@@ -149,28 +153,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     pub(crate) async fn reply(&mut self) -> Result<Reply> {
-        status(&self.line(MAX_LINE).await?)
+        let line = self.line(MAX_LINE).await?;
+        status(&line.ok_or_else(|| Error::Protocol(format!("POP3 line over {MAX_LINE} octets")))?)
     }
 
     /// The body of a multi-line response up to its terminating `.` line, unstuffed (RFC 1939
-    /// §3); an error if it is over `max` octets.
+    /// §3). One over `max` octets is an error, but only once all of it is read, so the next
+    /// command still gets its own reply.
     pub(crate) async fn multiline(&mut self, max: usize) -> Result<Vec<u8>> {
-        let mut body = Vec::new();
+        let mut body = Some(Vec::new());
         loop {
-            let line = self.line(max.saturating_sub(body.len()).max(3)).await?;
-            match trim_end(&line) {
-                b"." => return Ok(body),
-                _ if line.starts_with(b".") => body.extend_from_slice(&line[1..]),
-                _ => body.extend_from_slice(&line),
+            let room = body.as_ref().map_or(0, |b: &Vec<u8>| max.saturating_sub(b.len()));
+            let line = self.line(room.max(3)).await?;
+            if line.as_deref().map(trim_end) == Some(b".") {
+                return body.ok_or_else(|| Error::Protocol(format!("POP3 response over {max} octets")));
             }
-            if body.len() > max {
-                return Err(Error::Protocol(format!("POP3 response over {max} octets")));
-            }
+            body = match (body, line) {
+                (Some(mut body), Some(line)) => {
+                    body.extend_from_slice(line.strip_prefix(b".").unwrap_or(&line));
+                    Some(body).filter(|body| body.len() <= max)
+                }
+                _ => None,
+            };
         }
     }
 
-    async fn line(&mut self, max: usize) -> Result<Vec<u8>> {
-        let mut line = Vec::new();
+    /// The next line, or `None` when it is over `max` octets; either way all of it is read.
+    async fn line(&mut self, max: usize) -> Result<Option<Vec<u8>>> {
+        let mut line = Some(Vec::new());
         loop {
             let buffered = timeout(ANSWER_TIME, self.stream.fill_buf())
                 .await
@@ -181,10 +191,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             }
             let end = buffered.iter().position(|&b| b == b'\n');
             let taken = end.map_or(buffered.len(), |i| i + 1);
-            if line.len() + taken > max {
-                return Err(Error::Protocol(format!("POP3 line over {max} octets")));
+            line = line.filter(|line| line.len() + taken <= max);
+            if let Some(line) = &mut line {
+                line.extend_from_slice(&buffered[..taken]);
             }
-            line.extend_from_slice(&buffered[..taken]);
             self.stream.consume(taken);
             if end.is_some() {
                 return Ok(line);
@@ -220,8 +230,8 @@ mod tests {
     }
 
     #[test]
-    fn anything_else_is_not_a_status() {
-        assert!(matches!(status(b"* OK IMAP\r\n"), Err(Error::Protocol(_))));
+    fn anything_else_loses_the_connection() {
+        assert!(matches!(status(b"* OK IMAP\r\n"), Err(Error::Network(_))));
     }
 
     #[test]
@@ -336,6 +346,31 @@ mod tests {
     async fn a_multiline_body_over_the_limit_is_refused() {
         let result = read_multiline(b"0123456789\r\n0123456789\r\n.\r\n", 15).await;
         assert!(matches!(result, Err(Error::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn the_reply_after_a_refused_multiline_body_is_still_read() {
+        let mut connection = Connection::new(tokio::io::join(
+            &b"0123456789\r\n0123456789012345678901234\r\n..\r\n.\r\n+OK next\r\n"[..],
+            tokio::io::sink(),
+        ));
+        let refused = connection.multiline(15).await;
+        assert_eq!(
+            (refused.is_err(), connection.reply().await.unwrap()),
+            (true, Reply::Ok("next".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_reply_after_an_overlong_status_line_is_still_read() {
+        let mut long = vec![b'+'; MAX_LINE + 1];
+        long.extend_from_slice(b"\r\n-ERR next\r\n");
+        let mut connection = Connection::new(tokio::io::join(&long[..], tokio::io::sink()));
+        let refused = connection.reply().await;
+        assert_eq!(
+            (refused.is_err(), connection.reply().await.unwrap()),
+            (true, Reply::Err("next".into()))
+        );
     }
 
     #[tokio::test]

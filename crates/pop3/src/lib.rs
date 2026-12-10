@@ -18,8 +18,6 @@ use tokio_rustls::rustls::pki_types::ServerName;
 
 use crate::response::{Connection, Reply, network, refusal, scan_line, unique_id_line};
 
-/// Largest message or listing read. A larger one ends the session, since the rest of it is still
-/// on the wire.
 const MAX_RESPONSE: usize = 100 * 1024 * 1024;
 const MAX_CAPABILITIES: usize = 64 * 1024;
 
@@ -167,7 +165,6 @@ mod tests {
 
     type Scripted = Session<Join<&'static [u8], Vec<u8>>>;
 
-    /// A session whose server answers with `replies`, in order.
     async fn scripted(replies: &'static str) -> Scripted {
         Session::start(join(replies.as_bytes(), Vec::new()))
             .await
@@ -210,6 +207,15 @@ mod tests {
             session.login("alice", "wrong").await,
             Err(Error::Auth(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_password_refused_without_a_response_code_keeps_its_text() {
+        let mut session = scripted("+OK\r\n+OK\r\n-ERR unable to lock maildrop\r\n").await;
+        assert_eq!(
+            session.login("alice", "secret").await,
+            Err(Error::Auth("unable to lock maildrop".into()))
+        );
     }
 
     #[tokio::test]
@@ -300,8 +306,6 @@ mod tests {
         assert_eq!(sent(&session), "DELE 3\r\nQUIT\r\n");
     }
 
-    /// A whole session (greeting, login, listing, downloads, deletions, QUIT) against what a
-    /// server answered with `replies`.
     async fn run_session(replies: &[u8]) -> Result<()> {
         let mut session = Session::<Join<&[u8], Sink>>::start(join(replies, sink())).await?;
         session.login("alice", "secret").await?;

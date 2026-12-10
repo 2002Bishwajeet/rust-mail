@@ -62,8 +62,7 @@ async fn on_server() -> usize {
     login().await.unwrap().list().await.unwrap().len()
 }
 
-/// Message-IDs of the local Inbox, one per stored copy.
-fn inbox(store: &Store) -> Vec<String> {
+fn inbox_message_ids(store: &Store) -> Vec<String> {
     let mailboxes = store.mailboxes(ACCOUNT).unwrap();
     let (inbox, _) = mailboxes
         .into_iter()
@@ -100,7 +99,7 @@ async fn a_poll_downloads_the_whole_inbox_and_leaves_it_on_the_server() {
     let (_dir, mut store) = open();
     poll(&mut store, None).await.unwrap();
     assert_eq!(
-        (inbox(&store).len(), on_server().await),
+        (inbox_message_ids(&store).len(), on_server().await),
         (fixture::seeded("INBOX"), fixture::seeded("INBOX"))
     );
 }
@@ -127,7 +126,7 @@ async fn a_second_poll_downloads_nothing_twice() {
     let (_dir, mut store) = open();
     poll(&mut store, None).await.unwrap();
     poll(&mut store, None).await.unwrap();
-    assert_eq!(inbox(&store).len(), fixture::seeded("INBOX"));
+    assert_eq!(inbox_message_ids(&store).len(), fixture::seeded("INBOX"));
 }
 
 #[tokio::test]
@@ -144,7 +143,7 @@ async fn a_later_poll_downloads_only_the_new_mail() {
     })
     .await
     .unwrap();
-    let newest = inbox(&store).pop();
+    let newest = inbox_message_ids(&store).pop();
     assert_eq!(
         (events.len(), newest.as_deref()),
         (1, Some("new-1@rust-mail.test"))
@@ -159,7 +158,7 @@ async fn zero_days_deletes_from_the_server_once_stored() {
     let (_dir, mut store) = open();
     poll(&mut store, Some(0)).await.unwrap();
     assert_eq!(
-        (inbox(&store).len(), on_server().await),
+        (inbox_message_ids(&store).len(), on_server().await),
         (fixture::seeded("INBOX"), 0)
     );
 }
@@ -194,7 +193,7 @@ async fn a_local_delete_never_reaches_the_server_and_is_not_downloaded_again() {
     store.queue(ACCOUNT, &delete).unwrap();
     poll(&mut store, None).await.unwrap();
     assert_eq!(
-        (inbox(&store).len(), on_server().await),
+        (inbox_message_ids(&store).len(), on_server().await),
         (0, fixture::seeded("INBOX"))
     );
 }
@@ -215,11 +214,11 @@ async fn a_connection_lost_mid_download_resumes_without_duplicates_or_loss() {
     })
     .await;
     drop(pop3);
-    let stored_before = inbox(&store).len();
+    let stored_before = inbox_message_ids(&store).len();
     fixture::start();
     let on_server_after_loss = on_server().await;
     while poll(&mut store, Some(0)).await.unwrap() {}
-    let ids = inbox(&store);
+    let ids = inbox_message_ids(&store);
     let unique: HashSet<&String> = ids.iter().collect();
     assert_eq!(
         (

@@ -13,8 +13,7 @@ const LIMITS: Limits = Limits {
     time: Duration::from_secs(90),
 };
 const NEXT_SESSION: Duration = Duration::from_secs(15);
-/// Larger messages stay on the server, undownloaded.
-const MAX_MESSAGE: u64 = 64 * 1024 * 1024;
+const MAX_DOWNLOAD_SIZE: u64 = 64 * 1024 * 1024;
 const FIRST_SERVER_WAIT: Duration = Duration::from_secs(60);
 const LAST_SERVER_WAIT: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -89,7 +88,8 @@ pub trait Pop3Store {
 ///
 /// Each message is stored before the next is retrieved, and QUIT, which commits the deletions,
 /// comes only after all of them: an error ends the session without it, leaving the maildrop as
-/// it was. Only a message whose UIDL and size both match its download is deleted.
+/// it was. A message the server refuses to hand over is left for the next poll, and the session
+/// goes on with the rest. Only a message whose UIDL and size both match its download is deleted.
 ///
 /// One session does a bounded amount of work; `true` means it left some for the next.
 pub async fn poll_pop3(
@@ -124,16 +124,22 @@ async fn poll(
 
     let new = new_messages(&listing, &downloads);
     let mut more = new.len() > limits.downloads;
-    for (done, message) in new.iter().take(limits.downloads).enumerate() {
+    let mut stored = 0;
+    for message in new.iter().take(limits.downloads) {
         if out_of_time() {
             more = true;
             break;
         }
-        let raw = pop3.retrieve(message.number).await?;
+        let raw = match pop3.retrieve(message.number).await {
+            Ok(raw) => raw,
+            Err(error @ Error::Network(_)) => return Err(error),
+            Err(_) => continue,
+        };
         store.save_download(account, message, &raw)?;
+        stored += 1;
         on_event(SyncEvent::Progress {
             mailbox: INBOX.to_owned(),
-            done: done + 1,
+            done: stored,
             total: new.len(),
         });
     }
@@ -153,8 +159,8 @@ async fn poll(
 }
 
 /// The listed messages to download, newest first: those not downloaded before and not over
-/// [`MAX_MESSAGE`]. Of messages sharing a UIDL, which a server must not list (RFC 1939 §7), only
-/// the newest.
+/// [`MAX_DOWNLOAD_SIZE`]. Of messages sharing a UIDL, which a server must not list (RFC 1939
+/// §7), only the newest.
 fn new_messages<'a>(listing: &'a [Listed], downloads: &[Download]) -> Vec<&'a Listed> {
     let known: HashSet<&str> = downloads.iter().map(|d| d.uidl.as_str()).collect();
     let mut seen = HashSet::new();
@@ -163,7 +169,7 @@ fn new_messages<'a>(listing: &'a [Listed], downloads: &[Download]) -> Vec<&'a Li
     newest_first
         .into_iter()
         .filter(|l| !known.contains(l.uidl.as_str()) && seen.insert(l.uidl.as_str()))
-        .filter(|l| l.size <= MAX_MESSAGE)
+        .filter(|l| l.size <= MAX_DOWNLOAD_SIZE)
         .collect()
 }
 
@@ -196,8 +202,12 @@ fn due_for_removal(listing: &[Listed], downloads: &[Download], days: u32, now: S
 ///
 /// A failed session is retried after a pause that doubles from 1 s to 5 min, or, when the server
 /// put it off ([`Error::Deferred`], such as for a maildrop in use), from 1 min to 1 h, and is never
-/// shorter than the LOGIN-DELAY of the last session that logged in. Returns
-/// only when the server refuses the login: retrying a refused password risks a lockout.
+/// shorter than the LOGIN-DELAY of the last session that logged in.
+///
+/// Returns only when the server refuses the login with `[AUTH]` (RFC 3206 §4), or twice in a row
+/// without a response code: retrying a refused password risks a lockout. A first refusal without
+/// one is put off like a maildrop in use, since that is how servers without RFC 2449 response
+/// codes say so (`-ERR unable to lock maildrop`, RFC 1939 §7).
 pub async fn watch_pop3<S, C, Z, W>(
     mut connect: impl FnMut() -> C,
     mut sleep: impl FnMut(Duration) -> Z,
@@ -215,6 +225,7 @@ where
 {
     let mut retry = None;
     let mut login_delay = Duration::ZERO;
+    let mut refused_without_code = false;
     loop {
         let polled = match connect().await {
             Ok(mut pop3) => {
@@ -234,6 +245,7 @@ where
         match polled {
             Ok(more) => {
                 retry = None;
+                refused_without_code = false;
                 if more {
                     sleep(NEXT_SESSION.max(login_delay)).await;
                     continue;
@@ -244,10 +256,13 @@ where
                 }
                 first_of(sleep(POLL_INTERVAL.saturating_sub(login_delay)), wake()).await;
             }
-            Err(error @ Error::Auth(_)) => return error,
+            Err(Error::Auth(text)) if refused_without_code || text.starts_with("[AUTH]") => {
+                return Error::Auth(text);
+            }
             Err(error) => {
+                refused_without_code = matches!(error, Error::Auth(_));
                 let (first, last) = match error {
-                    Error::Deferred(_) => (FIRST_SERVER_WAIT, LAST_SERVER_WAIT),
+                    Error::Deferred(_) | Error::Auth(_) => (FIRST_SERVER_WAIT, LAST_SERVER_WAIT),
                     _ => (FIRST_RETRY, LAST_RETRY),
                 };
                 let backoff = retry.map_or(first, |last_wait: Duration| (last_wait * 2).clamp(first, last));
@@ -315,7 +330,10 @@ mod tests {
 
     #[test]
     fn an_oversized_message_stays_on_the_server() {
-        let listing = [listed(1, "a", MAX_MESSAGE + 1), listed(2, "b", MAX_MESSAGE)];
+        let listing = [
+            listed(1, "a", MAX_DOWNLOAD_SIZE + 1),
+            listed(2, "b", MAX_DOWNLOAD_SIZE),
+        ];
         assert_eq!(numbers(new_messages(&listing, &[])), [2]);
     }
 
@@ -369,7 +387,7 @@ mod tests {
     struct FakePop3 {
         maildrop: Vec<(String, Vec<u8>)>,
         log: Log,
-        fail_retrieve: Option<u32>,
+        fail_retrieve: Option<(u32, Error)>,
         login_delay: Option<Duration>,
     }
 
@@ -400,8 +418,10 @@ mod tests {
         }
 
         async fn retrieve(&mut self, number: u32) -> Result<Vec<u8>> {
-            if self.fail_retrieve == Some(number) {
-                return Err(Error::Network("connection reset".into()));
+            if let Some((failing, error)) = &self.fail_retrieve
+                && *failing == number
+            {
+                return Err(error.clone());
             }
             self.note(format!("RETR {number}"));
             Ok(self.maildrop[number as usize - 1].1.clone())
@@ -529,11 +549,28 @@ mod tests {
         let log = Log::default();
         let mut store = store(&log);
         let mut pop3 = FakePop3::new(&log, &["a", "b", "c"]);
-        pop3.fail_retrieve = Some(2);
+        pop3.fail_retrieve = Some((2, Error::Network("connection reset".into())));
         let result = poll_pop3(&mut pop3, &mut store, ACCOUNT, Some(0), drop).await;
         assert_eq!(
             (result.is_err(), entries(&log)),
             (true, vec!["RETR 3".to_owned(), "stored c".to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_the_server_refuses_is_skipped_and_the_session_goes_on() {
+        let log = Log::default();
+        let mut store = store(&log);
+        let mut pop3 = FakePop3::new(&log, &["a", "b", "c"]);
+        pop3.fail_retrieve = Some((2, Error::Protocol("message is damaged".into())));
+        poll_pop3(&mut pop3, &mut store, ACCOUNT, Some(0), drop)
+            .await
+            .unwrap();
+        assert_eq!(
+            entries(&log),
+            [
+                "RETR 3", "stored c", "RETR 1", "stored a", "DELE 1", "DELE 3", "QUIT"
+            ]
         );
     }
 
@@ -644,14 +681,19 @@ mod tests {
         assert_eq!(events, [progress(1), progress(2)]);
     }
 
-    /// Runs the watcher over `sessions`, recording each sleep, until they run out (an auth error).
-    async fn watch(sessions: Vec<Result<FakePop3>>, woken: bool) -> (Vec<Duration>, Vec<SyncEvent>) {
+    async fn watch(sessions: Vec<Result<FakePop3>>, woken: bool) -> (Vec<Duration>, Vec<SyncEvent>, Error) {
         let mut sessions = sessions.into_iter();
         let mut sleeps = Vec::new();
         let mut events = Vec::new();
         let log = Log::default();
         let error = watch_pop3(
-            || ready(sessions.next().unwrap_or(Err(Error::Auth("refused".into())))),
+            || {
+                ready(
+                    sessions
+                        .next()
+                        .unwrap_or(Err(Error::Auth("[AUTH] refused".into()))),
+                )
+            },
             |d| {
                 sleeps.push(d);
                 ready(())
@@ -667,14 +709,13 @@ mod tests {
             |e| events.push(e),
         )
         .await;
-        assert_eq!(error, Error::Auth("refused".into()));
-        (sleeps, events)
+        (sleeps, events, error)
     }
 
     #[tokio::test]
     async fn the_watcher_polls_every_five_minutes() {
         let log = Log::default();
-        let (sleeps, _) = watch(vec![Ok(FakePop3::new(&log, &["a"]))], false).await;
+        let (sleeps, ..) = watch(vec![Ok(FakePop3::new(&log, &["a"]))], false).await;
         assert_eq!(sleeps, [POLL_INTERVAL]);
     }
 
@@ -683,7 +724,7 @@ mod tests {
         let log = Log::default();
         let mut pop3 = FakePop3::new(&log, &["a"]);
         pop3.login_delay = Some(Duration::from_secs(120));
-        let (sleeps, _) = watch(vec![Ok(pop3)], true).await;
+        let (sleeps, ..) = watch(vec![Ok(pop3)], true).await;
         assert_eq!(sleeps, [Duration::from_secs(120), Duration::from_secs(180)]);
     }
 
@@ -692,22 +733,22 @@ mod tests {
         let log = Log::default();
         let mut pop3 = FakePop3::new(&log, &["a"]);
         pop3.login_delay = Some(Duration::from_secs(120));
-        pop3.fail_retrieve = Some(1);
+        pop3.fail_retrieve = Some((1, Error::Network("connection reset".into())));
         let refused = Err(Error::Deferred("[LOGIN-DELAY] too soon".into()));
-        let (sleeps, _) = watch(vec![Ok(pop3), refused], false).await;
+        let (sleeps, ..) = watch(vec![Ok(pop3), refused], false).await;
         assert_eq!(sleeps, [Duration::from_secs(120), Duration::from_secs(120)]);
     }
 
     #[tokio::test]
     async fn a_maildrop_in_use_is_retried_after_a_minute_then_two() {
         let in_use = || Err(Error::Deferred("[IN-USE] locked".into()));
-        let (sleeps, _) = watch(vec![in_use(), in_use()], false).await;
+        let (sleeps, ..) = watch(vec![in_use(), in_use()], false).await;
         assert_eq!(sleeps, [Duration::from_secs(60), Duration::from_secs(120)]);
     }
 
     #[tokio::test]
     async fn a_lost_connection_is_retried_after_a_second() {
-        let (sleeps, events) = watch(vec![Err(Error::Network("reset".into()))], false).await;
+        let (sleeps, events, _) = watch(vec![Err(Error::Network("reset".into()))], false).await;
         assert_eq!(
             (sleeps, events),
             (
@@ -718,5 +759,34 @@ mod tests {
                 }]
             )
         );
+    }
+
+    #[tokio::test]
+    async fn a_login_refused_without_a_response_code_is_retried_after_a_minute() {
+        let locked = Err(Error::Auth("unable to lock maildrop".into()));
+        let (sleeps, _, error) = watch(vec![locked], false).await;
+        assert_eq!(
+            (sleeps, error),
+            (vec![FIRST_SERVER_WAIT], Error::Auth("[AUTH] refused".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_refusal_without_a_response_code_in_a_row_stops_the_watcher() {
+        let refused = || Err(Error::Auth("invalid password".into()));
+        let (sleeps, _, error) = watch(vec![refused(), refused()], false).await;
+        assert_eq!(
+            (sleeps, error),
+            (vec![FIRST_SERVER_WAIT], Error::Auth("invalid password".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_a_response_code_after_a_good_poll_is_retried_again() {
+        let log = Log::default();
+        let refused = || Err(Error::Auth("unable to lock maildrop".into()));
+        let sessions = vec![refused(), Ok(FakePop3::new(&log, &["a"])), refused()];
+        let (sleeps, ..) = watch(sessions, false).await;
+        assert_eq!(sleeps, [FIRST_SERVER_WAIT, POLL_INTERVAL, FIRST_SERVER_WAIT]);
     }
 }
