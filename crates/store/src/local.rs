@@ -57,4 +57,8 @@ impl LocalStore for Store {
     fn dequeue(&mut self, id: u64) -> engine::Result<()> {
         Ok(Store::dequeue(self, id)?)
     }
+
+    fn settle_moves(&mut self, mailbox: MailboxId) -> engine::Result<()> {
+        Ok(Store::settle_moves(self, mailbox)?)
+    }
 }

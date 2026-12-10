@@ -11,7 +11,7 @@ mod sync;
 pub mod testing;
 mod types;
 
-pub use actions::{Action, Messages, replay};
+pub use actions::{Action, Messages, Replay, replay};
 pub use drafts::{DraftSave, SavedDraft, delete_draft, save_draft};
 pub use error::{Error, Result};
 pub use identity::{Identities, Identity};

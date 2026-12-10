@@ -6,7 +6,7 @@ use engine::{
     Account, AccountId, Address, Envelope, Flags, Identities, Identity, Mailbox, MailboxId, MailboxRole,
     MessageSummary, TlsMode, Uid,
 };
-use mail_store::{Key, Store};
+use mail_store::{Key, Store, StoredMessage};
 use tempfile::TempDir;
 
 pub struct Fixture {
@@ -79,5 +79,15 @@ pub fn message(uid: u32, subject: &str) -> MessageSummary {
             ..Envelope::default()
         },
         modseq: None,
+    }
+}
+
+/// The stored copy as the server reported it.
+pub fn summary(stored: &StoredMessage) -> MessageSummary {
+    MessageSummary {
+        uid: stored.uid.unwrap(),
+        flags: stored.flags.clone(),
+        envelope: stored.envelope.clone(),
+        modseq: stored.modseq,
     }
 }

@@ -350,6 +350,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
         Ok(appended.and_then(|(_, uid)| Uid::new(uid)))
     }
 
+    fn can_idle(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| *c == Capability::Idle || c.to_string().eq_ignore_ascii_case("IMAP4rev2"))
+    }
+
     /// `Changed` at once when an earlier command's response already reported a change.
     async fn idle(&mut self, timeout: Duration) -> Result<IdleEvent> {
         if self.conn.updates.take_changed() {
@@ -637,6 +643,19 @@ mod tests {
         let started = Instant::now();
         let event = session.idle(Duration::from_secs(29 * 60)).await.unwrap();
         assert_eq!((event, started.elapsed()), (IdleEvent::Changed, Duration::ZERO));
+    }
+
+    #[tokio::test]
+    async fn idle_is_offered_by_the_idle_capability_or_imap4rev2() {
+        let mut after_login = Vec::new();
+        for capabilities in ["IMAP4rev1 CONDSTORE", "IMAP4rev2"] {
+            let reply = format!("TAG OK [CAPABILITY {capabilities}] logged in\r\n");
+            let mut session = scripted(&[&*Box::leak(reply.into_boxed_str())]).await;
+            session.login("ada", "secret").await.unwrap();
+            after_login.push(session.can_idle());
+        }
+        let greeted = scripted(&[]).await.can_idle();
+        assert_eq!((greeted, after_login), (true, vec![false, true]));
     }
 
     #[tokio::test(start_paused = true)]

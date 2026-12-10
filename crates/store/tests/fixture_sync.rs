@@ -10,7 +10,7 @@ use common::open;
 use engine::{
     AccountId, Action, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxId, MailboxRole,
     MessageSummary, Messages, ModSeq, Result, StoreMode, SyncEvent, SyncState, Uid, UidRange, UidValidity,
-    fetch_body, replay, sync_account, watch_inbox,
+    fetch_body, sync_account, watch_inbox,
 };
 use fixture::{ALICE, Account, BOB};
 use imap::Session;
@@ -204,9 +204,9 @@ async fn first_sync_stores_envelopes_and_flags() {
         .unwrap();
     let mut store = open().store;
     sync(&mut login(ALICE).await.unwrap(), &mut store).await;
-    let summary = at(&store, "INBOX", 23).summary;
+    let stored = at(&store, "INBOX", 23);
     assert_eq!(
-        (summary.envelope.subject.as_deref(), summary.flags.flagged),
+        (stored.envelope.subject.as_deref(), stored.flags.flagged),
         (Some("Grüße aus München"), true)
     );
 }
@@ -236,7 +236,7 @@ async fn change_alices_inbox() {
 fn alices_changed_inbox_is_stored(store: &Store) {
     let seeded = u32::try_from(fixture::seeded("INBOX")).unwrap();
     let expected: Vec<u32> = (1..=seeded + 1).filter(|n| ![3, 4].contains(n)).collect();
-    let fifth = at(store, "INBOX", 5).summary.flags.flagged;
+    let fifth = at(store, "INBOX", 5).flags.flagged;
     assert_eq!((uids(store, "INBOX"), fifth), (expected, true));
 }
 
@@ -335,6 +335,10 @@ impl ImapSession for Plain {
         self.0.append(mailbox, message, flags).await
     }
 
+    fn can_idle(&self) -> bool {
+        self.0.can_idle()
+    }
+
     async fn idle(&mut self, timeout: Duration) -> Result<IdleEvent> {
         self.0.idle(timeout).await
     }
@@ -395,7 +399,7 @@ async fn new_uid_validity_resyncs_the_mailbox() {
     let stored = uids(&store, "Lists");
     let subjects: Vec<String> = stored
         .iter()
-        .map(|&n| at(&store, "Lists", n).summary.envelope.subject.unwrap())
+        .map(|&n| at(&store, "Lists", n).envelope.subject.unwrap())
         .collect();
     assert_eq!(subjects, ["Load 3"]);
 }
@@ -518,6 +522,7 @@ async fn offline_actions_replay_in_order_once_the_server_is_back() {
         flags: flagged(),
     };
     let draft = message(1);
+    let moved = at(&store, "INBOX", 8).id;
 
     fixture::stop();
     let actions = [
@@ -539,12 +544,29 @@ async fn offline_actions_replay_in_order_once_the_server_is_back() {
     }
     let offline = login(ALICE).await.map(drop);
     assert!(matches!(offline, Err(Error::Network(_))), "{offline:?}");
-    assert!(at(&store, "INBOX", 5).summary.flags.flagged);
+    assert!(at(&store, "INBOX", 5).flags.flagged);
     assert!(!uids(&store, "INBOX").iter().any(|n| [7, 8].contains(n)));
 
-    assert!(fixture::start());
-    let refused = replay(&mut login(ALICE).await.unwrap(), &mut store, ACCOUNT).await;
-    assert_eq!((refused, store.next_action(ACCOUNT).unwrap()), (Ok(vec![]), None));
+    let mut refused = Vec::new();
+    watching(ALICE, &mut store, async |events| {
+        wait_for(events, |e| matches!(e, SyncEvent::Retrying { .. })).await;
+        assert!(fixture::start());
+        let back = |e: &SyncEvent| matches!(e, SyncEvent::Watching | SyncEvent::Refused { .. });
+        while let event @ SyncEvent::Refused { .. } = wait_for(events, back).await {
+            refused.push(event);
+        }
+    })
+    .await;
+    let archived = store.message(moved).unwrap().unwrap();
+    assert_eq!(
+        (
+            refused,
+            store.next_action(ACCOUNT).unwrap(),
+            archived.mailbox,
+            archived.uid.is_some()
+        ),
+        (vec![], None, mailbox(&store, "Archive"), true)
+    );
 
     let inbox = on_server(ALICE, "INBOX").await;
     let inbox_uids: Vec<u32> = inbox.iter().map(|s| s.uid.get()).collect();

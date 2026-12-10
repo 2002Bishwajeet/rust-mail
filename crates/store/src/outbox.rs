@@ -2,7 +2,9 @@ use engine::{AccountId, Action, MailboxId, Messages, StoreMode, Uid, UidValidity
 use rusqlite::types::Type;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
-use crate::messages::{flag_bits, flags_from, flags_of, non_zero, remove_copies, set_flags};
+use crate::messages::{
+    flag_bits, flags_from, flags_of, move_copies, non_zero, remove_copies, remove_orphan, set_flags,
+};
 use crate::{Error, Result, Store};
 
 const MODES: [(StoreMode, &str); 3] = [
@@ -31,7 +33,12 @@ impl Store {
                     }
                 }
             }
-            Action::Move { messages, .. } | Action::Delete { messages } => {
+            Action::Move { messages, to } => {
+                let from = mailbox_id(&tx, account, &messages.mailbox)?;
+                let to = mailbox_id(&tx, account, to)?;
+                move_copies(&tx, from, to, &messages.uids)?;
+            }
+            Action::Delete { messages } => {
                 let mailbox = mailbox_id(&tx, account, &messages.mailbox)?;
                 remove_copies(&tx, mailbox, &messages.uids)?;
             }
@@ -55,6 +62,27 @@ impl Store {
 
     pub fn dequeue(&mut self, id: u64) -> Result<()> {
         self.conn.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Drops the copies that queued moves put in `mailbox` ahead of the server, unless a move to
+    /// it is still queued, along with any message then in no mailbox. Meant for when `mailbox` is
+    /// in step with the server: its sync has then stored the copies the moves made.
+    pub fn settle_moves(&mut self, mailbox: MailboxId) -> Result<()> {
+        let tx = self.write()?;
+        let settled: Vec<u64> = tx
+            .prepare(
+                "DELETE FROM mailbox_messages WHERE mailbox_id = ?1 AND uid IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM outbox o JOIN mailboxes b
+                     ON b.account_id = o.account_id AND b.name = o.target WHERE b.id = ?1)
+                 RETURNING message_id",
+            )?
+            .query_map([mailbox.0], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for message in settled {
+            remove_orphan(&tx, message)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 }

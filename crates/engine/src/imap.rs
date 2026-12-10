@@ -79,6 +79,9 @@ pub trait ImapSession: Send {
         flags: &Flags,
     ) -> impl Future<Output = Result<Option<Uid>>> + Send;
 
+    /// Whether the server offers [`idle`](Self::idle) (RFC 2177; part of IMAP4rev2, RFC 9051).
+    fn can_idle(&self) -> bool;
+
     /// Waits until the selected mailbox changes or `timeout` passes.
     fn idle(&mut self, timeout: Duration) -> impl Future<Output = Result<IdleEvent>> + Send;
 }

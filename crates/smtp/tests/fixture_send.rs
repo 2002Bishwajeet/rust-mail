@@ -199,6 +199,10 @@ impl ImapSession for Imap {
         Ok(uid)
     }
 
+    fn can_idle(&self) -> bool {
+        false
+    }
+
     async fn idle(&mut self, _timeout: Duration) -> Result<IdleEvent> {
         not_needed()
     }

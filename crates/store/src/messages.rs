@@ -8,15 +8,19 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::{Error, Result, Store, contacts, thread};
 
-/// A stored message with one of its mailbox copies: the first one stored. `summary` holds that
-/// copy's UID, flags and modseq.
+/// A stored message with one of its mailbox copies: the first one stored. `uid`, `flags` and
+/// `modseq` are that copy's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredMessage {
     pub id: MessageId,
     pub mailbox: MailboxId,
+    /// `None` while a queued move has yet to put the message in `mailbox` on the server.
+    pub uid: Option<Uid>,
     pub thread: ThreadId,
     pub body_fetched: bool,
-    pub summary: MessageSummary,
+    pub flags: Flags,
+    pub modseq: Option<ModSeq>,
+    pub envelope: Envelope,
 }
 
 const MESSAGE_COLUMNS: &str = "m.id, c.mailbox_id, m.thread_id, m.body_fetched, c.uid, c.modseq, \
@@ -193,9 +197,9 @@ impl Store {
 
     /// The UIDs stored in `mailbox`, ascending.
     pub fn uids(&self, mailbox: MailboxId) -> Result<Vec<Uid>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT uid FROM mailbox_messages WHERE mailbox_id = ?1 ORDER BY uid")?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT uid FROM mailbox_messages WHERE mailbox_id = ?1 AND uid IS NOT NULL ORDER BY uid",
+        )?;
         let rows = stmt.query_map([mailbox.0], |row| non_zero(Uid::new(row.get(0)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -218,11 +222,12 @@ impl Store {
         Ok(())
     }
 
-    /// The mailbox of the first stored copy of `message`, and its UID there.
+    /// The mailbox of the first stored copy of `message` that has a UID, and that UID.
     pub fn copy_of(&self, message: MessageId) -> Result<Option<(Mailbox, Uid)>> {
         let sql = format!(
             "SELECT {MAILBOX_COLUMNS}, c.uid FROM mailbox_messages c
-             JOIN mailboxes b ON b.id = c.mailbox_id WHERE c.message_id = ?1 ORDER BY c.rowid LIMIT 1"
+             JOIN mailboxes b ON b.id = c.mailbox_id WHERE c.message_id = ?1 AND c.uid IS NOT NULL
+             ORDER BY c.rowid LIMIT 1"
         );
         let copy = self.conn.query_row(&sql, [message.0], |row| {
             Ok((stored_mailbox(row)?.1, non_zero(Uid::new(row.get(8)?))?))
@@ -231,8 +236,8 @@ impl Store {
     }
 
     /// Stores new messages of one mailbox. A message whose Message-ID the account already has
-    /// becomes another copy of that message and keeps its id; any other is threaded and added to
-    /// the search index.
+    /// becomes another copy of that message and keeps its id, replacing the copy a queued move put
+    /// in the mailbox; any other is threaded and added to the search index.
     pub fn add_messages(
         &mut self,
         mailbox: MailboxId,
@@ -251,7 +256,14 @@ impl Store {
         for message in messages {
             let envelope = &message.envelope;
             let id = match existing(&tx, account, envelope)? {
-                Some(id) => id,
+                Some(id) => {
+                    tx.prepare_cached(
+                        "DELETE FROM mailbox_messages WHERE mailbox_id = ?1 AND message_id = ?2
+                         AND uid IS NULL",
+                    )?
+                    .execute(params![mailbox.0, id])?;
+                    id
+                }
                 None => {
                     let id = insert_message(&tx, account, envelope)?;
                     thread::assign(&tx, account, id, envelope)?;
@@ -276,7 +288,7 @@ impl Store {
         load(&self.conn, id)
     }
 
-    /// The message stored as `uid` in `mailbox`, with that copy's UID, flags and modseq.
+    /// The message stored as `uid` in `mailbox`, with that copy's flags and modseq.
     pub fn message_at(&self, mailbox: MailboxId, uid: Uid) -> Result<Option<StoredMessage>> {
         let sql = format!(
             "SELECT {MESSAGE_COLUMNS} FROM mailbox_messages c JOIN messages m ON m.id = c.message_id
@@ -313,7 +325,7 @@ impl Store {
             params![id.0, miniz_oxide::deflate::compress_to_vec(raw, 6)],
         )?;
         tx.execute("UPDATE messages SET body_fetched = 1 WHERE id = ?1", [id.0])?;
-        index(&tx, id.0, &message.summary.envelope, text)?;
+        index(&tx, id.0, &message.envelope, text)?;
         tx.commit()?;
         Ok(())
     }
@@ -440,18 +452,39 @@ pub(crate) fn remove_copies(tx: &Transaction, mailbox: MailboxId, uids: &[Uid]) 
     let mut remove = tx.prepare_cached(
         "DELETE FROM mailbox_messages WHERE mailbox_id = ?1 AND uid = ?2 RETURNING message_id",
     )?;
-    let mut remove_orphan = tx.prepare_cached(
-        "DELETE FROM messages WHERE id = ?1
-         AND NOT EXISTS (SELECT 1 FROM mailbox_messages WHERE message_id = ?1)",
-    )?;
     for uid in uids {
         let message: Option<u64> = remove
             .query_row(params![mailbox.0, uid.get()], |row| row.get(0))
             .optional()?;
         if let Some(message) = message {
-            remove_orphan.execute([message])?;
+            remove_orphan(tx, message)?;
         }
     }
+    Ok(())
+}
+
+/// Puts the copies of `uids` in `from` into `to` without a UID, until the sync of `to` stores
+/// the copies the server made. A message `to` already holds just leaves `from`.
+pub(crate) fn move_copies(tx: &Transaction, from: MailboxId, to: MailboxId, uids: &[Uid]) -> Result<()> {
+    let mut move_copy = tx.prepare_cached(
+        "UPDATE mailbox_messages SET mailbox_id = ?2, uid = NULL, modseq = NULL
+         WHERE mailbox_id = ?1 AND uid = ?3 AND NOT EXISTS (SELECT 1 FROM mailbox_messages c
+             WHERE c.mailbox_id = ?2 AND c.message_id = mailbox_messages.message_id
+             AND c.rowid != mailbox_messages.rowid)",
+    )?;
+    for uid in uids {
+        move_copy.execute(params![from.0, to.0, uid.get()])?;
+    }
+    remove_copies(tx, from, uids)
+}
+
+/// Deletes `message` if no mailbox holds it.
+pub(crate) fn remove_orphan(tx: &Transaction, message: u64) -> Result<()> {
+    tx.prepare_cached(
+        "DELETE FROM messages WHERE id = ?1
+         AND NOT EXISTS (SELECT 1 FROM mailbox_messages WHERE message_id = ?1)",
+    )?
+    .execute([message])?;
     Ok(())
 }
 
@@ -534,24 +567,25 @@ fn stored_message(row: &Row) -> rusqlite::Result<StoredMessage> {
     Ok(StoredMessage {
         id: MessageId(row.get(0)?),
         mailbox: MailboxId(row.get(1)?),
+        uid: row
+            .get::<_, Option<u32>>(4)?
+            .map(|uid| non_zero(Uid::new(uid)))
+            .transpose()?,
         thread: ThreadId(row.get(2)?),
         body_fetched: row.get(3)?,
-        summary: MessageSummary {
-            uid: non_zero(Uid::new(row.get(4)?))?,
-            modseq: row.get::<_, Option<u64>>(5)?.and_then(ModSeq::new),
-            flags: flags_from(row.get(6)?, &row.get::<_, String>(7)?),
-            envelope: Envelope {
-                from: decode_addresses(&row.get::<_, String>(8)?),
-                to: decode_addresses(&row.get::<_, String>(9)?),
-                cc: decode_addresses(&row.get::<_, String>(10)?),
-                subject: row.get(11)?,
-                date: row
-                    .get::<_, Option<u64>>(12)?
-                    .map(|secs| UNIX_EPOCH + Duration::from_secs(secs)),
-                message_id: row.get(13)?,
-                in_reply_to: row.get(14)?,
-                references: refs.split_whitespace().map(String::from).collect(),
-            },
+        flags: flags_from(row.get(6)?, &row.get::<_, String>(7)?),
+        modseq: row.get::<_, Option<u64>>(5)?.and_then(ModSeq::new),
+        envelope: Envelope {
+            from: decode_addresses(&row.get::<_, String>(8)?),
+            to: decode_addresses(&row.get::<_, String>(9)?),
+            cc: decode_addresses(&row.get::<_, String>(10)?),
+            subject: row.get(11)?,
+            date: row
+                .get::<_, Option<u64>>(12)?
+                .map(|secs| UNIX_EPOCH + Duration::from_secs(secs)),
+            message_id: row.get(13)?,
+            in_reply_to: row.get(14)?,
+            references: refs.split_whitespace().map(String::from).collect(),
         },
     })
 }

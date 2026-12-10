@@ -11,7 +11,7 @@ use crate::{
 const DELIMITER: char = '/';
 
 /// Shared mailbox state; every [`FakeSession`] from one server sees the same mail. It offers
-/// CONDSTORE and QRESYNC until told otherwise.
+/// CONDSTORE, QRESYNC and IDLE until told otherwise.
 ///
 /// Envelopes are parsed from the appended bytes, From/To/Cc/Subject/Message-ID/
 /// In-Reply-To/References only, with `date` left `None`. `idle` never waits: it reports
@@ -26,8 +26,11 @@ struct State {
     password: String,
     mailboxes: Vec<FakeMailbox>,
     failures: Vec<(&'static str, Error)>,
+    broken: Vec<(String, Error)>,
+    fetched: Vec<UidRange>,
     condstore: bool,
     qresync: bool,
+    idle: bool,
 }
 
 struct FakeMailbox {
@@ -57,8 +60,11 @@ impl FakeServer {
                 password: password.to_owned(),
                 mailboxes: Vec::new(),
                 failures: Vec::new(),
+                broken: Vec::new(),
+                fetched: Vec::new(),
                 condstore: true,
                 qresync: true,
+                idle: true,
             })),
         };
         server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
@@ -87,6 +93,21 @@ impl FakeServer {
         let mut state = self.lock();
         state.condstore = false;
         state.qresync = false;
+    }
+
+    /// Drops IDLE: `can_idle` is false and `idle` fails as a server answering BAD would.
+    pub fn without_idle(&self) {
+        self.lock().idle = false;
+    }
+
+    /// Makes every select of `mailbox` fail with `error`, as for a mailbox the server can't open.
+    pub fn break_mailbox(&self, mailbox: &str, error: Error) {
+        self.lock().broken.push((mailbox.to_owned(), error));
+    }
+
+    /// The ranges `fetch_summaries` was asked for since the last call.
+    pub fn take_fetched(&self) -> Vec<UidRange> {
+        std::mem::take(&mut self.lock().fetched)
     }
 
     /// Delivers `raw` to `mailbox` as new mail, without a session.
@@ -271,6 +292,9 @@ impl ImapSession for FakeSession {
         drop(self.authenticated()?);
         self.selected = None;
         let mut state = self.authenticated()?;
+        if let Some((_, error)) = state.broken.iter().find(|(name, _)| name == mailbox) {
+            return Err(error.clone());
+        }
         let condstore = state.condstore;
         let selected = state.mailbox_mut(mailbox)?;
         let (sync, seen_modseq) = (selected.sync_state(condstore), selected.highest_modseq);
@@ -306,7 +330,11 @@ impl ImapSession for FakeSession {
 
     async fn fetch_summaries(&mut self, uids: UidRange) -> Result<Vec<MessageSummary>> {
         self.server.injected_failure("fetch_summaries")?;
-        let condstore = self.server.lock().condstore;
+        let condstore = {
+            let mut state = self.server.lock();
+            state.fetched.push(uids);
+            state.condstore
+        };
         self.with_selected(|mailbox| {
             mailbox
                 .messages
@@ -400,8 +428,15 @@ impl ImapSession for FakeSession {
         Ok(Some(uid))
     }
 
+    fn can_idle(&self) -> bool {
+        self.server.lock().idle
+    }
+
     async fn idle(&mut self, _timeout: Duration) -> Result<IdleEvent> {
         self.server.injected_failure("idle")?;
+        if !self.can_idle() {
+            return Err(Error::Protocol("IDLE: unknown command".into()));
+        }
         let current = self.with_selected(|mailbox| mailbox.highest_modseq)?;
         let changed = current != self.seen_modseq;
         self.seen_modseq = current;

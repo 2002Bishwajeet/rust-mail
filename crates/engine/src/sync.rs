@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::{
     AccountId, Action, Error, FlagUpdate, ImapSession, Mailbox, MailboxId, MailboxRole, MessageId,
-    MessageSummary, Result, SyncState, Uid, UidRange,
+    MessageSummary, Result, SyncState, Uid, UidRange, replay,
 };
 
 /// UIDs per envelope FETCH, and so per store transaction.
@@ -14,6 +14,8 @@ const BODY_CHUNK: u32 = 1024 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(25 * 60);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(5 * 60);
+/// How often the Inbox watcher syncs the Inbox on a server without IDLE.
+const POLL: Duration = Duration::from_secs(5 * 60);
 const INBOX: &str = "INBOX";
 
 /// The local copy of an account's mail that sync keeps in step with the server. It is a
@@ -40,6 +42,11 @@ pub trait LocalStore {
     /// Takes `uids` out of `mailbox`, and deletes every message left in no mailbox.
     fn remove_messages(&mut self, mailbox: MailboxId, uids: &[Uid]) -> Result<()>;
 
+    /// Drops the copies that queued moves put in `mailbox` ahead of the server, unless a move to
+    /// it is still queued. Called once `mailbox` is in step with the server, which by then holds
+    /// the moved messages.
+    fn settle_moves(&mut self, mailbox: MailboxId) -> Result<()>;
+
     /// The raw message, when its body is stored.
     fn body(&self, message: MessageId) -> Result<Option<Vec<u8>>>;
 
@@ -63,6 +70,10 @@ pub enum SyncEvent {
         done: usize,
         total: usize,
     },
+    /// `mailbox` could not be synced and was skipped.
+    Failed { mailbox: String, error: Error },
+    /// The server refused a queued action, which is dropped.
+    Refused { action: Action, error: Error },
     /// The Inbox watcher is in step with the server and waits for news.
     Watching,
     /// The Inbox watcher lost its connection, or could not open one, and tries again `after`.
@@ -73,7 +84,8 @@ pub enum SyncEvent {
 /// flags of its messages, newest first, and drops the stored mailboxes the server no longer
 /// lists. After the first sync only changes are fetched: with CONDSTORE/QRESYNC (RFC 7162) when
 /// the server has them, else by comparing UIDs and flags. A mailbox that can't be selected,
-/// such as a `\Noselect` parent, is skipped.
+/// such as a `\Noselect` parent, is skipped; one that fails otherwise is reported as
+/// [`SyncEvent::Failed`]. Only a lost connection or a refused login stops the sync.
 pub async fn sync_account(
     imap: &mut impl ImapSession,
     store: &mut impl LocalStore,
@@ -95,13 +107,25 @@ pub async fn sync_account(
             .find(|(_, m)| m.name == mailbox.name)
             .and_then(|(_, m)| m.sync);
         let id = store.save_mailbox(account, &mailbox)?;
+        let name = mailbox.name.clone();
         let mailbox = Mailbox { sync, ..mailbox };
-        match update(imap, store, account, id, mailbox, &mut on_event).await {
-            Err(Error::NotFound(_)) => {}
-            result => result?,
-        }
+        let result = update(imap, store, account, id, mailbox, &mut on_event).await;
+        report_failure(result, name, &mut on_event)?;
     }
     Ok(())
+}
+
+/// Passes on a lost connection or a refused login, and reports any other failure of `mailbox`,
+/// but for its absence, as [`SyncEvent::Failed`].
+fn report_failure(result: Result<()>, mailbox: String, on_event: &mut impl FnMut(SyncEvent)) -> Result<()> {
+    match result {
+        Err(error @ (Error::Network(_) | Error::Auth(_))) => Err(error),
+        Ok(()) | Err(Error::NotFound(_)) => Ok(()),
+        Err(error) => {
+            on_event(SyncEvent::Failed { mailbox, error });
+            Ok(())
+        }
+    }
 }
 
 /// Brings one mailbox stored by [`sync_account`] up to date.
@@ -143,7 +167,7 @@ async fn update(
         None => (imap.select(&mailbox.name).await?, None),
     };
     if state.highest_modseq.is_some() && cached == Some(state) {
-        return Ok(());
+        return store.settle_moves(id);
     }
     let cached = cached.filter(|c| c.uid_validity == state.uid_validity);
     if cached.is_none() {
@@ -171,12 +195,9 @@ async fn update(
         }
         _ => {
             let server = imap.list_uids().await?;
-            let new = absent(&server, &local);
-            let batches = new
-                .rchunks(BATCH)
-                .filter_map(|chunk| UidRange::new(*chunk.first()?, *chunk.last()?))
-                .collect();
-            (absent(&local, &server), batches, new.len())
+            let gone = absent(&local, &server);
+            let total = server.len().saturating_sub(local.len() - gone.len());
+            (gone, new_ranges(&server, &local), total)
         }
     };
     store.remove_messages(id, &gone)?;
@@ -207,7 +228,7 @@ async fn update(
 
     mailbox.sync = Some(state);
     store.save_mailbox(account, &mailbox)?;
-    Ok(())
+    store.settle_moves(id)
 }
 
 /// The UIDs in sorted `these` that sorted `others` lacks.
@@ -216,6 +237,16 @@ fn absent(these: &[Uid], others: &[Uid]) -> Vec<Uid> {
         .iter()
         .copied()
         .filter(|uid| others.binary_search(uid).is_err())
+        .collect()
+}
+
+/// The UIDs of sorted `server` that sorted `local` lacks, in ranges of at most [`BATCH`] UIDs
+/// that span no stored UID, the highest first.
+fn new_ranges(server: &[Uid], local: &[Uid]) -> Vec<UidRange> {
+    server
+        .rsplit(|uid| local.binary_search(uid).is_ok())
+        .flat_map(|run| run.rchunks(BATCH))
+        .filter_map(|chunk| UidRange::new(*chunk.first()?, *chunk.last()?))
         .collect()
 }
 
@@ -266,10 +297,12 @@ pub async fn fetch_body(
     Ok(raw)
 }
 
-/// Keeps `account` in step on a connection of its own, opened by `connect`: syncs every mailbox
-/// after each (re)connect, then waits on the Inbox with IDLE (RFC 2177) and syncs it whenever
-/// it changes. A failed connection is retried after a pause that doubles from 1 s to 5 min.
-/// Returns only when the server refuses the login: retrying a refused password risks a lockout.
+/// Keeps `account` in step on a connection of its own, opened by `connect`. After each
+/// (re)connect it replays the queued actions, then syncs every mailbox, then waits on the Inbox
+/// with IDLE (RFC 2177), or polls it every 5 min on a server without IDLE, and syncs it whenever
+/// it changes. A failed connection is retried after a pause that doubles from 1 s to 5 min, and
+/// starts again from 1 s once IDLE or a poll has run. Returns only when the server refuses the
+/// login: retrying a refused password risks a lockout.
 pub async fn watch_inbox<S, C, Z>(
     mut connect: impl FnMut() -> C,
     mut sleep: impl FnMut(Duration) -> Z,
@@ -286,7 +319,8 @@ where
     loop {
         let error = match connect().await {
             Ok(mut imap) => {
-                let Err(error) = watch(&mut imap, store, account, &mut on_event, &mut retry).await;
+                let Err(error) =
+                    watch(&mut imap, &mut sleep, store, account, &mut on_event, &mut retry).await;
                 error
             }
             Err(error) => error,
@@ -301,18 +335,31 @@ where
     }
 }
 
-async fn watch(
+async fn watch<Z: Future<Output = ()>>(
     imap: &mut impl ImapSession,
+    sleep: &mut impl FnMut(Duration) -> Z,
     store: &mut impl LocalStore,
     account: AccountId,
     on_event: &mut impl FnMut(SyncEvent),
     retry: &mut Option<Duration>,
 ) -> Result<Infallible> {
+    let replayed = replay(imap, store, account).await;
+    for (action, error) in replayed.refused {
+        on_event(SyncEvent::Refused { action, error });
+    }
+    if let Some(error) = replayed.stopped {
+        return Err(error);
+    }
     sync_account(imap, store, account, &mut *on_event).await?;
     loop {
-        sync_mailbox(imap, store, account, INBOX, &mut *on_event).await?;
-        *retry = None;
+        let result = sync_mailbox(imap, store, account, INBOX, &mut *on_event).await;
+        report_failure(result, INBOX.to_owned(), on_event)?;
         on_event(SyncEvent::Watching);
-        imap.idle(IDLE_TIMEOUT).await?;
+        if imap.can_idle() {
+            imap.idle(IDLE_TIMEOUT).await?;
+        } else {
+            sleep(POLL).await;
+        }
+        *retry = None;
     }
 }

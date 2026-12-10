@@ -9,8 +9,8 @@ use std::time::Duration;
 use common::open;
 use engine::testing::{FakeServer, FakeSession};
 use engine::{
-    AccountId, Action, Error, Flags, ImapSession, MailboxId, MailboxRole, Messages, StoreMode, SyncEvent,
-    Uid, UidRange, UidValidity, fetch_body, replay, sync_account, watch_inbox,
+    AccountId, Action, Error, Flags, ImapSession, MailboxId, MailboxRole, MessageId, Messages, Replay,
+    StoreMode, SyncEvent, Uid, UidRange, UidValidity, fetch_body, replay, sync_account, watch_inbox,
 };
 use mail_store::{Store, StoredMessage};
 
@@ -58,6 +58,17 @@ async fn session(server: &FakeServer) -> FakeSession {
     session
 }
 
+/// The `attempt`th connection a watcher opens to `server`: after the `last` one, a refused login,
+/// which stops the watcher.
+async fn connection(server: FakeServer, attempt: usize, last: usize) -> engine::Result<FakeSession> {
+    if attempt > last {
+        return Err(Error::Auth("stop the test".into()));
+    }
+    let mut session = server.session();
+    session.login("ada", "secret").await?;
+    Ok(session)
+}
+
 async fn sync(server: &FakeServer, store: &mut Store) -> Vec<SyncEvent> {
     let mut events = Vec::new();
     sync_account(&mut session(server).await, store, ACCOUNT, |e| events.push(e))
@@ -93,6 +104,29 @@ fn inbox_messages(uids: &[u32]) -> Messages {
         uid_validity: UidValidity::new(1).unwrap(),
         uids: uids.iter().copied().map(uid).collect(),
     }
+}
+
+fn archive(uids: &[u32]) -> Action {
+    Action::Move {
+        messages: inbox_messages(uids),
+        to: "Archive".into(),
+    }
+}
+
+fn refusal() -> Error {
+    Error::Protocol("MOVE: NO [CANNOT] not allowed".into())
+}
+
+/// INBOX with message 1 synced and its body stored.
+async fn inbox_with_a_stored_body(server: &FakeServer) -> (Store, MessageId) {
+    deliver(server, "INBOX", [1]);
+    let mut store = open().store;
+    sync(server, &mut store).await;
+    let id = at(&store, "INBOX", 1).id;
+    fetch_body(&mut session(server).await, &mut store, id)
+        .await
+        .unwrap();
+    (store, id)
 }
 
 #[tokio::test]
@@ -150,7 +184,7 @@ async fn first_sync_stores_envelopes_and_flags() {
         .unwrap();
     let mut store = open().store;
     sync(&server, &mut store).await;
-    let second = at(&store, "INBOX", 2).summary;
+    let second = at(&store, "INBOX", 2);
     assert_eq!(
         (uids(&store, "INBOX"), second.envelope.subject, second.flags),
         (vec![1, 2, 3], Some("Message 2".into()), flagged())
@@ -236,7 +270,7 @@ async fn changes_after_a_first_sync(server: &FakeServer) -> Store {
 
 fn changes_are_stored(store: &Store) {
     assert_eq!(
-        (uids(store, "INBOX"), at(store, "INBOX", 2).summary.flags),
+        (uids(store, "INBOX"), at(store, "INBOX", 2).flags),
         (vec![1, 2, 4, 5, 6], flagged())
     );
 }
@@ -273,6 +307,23 @@ async fn incremental_sync_without_condstore_compares_uids_and_flags() {
 }
 
 #[tokio::test]
+async fn new_mail_is_fetched_without_the_stored_messages_around_it() {
+    let server = server();
+    server.without_qresync();
+    deliver(&server, "INBOX", 1..=5);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store
+        .remove_messages(mailbox(&store, "INBOX"), &[uid(2)])
+        .unwrap();
+    deliver(&server, "INBOX", [6]);
+    server.take_fetched();
+    sync(&server, &mut store).await;
+    let range = |first, last| UidRange::new(uid(first), uid(last)).unwrap();
+    assert_eq!(server.take_fetched(), [range(6, 6), range(2, 2)]);
+}
+
+#[tokio::test]
 async fn unchanged_mailbox_is_not_fetched_again() {
     let server = server();
     deliver(&server, "INBOX", 1..=3);
@@ -301,7 +352,7 @@ async fn new_uid_validity_resyncs_the_mailbox() {
     server.change_uid_validity("INBOX").unwrap();
     sync(&server, &mut store).await;
     let subjects: Vec<_> = [1, 2]
-        .map(|n| at(&store, "INBOX", n).summary.envelope.subject.unwrap())
+        .map(|n| at(&store, "INBOX", n).envelope.subject.unwrap())
         .into();
     assert_eq!(
         (uids(&store, "INBOX"), subjects),
@@ -378,7 +429,48 @@ async fn queued_flag_shows_at_once() {
         flags: flagged(),
     };
     store.queue(ACCOUNT, &flag).unwrap();
-    assert_eq!(at(&store, "INBOX", 1).summary.flags, flagged());
+    assert_eq!(at(&store, "INBOX", 1).flags, flagged());
+}
+
+#[tokio::test]
+async fn queued_move_keeps_the_body_and_search_entry() {
+    let server = server();
+    let (mut store, id) = inbox_with_a_stored_body(&server).await;
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
+    let found: Vec<_> = store
+        .search("body", 10)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.id, m.mailbox, m.uid))
+        .collect();
+    assert_eq!(
+        (store.body(id).unwrap(), found),
+        (Some(raw(1)), vec![(id, mailbox(&store, "Archive"), None)])
+    );
+}
+
+#[tokio::test]
+async fn replayed_move_lands_in_the_target_with_its_body() {
+    let server = server();
+    let (mut store, id) = inbox_with_a_stored_body(&server).await;
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    sync(&server, &mut store).await;
+    let stored = store.message(id).unwrap().unwrap();
+    assert_eq!(
+        (
+            uids(&store, "INBOX"),
+            uids(&store, "Archive"),
+            (stored.mailbox, stored.uid),
+            store.body(id).unwrap()
+        ),
+        (
+            vec![],
+            vec![1],
+            (mailbox(&store, "Archive"), Some(uid(1))),
+            Some(raw(1))
+        )
+    );
 }
 
 #[tokio::test]
@@ -387,14 +479,10 @@ async fn queued_move_and_delete_leave_the_mailbox_at_once() {
     deliver(&server, "INBOX", 1..=3);
     let mut store = open().store;
     sync(&server, &mut store).await;
-    let move_one = Action::Move {
-        messages: inbox_messages(&[1]),
-        to: "Archive".into(),
-    };
     let delete_two = Action::Delete {
         messages: inbox_messages(&[2]),
     };
-    store.queue(ACCOUNT, &move_one).unwrap();
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
     store.queue(ACCOUNT, &delete_two).unwrap();
     assert_eq!(uids(&store, "INBOX"), [3]);
 }
@@ -411,10 +499,7 @@ async fn replay_makes_the_queued_actions_on_the_server() {
             mode: StoreMode::Add,
             flags: flagged(),
         },
-        Action::Move {
-            messages: inbox_messages(&[2]),
-            to: "Archive".into(),
-        },
+        archive(&[2]),
         Action::Delete {
             messages: inbox_messages(&[3]),
         },
@@ -423,18 +508,18 @@ async fn replay_makes_the_queued_actions_on_the_server() {
     for action in &actions {
         store.queue(ACCOUNT, action).unwrap();
     }
-    let refused = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    let replayed = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
     let inbox: Vec<_> = on_server(&server, "INBOX").await;
     assert_eq!(
         (
-            refused,
+            replayed,
             inbox,
             on_server(&server, "Archive").await.len(),
             on_server(&server, "Drafts").await.len(),
             store.next_action(ACCOUNT).unwrap(),
         ),
         (
-            Ok(vec![]),
+            Replay::default(),
             vec![(1, flagged()), (4, Flags::default())],
             1,
             1,
@@ -459,25 +544,17 @@ async fn actions_wait_while_offline_and_replay_in_order() {
             },
         )
         .unwrap();
-    store
-        .queue(
-            ACCOUNT,
-            &Action::Move {
-                messages: inbox_messages(&[1]),
-                to: "Archive".into(),
-            },
-        )
-        .unwrap();
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
     let mut imap = session(&server).await;
     server.fail_next("select", Error::Network("connection refused".into()));
     let offline = replay(&mut imap, &mut store, ACCOUNT).await;
-    assert_eq!(offline, Err(Error::Network("connection refused".into())));
+    assert_eq!(offline.stopped, Some(Error::Network("connection refused".into())));
     assert!(matches!(
         store.next_action(ACCOUNT),
         Ok(Some((_, Action::Flag { .. })))
     ));
 
-    assert_eq!(replay(&mut imap, &mut store, ACCOUNT).await, Ok(vec![]));
+    assert_eq!(replay(&mut imap, &mut store, ACCOUNT).await, Replay::default());
     assert_eq!(on_server(&server, "Archive").await, [(1, flagged())]);
 }
 
@@ -487,34 +564,60 @@ async fn refused_action_is_dropped_and_reported() {
     deliver(&server, "INBOX", [1]);
     let mut store = open().store;
     sync(&server, &mut store).await;
-    let nowhere = Action::Move {
-        messages: inbox_messages(&[1]),
-        to: "Nope".into(),
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
+    server.fail_next("move_messages", refusal());
+    let replayed = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    let expected = Replay {
+        refused: vec![(archive(&[1]), refusal())],
+        stopped: None,
     };
-    store.queue(ACCOUNT, &nowhere).unwrap();
-    let refused = replay(&mut session(&server).await, &mut store, ACCOUNT)
-        .await
-        .unwrap();
-    assert!(matches!(&refused[..], [(action, Error::NotFound(_))] if *action == nowhere));
-    assert_eq!(store.next_action(ACCOUNT).unwrap(), None);
+    assert_eq!((replayed, store.next_action(ACCOUNT).unwrap()), (expected, None));
 }
 
 #[tokio::test]
-async fn message_of_a_refused_move_returns_on_the_next_sync() {
+async fn refusal_before_a_lost_connection_is_still_reported() {
     let server = server();
     deliver(&server, "INBOX", [1]);
     let mut store = open().store;
     sync(&server, &mut store).await;
-    let nowhere = Action::Move {
+    let draft = Action::AppendDraft { message: raw(9) };
+    let flag = Action::Flag {
         messages: inbox_messages(&[1]),
-        to: "Nope".into(),
+        mode: StoreMode::Add,
+        flags: flagged(),
     };
-    store.queue(ACCOUNT, &nowhere).unwrap();
-    replay(&mut session(&server).await, &mut store, ACCOUNT)
-        .await
-        .unwrap();
+    store.queue(ACCOUNT, &draft).unwrap();
+    store.queue(ACCOUNT, &flag).unwrap();
+    let over_quota = Error::Protocol("APPEND: NO [OVERQUOTA] mailbox full".into());
+    let reset = Error::Network("connection reset".into());
+    server.fail_next("append", over_quota.clone());
+    server.fail_next("store_flags", reset.clone());
+    let replayed = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    let expected = Replay {
+        refused: vec![(draft, over_quota)],
+        stopped: Some(reset),
+    };
+    let queued = store.next_action(ACCOUNT).unwrap().map(|(_, action)| action);
+    assert_eq!((replayed, queued), (expected, Some(flag)));
+}
+
+#[tokio::test]
+async fn message_of_a_refused_move_returns_with_its_body_on_the_next_sync() {
+    let server = server();
+    let (mut store, id) = inbox_with_a_stored_body(&server).await;
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
+    server.fail_next("move_messages", refusal());
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
     sync(&server, &mut store).await;
-    assert_eq!(uids(&store, "INBOX"), [1]);
+    let stored = store.message(id).unwrap().unwrap();
+    assert_eq!(
+        (
+            uids(&store, "INBOX"),
+            (stored.mailbox, stored.uid),
+            store.body(id).unwrap()
+        ),
+        (vec![1], (mailbox(&store, "INBOX"), Some(uid(1))), Some(raw(1)))
+    );
 }
 
 #[tokio::test]
@@ -550,18 +653,10 @@ async fn watcher_syncs_the_inbox_when_idle_reports_a_change() {
     let server = server();
     deliver(&server, "INBOX", [1]);
     let mut store = open().store;
-    let mut connects = 0;
+    let mut attempts = 0;
     let connect = || {
-        connects += 1;
-        let (server, first) = (server.clone(), connects == 1);
-        async move {
-            if !first {
-                return Err(Error::Auth("stop the test".into()));
-            }
-            let mut session = server.session();
-            session.login("ada", "secret").await?;
-            Ok(session)
-        }
+        attempts += 1;
+        connection(server.clone(), attempts, 1)
     };
     let mut watching = 0;
     let on_event = |event: SyncEvent| {
@@ -578,21 +673,71 @@ async fn watcher_syncs_the_inbox_when_idle_reports_a_change() {
 }
 
 #[tokio::test]
-async fn watcher_reconnects_after_a_dropped_connection() {
+async fn watcher_backoff_grows_until_idle_has_run() {
     let server = server();
     let mut store = open().store;
-    let mut connects = 0;
+    let mut attempts = 0;
     let connect = || {
-        connects += 1;
-        let (server, attempt) = (server.clone(), connects);
-        async move {
-            if attempt > 2 {
-                return Err(Error::Auth("stop the test".into()));
+        attempts += 1;
+        connection(server.clone(), attempts, 3)
+    };
+    let mut watching = 0;
+    let on_event = |event: SyncEvent| {
+        if event == SyncEvent::Watching {
+            watching += 1;
+            if watching != 3 {
+                server.fail_next("idle", Error::Network("connection reset".into()));
             }
-            let mut session = server.session();
-            session.login("ada", "secret").await?;
-            Ok(session)
         }
+    };
+    let mut pauses = Vec::new();
+    let sleep = |pause| {
+        pauses.push(pause);
+        ready(())
+    };
+    watch_inbox(connect, sleep, &mut store, ACCOUNT, on_event).await;
+    assert_eq!(pauses, [1, 2, 1].map(Duration::from_secs));
+}
+
+#[tokio::test]
+async fn watcher_polls_the_inbox_on_a_server_without_idle() {
+    let server = server();
+    server.without_idle();
+    deliver(&server, "INBOX", [1]);
+    let mut store = open().store;
+    let mut attempts = 0;
+    let connect = || {
+        attempts += 1;
+        connection(server.clone(), attempts, 1)
+    };
+    let mut pauses = Vec::new();
+    let sleep = |pause| {
+        pauses.push(pause);
+        match pauses.len() {
+            1 => deliver(&server, "INBOX", [2]),
+            2 => server.fail_next("select", Error::Network("connection reset".into())),
+            _ => {}
+        }
+        ready(())
+    };
+    watch_inbox(connect, sleep, &mut store, ACCOUNT, drop).await;
+    let poll = Duration::from_secs(5 * 60);
+    assert_eq!(
+        (pauses, uids(&store, "INBOX")),
+        (vec![poll, poll, Duration::from_secs(1)], vec![1, 2])
+    );
+}
+
+#[tokio::test]
+async fn watcher_keeps_watching_when_one_mailbox_fails() {
+    let server = server();
+    let broken = Error::Protocol("FETCH: 1 response could not be decoded".into());
+    server.break_mailbox("Archive", broken.clone());
+    let mut store = open().store;
+    let mut attempts = 0;
+    let connect = || {
+        attempts += 1;
+        connection(server.clone(), attempts, 1)
     };
     let mut events = Vec::new();
     let on_event = |event: SyncEvent| {
@@ -602,17 +747,87 @@ async fn watcher_reconnects_after_a_dropped_connection() {
         events.push(event);
     };
     watch_inbox(connect, |_| ready(()), &mut store, ACCOUNT, on_event).await;
-    let retrying = SyncEvent::Retrying {
-        after: Duration::from_secs(1),
-        error: Error::Network("connection reset".into()),
+    let failed = SyncEvent::Failed {
+        mailbox: "Archive".into(),
+        error: broken,
     };
+    assert_eq!(events[..2], [failed, SyncEvent::Watching]);
+}
+
+#[tokio::test]
+async fn watcher_replays_the_queue_once_back_online() {
+    let server = server();
+    deliver(&server, "INBOX", 1..=2);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    server.without_condstore();
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
+    let flag = Action::Flag {
+        messages: inbox_messages(&[2]),
+        mode: StoreMode::Add,
+        flags: flagged(),
+    };
+    store.queue(ACCOUNT, &flag).unwrap();
+    let mut attempts = 0;
+    let connect = || {
+        attempts += 1;
+        let (server, attempt) = (server.clone(), attempts);
+        async move {
+            match attempt {
+                1 => Err(Error::Network("connection refused".into())),
+                _ => connection(server, attempt, 2).await,
+            }
+        }
+    };
+    let mut progress = Vec::new();
+    let on_event = |event: SyncEvent| match event {
+        SyncEvent::Watching => server.fail_next("idle", Error::Network("connection reset".into())),
+        SyncEvent::Progress { mailbox, .. } => progress.push(mailbox),
+        _ => {}
+    };
+    watch_inbox(connect, |_| ready(()), &mut store, ACCOUNT, on_event).await;
     assert_eq!(
-        events,
-        [
-            SyncEvent::Watching,
-            retrying.clone(),
-            SyncEvent::Watching,
-            retrying
-        ]
+        (
+            on_server(&server, "INBOX").await,
+            progress,
+            uids(&store, "INBOX"),
+            uids(&store, "Archive"),
+            at(&store, "INBOX", 2).flags
+        ),
+        (
+            vec![(2, flagged())],
+            vec!["Archive".to_owned()],
+            vec![2],
+            vec![1],
+            flagged()
+        )
     );
+}
+
+#[tokio::test]
+async fn watcher_reports_refused_actions() {
+    let server = server();
+    deliver(&server, "INBOX", [1]);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
+    server.fail_next("move_messages", refusal());
+    let mut attempts = 0;
+    let connect = || {
+        attempts += 1;
+        connection(server.clone(), attempts, 1)
+    };
+    let mut events = Vec::new();
+    let on_event = |event: SyncEvent| {
+        if event == SyncEvent::Watching {
+            server.fail_next("idle", Error::Network("connection reset".into()));
+        }
+        events.push(event);
+    };
+    watch_inbox(connect, |_| ready(()), &mut store, ACCOUNT, on_event).await;
+    let refused = SyncEvent::Refused {
+        action: archive(&[1]),
+        error: refusal(),
+    };
+    assert_eq!(events.first(), Some(&refused));
 }

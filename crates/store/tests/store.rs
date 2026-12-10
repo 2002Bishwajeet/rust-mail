@@ -5,7 +5,7 @@ use std::sync::{Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use common::{account, address, mailbox, message, open};
+use common::{account, address, mailbox, message, open, summary};
 use engine::{AccountId, Address, Flags, Identity, MessageId, ModSeq, SyncState, ThreadId, Uid, UidValidity};
 use mail_store::{Error, Key, KeySource, Store};
 use tempfile::TempDir;
@@ -118,7 +118,10 @@ fn new_uid_validity_drops_the_old_copies() {
         .add_messages(fixture.inbox, &[replacement.clone()])
         .unwrap()[0];
     assert!(fixture.store.search("old", 10).unwrap().is_empty());
-    assert_eq!(fixture.store.message(new).unwrap().unwrap().summary, replacement);
+    assert_eq!(
+        summary(&fixture.store.message(new).unwrap().unwrap()),
+        replacement
+    );
 }
 
 #[test]
@@ -201,7 +204,7 @@ fn message_round_trips() {
         .unwrap();
     let stored = fixture.store.message(ids[0]).unwrap().unwrap();
     assert_eq!(
-        (stored.mailbox, stored.body_fetched, stored.summary),
+        (stored.mailbox, stored.body_fetched, summary(&stored)),
         (fixture.inbox, false, original)
     );
 }
@@ -302,7 +305,7 @@ fn data_survives_reopening() {
     let common::Fixture { dir, path, store, .. } = fixture;
     drop(store);
     let reopened = Store::open(&path, &common::key()).unwrap();
-    let subject = reopened.message(id).unwrap().unwrap().summary.envelope.subject;
+    let subject = reopened.message(id).unwrap().unwrap().envelope.subject;
     assert_eq!(subject.as_deref(), Some("Kept"));
     drop(dir);
 }
@@ -335,7 +338,7 @@ fn message_reports_its_first_stored_copy() {
     fixture.store.add_messages(archive, &[copy]).unwrap();
     let stored = fixture.store.message(id).unwrap().unwrap();
     assert_eq!(
-        (stored.mailbox, stored.summary),
+        (stored.mailbox, summary(&stored)),
         (fixture.inbox, message(1, "Hi"))
     );
 }
