@@ -61,7 +61,6 @@ fn main() {
     );
 }
 
-/// A `/proc/self/status` field in KiB.
 fn kib(field: &str) -> usize {
     let status = std::fs::read_to_string("/proc/self/status").expect("Linux /proc");
     status
