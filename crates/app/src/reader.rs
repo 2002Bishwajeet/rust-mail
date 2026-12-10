@@ -524,6 +524,7 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowOptions, point};
@@ -775,22 +776,38 @@ mod tests {
         );
     }
 
+    /// The selection changes while the first message's render waits on its image: the server
+    /// cancels the session the render was given, as showing the next message does.
     #[gpui_kit::test]
     async fn showing_another_message_cancels_the_renders_of_the_last(cx: &mut TestAppContext) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut messages = newsletters(1).into_iter();
+        let mut first = messages.next().unwrap();
+        first.html = Some(Arc::new(SanitizedHtml {
+            html: r#"<img src="remote:0" width="40" height="40">"#.to_owned(),
+            remote_resources: vec![format!("http://{}/slow.png", listener.local_addr().unwrap())],
+        }));
         let reader = cx.new(|_| Reader::new());
-        let first = reader.update(cx, |reader, cx| {
-            reader.show(messages.next(), cx);
+        let selection_changes = reader.update(cx, |reader, cx| {
+            reader.show(Some(first), cx);
+            reader.toggle_remote_content(cx);
+            reader.set_viewport(VIEWPORT, cx);
             reader.session.clone()
         });
+        std::thread::spawn(move || {
+            let held = listener.incoming().next();
+            selection_changes.cancel();
+            std::thread::sleep(Duration::from_secs(20));
+            drop(held);
+        });
+        let started = Instant::now();
+        cx.run_until_parked();
+        let first_shown = (shown(cx, &reader), started.elapsed() < Duration::from_secs(5));
         reader.update(cx, |reader, cx| reader.show(messages.next(), cx));
-        let html = SanitizedHtml {
-            html: "<p>Hello</p>".to_owned(),
-            remote_resources: Vec::new(),
-        };
+        cx.run_until_parked();
         assert_eq!(
-            mail_render::render(&html, 100., 1., Remote::Blocked, &first),
-            Ok(None)
+            (first_shown, shown(cx, &reader).map(|target| target.uid)),
+            ((None, true), Some(2))
         );
     }
 }

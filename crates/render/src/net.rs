@@ -1,6 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -8,8 +8,8 @@ use blitz_traits::net::{AbortSignal, Bytes, NetHandler, NetProvider, Request, Ur
 use image::{ColorType, ImageDecoder as _, ImageReader};
 
 const MAX_RESOURCE_BYTES: u64 = 10 * 1024 * 1024;
-/// Requests a message may make across all its renders. A stylesheet's `@import`s and fonts
-/// count too, so chains of them can't grow the queue without bound.
+/// Distinct URLs a message may request across all its renders. A stylesheet's `@import`s and
+/// fonts count too, so chains of them can't grow the queue without bound.
 const MAX_REQUESTS: usize = 64;
 /// Bytes a message may fetch across all its renders; they stay cached while it is shown.
 const MAX_FETCHED_BYTES: u64 = 16 << 20;
@@ -31,7 +31,7 @@ pub(crate) struct RemoteNet {
 /// What a message fetched, kept for its later renders, and what it may still fetch.
 pub(crate) struct Fetched {
     responses: Mutex<HashMap<String, Response>>,
-    requests_left: AtomicUsize,
+    requested: Mutex<HashSet<String>>,
     bytes_left: AtomicU64,
 }
 
@@ -61,7 +61,7 @@ impl Default for Fetched {
     fn default() -> Self {
         Self {
             responses: Mutex::default(),
-            requests_left: AtomicUsize::new(MAX_REQUESTS),
+            requested: Mutex::default(),
             bytes_left: AtomicU64::new(MAX_FETCHED_BYTES),
         }
     }
@@ -72,13 +72,11 @@ impl Fetched {
         self.responses.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether `url` may be fetched: it was fetched before, or the message has requests left.
+    /// Whether `url` may be fetched: it was requested before, or the message may request
+    /// another URL.
     fn take_request(&self, url: &str) -> bool {
-        self.responses().contains_key(url)
-            || self
-                .requests_left
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
-                .is_ok()
+        let mut requested = self.requested.lock().unwrap_or_else(PoisonError::into_inner);
+        requested.contains(url) || (requested.len() < MAX_REQUESTS && requested.insert(url.to_owned()))
     }
 }
 
@@ -245,6 +243,7 @@ mod tests {
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::net::TcpListener;
     use std::sync::Weak;
+    use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
     use blitz_traits::net::AbortController;
@@ -485,6 +484,24 @@ mod tests {
     fn a_message_makes_a_capped_number_of_requests() {
         let answers = answers(&GREEN_PNG, MAX_REQUESTS + 5);
         assert_eq!(answers.iter().filter(|&&fetched| fetched).count(), MAX_REQUESTS);
+    }
+
+    #[test]
+    fn urls_an_aborted_render_dropped_are_fetched_by_the_next() {
+        let (url, _) = image_server(&GREEN_PNG, Duration::from_millis(50));
+        let count = MAX_REQUESTS * 5 / 8;
+        let urls = remote_images(count, &url).remote_resources;
+        let fetched = Arc::<Fetched>::default();
+        let aborted_render = AbortController::default();
+        let first = RemoteNet::new(&urls, Arc::clone(&fetched), aborted_render.signal.clone());
+        fetch_all(&first, count, || Box::new(Answers(Arc::default())));
+        aborted_render.abort();
+        wait_until(|| first.in_flight() == 0);
+        let second = RemoteNet::new(&urls, fetched, AbortSignal::default());
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        fetch_all(&second, count, || Box::new(Answers(Arc::clone(&answers))));
+        wait_until(|| second.in_flight() == 0);
+        assert_eq!(*answers.lock().unwrap(), vec![true; count]);
     }
 
     #[test]

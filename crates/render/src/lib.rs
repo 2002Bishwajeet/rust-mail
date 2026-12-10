@@ -188,22 +188,7 @@ fn render_page(
             fetches.clone(),
         ))
     });
-    let mut doc = HtmlDocument::from_html(
-        &html.html,
-        DocumentConfig {
-            viewport: Some(Viewport::new(
-                width_px,
-                (VIEWPORT_HEIGHT * scale) as u32,
-                scale,
-                ColorScheme::Light,
-            )),
-            net_provider: net.clone().map(|net| net as _),
-            font_ctx: Some(FONTS.lock().unwrap_or_else(PoisonError::into_inner).clone()),
-            ua_stylesheets: vec![UserAgentStylesheet::default_sheet(), MAIL_SHEET.clone()],
-            ..Default::default()
-        },
-    );
-    doc.resolve_at_time_origin();
+    let mut doc = document(&html.html, width_px, scale, net.clone());
     if let Some(net) = net {
         let started = Instant::now();
         while (net.in_flight() > 0 || doc.has_pending_critical_resources())
@@ -230,13 +215,7 @@ fn render_page(
     let height = full_height.min(max_rows as f32 / scale);
     let height_px = ((height * scale).ceil() as u32).min(max_rows);
     let links = links(&doc);
-    let bands = (0..height_px)
-        .step_by(BAND_ROWS as usize)
-        .map(|top| {
-            (!session.cancelled())
-                .then(|| paint_band(&mut doc, scale, width_px, top, BAND_ROWS.min(height_px - top)))
-        })
-        .collect::<Option<_>>()?;
+    let bands = paint_bands(&mut doc, scale, width_px, height_px, || session.cancelled())?;
     Some(Page {
         width,
         height,
@@ -244,6 +223,42 @@ fn render_page(
         truncated,
         links,
     })
+}
+
+fn document(html: &str, width_px: u32, scale: f32, net: Option<Arc<net::RemoteNet>>) -> HtmlDocument {
+    let mut doc = HtmlDocument::from_html(
+        html,
+        DocumentConfig {
+            viewport: Some(Viewport::new(
+                width_px,
+                (VIEWPORT_HEIGHT * scale) as u32,
+                scale,
+                ColorScheme::Light,
+            )),
+            net_provider: net.map(|net| net as _),
+            font_ctx: Some(FONTS.lock().unwrap_or_else(PoisonError::into_inner).clone()),
+            ua_stylesheets: vec![UserAgentStylesheet::default_sheet(), MAIL_SHEET.clone()],
+            ..Default::default()
+        },
+    );
+    doc.resolve_at_time_origin();
+    doc
+}
+
+/// Paints `height_px` rows band by band, or `None` once `cancelled` says so before a band.
+fn paint_bands(
+    doc: &mut HtmlDocument,
+    scale: f32,
+    width_px: u32,
+    height_px: u32,
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<Band>> {
+    (0..height_px)
+        .step_by(BAND_ROWS as usize)
+        .map(|top| {
+            (!cancelled()).then(|| paint_band(doc, scale, width_px, top, BAND_ROWS.min(height_px - top)))
+        })
+        .collect()
 }
 
 fn paint_band(doc: &mut HtmlDocument, scale: f32, width: u32, top: u32, rows: u32) -> Band {
@@ -576,6 +591,18 @@ mod tests {
             remote_resources: Vec::new(),
         };
         assert_eq!(render(&html, 100., 1., Remote::Blocked, &session), Ok(None));
+    }
+
+    #[test]
+    fn cancelling_stops_painting_before_the_next_band() {
+        let mut doc = document(r#"<div style="height:20000px"></div>"#, 100, 1., None);
+        let checks = std::cell::Cell::new(0);
+        let cancelled_after_two_bands = || {
+            checks.set(checks.get() + 1);
+            checks.get() > 2
+        };
+        let bands = paint_bands(&mut doc, 1., 100, 20_000, cancelled_after_two_bands);
+        assert_eq!((bands, checks.get()), (None, 3));
     }
 
     #[test]
