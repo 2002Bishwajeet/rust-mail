@@ -124,7 +124,7 @@ impl Outbox {
 
     /// Sends the queue in order, skipping deferred messages, then appends each sent message to
     /// Sent. Stops sending when the server can't be reached; Sent copies that fail for that
-    /// reason stay queued. Messages given up on go to [`Outbox::take_rejected`]. An error, such
+    /// reason, or because the IMAP server is busy, stay queued. Messages given up on go to [`Outbox::take_rejected`]. An error, such
     /// as a refused login, stops the flush and leaves the rest queued.
     pub async fn flush(&mut self, imap: &mut impl ImapSession, smtp: &mut impl Transport) -> Result<()> {
         let mut i = 0;
@@ -182,7 +182,7 @@ async fn attempt(
     }
     match copy_to_sent(imap, &entry.message.message).await {
         Ok(()) => Step::Done,
-        Err(Error::Network(_)) => Step::Keep,
+        Err(Error::Network(_) | Error::Busy { .. } | Error::TooManyConnections(_)) => Step::Keep,
         Err(error) => Step::GiveUp(error),
     }
 }
@@ -532,6 +532,31 @@ mod tests {
             (smtp.sent.len(), outbox.len(), sent_folder(&server).await),
             (1, 0, vec![message("a").message])
         );
+    }
+
+    #[tokio::test]
+    async fn sent_copy_turned_away_by_a_busy_server_stays_queued() {
+        let busy = [
+            Error::TooManyConnections("* BYE Too many simultaneous connections".into()),
+            Error::Busy {
+                reason: "NO [ALERT] Account exceeded command or bandwidth limits.".into(),
+                wait: None,
+            },
+        ];
+        for error in busy {
+            let server = server();
+            let mut imap = session(&server).await;
+            let mut outbox = Outbox::new(false);
+            server.fail_next("append", error);
+            let delivery = outbox
+                .send(&mut imap, &mut FakeSmtp::default(), message("a"))
+                .await
+                .unwrap();
+            assert_eq!(
+                (delivery, outbox.len(), outbox.take_rejected()),
+                (Delivery::Sent, 1, vec![])
+            );
+        }
     }
 
     #[tokio::test]

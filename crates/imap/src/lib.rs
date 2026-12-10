@@ -572,11 +572,14 @@ fn select_error(err: ImapClientError, mailbox: &str) -> Error {
     }
 }
 
-/// A server reply asking us to come back later. After sign-in, `LIMIT` names a hard limit such
-/// as flags per message, not a busy server (RFC 5530 §3), so it stays the refusal of one command.
+/// A server reply asking the whole account to come back later. After sign-in, `LIMIT`,
+/// `UNAVAILABLE` and `INUSE` answer for one mailbox or message, such as a mailbox whose store is
+/// offline or a hard limit on flags (RFC 5530 §3), so they stay the refusal of that command.
 fn busy(err: &ImapClientError) -> Option<Error> {
+    const ONE_COMMAND: [&str; 3] = ["LIMIT", "UNAVAILABLE", "INUSE"];
     let replied = err.status().is_some() || err.is_connection_lost();
-    if !replied || code(err).as_deref() == Some("LIMIT") {
+    let one_command = code(err).is_some_and(|code| ONE_COMMAND.iter().any(|c| code.eq_ignore_ascii_case(c)));
+    if !replied || one_command {
         return None;
     }
     engine::server_busy(&described(err))
@@ -805,12 +808,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn select_refused_as_unavailable_asks_to_come_back_later() {
-        let mut session = scripted(&["TAG NO [UNAVAILABLE] backend offline\r\n"]).await;
-        let result = session.select("INBOX").await;
+    async fn select_refused_as_unavailable_skips_only_that_mailbox() {
+        let replies = ["TAG NO [UNAVAILABLE] Mailbox store offline\r\n", SELECTED];
+        let mut session = scripted(&replies).await;
+        let offline = session.select("Shared/Team").await;
+        let inbox = session.select("INBOX").await;
+        assert!(
+            matches!(offline, Err(Error::NotFound(_))) && inbox.is_ok(),
+            "{offline:?} {inbox:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn select_throttled_by_gmail_asks_to_come_back_later() {
+        let reply = "TAG NO [ALERT] Account exceeded command or bandwidth limits. (Failure)\r\n";
+        let result = scripted(&[reply]).await.select("INBOX").await;
         assert!(
             matches!(result, Err(Error::Busy { wait: None, .. })),
             "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn actions_refused_as_in_use_or_unavailable_are_refusals_not_a_busy_server() {
+        let mut session = scripted(&[
+            SELECTED,
+            "TAG NO [INUSE] Mailbox in use\r\n",
+            "TAG NO [UNAVAILABLE] Mailbox store offline\r\n",
+            "TAG NO [INUSE] Mailbox in use\r\n",
+        ])
+        .await;
+        session.select("INBOX").await.unwrap();
+        let seen = Flags {
+            seen: true,
+            ..Flags::default()
+        };
+        let store = session.store_flags(&[uid(1)], StoreMode::Add, &seen).await;
+        let moved = session.move_messages(&[uid(1)], "Archive").await;
+        let appended = session
+            .append("Sent", b"Subject: a\r\n\r\nb\r\n", &Flags::default())
+            .await;
+        assert!(
+            matches!(store, Err(Error::Protocol(_)))
+                && matches!(moved, Err(Error::Protocol(_)))
+                && matches!(appended, Err(Error::NotFound(_))),
+            "{store:?} {moved:?} {appended:?}"
         );
     }
 

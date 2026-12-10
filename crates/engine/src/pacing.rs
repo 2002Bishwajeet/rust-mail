@@ -69,7 +69,8 @@ impl Backoff {
 
 impl Pacing {
     /// Records that talking to the server failed with `error` at `now`, and returns how long
-    /// the account must now wait.
+    /// the account must now wait: never less than what is left of a pause the server asked for
+    /// or of the pause after a refused password.
     pub fn failed(&mut self, error: &Error, now: Instant) -> Duration {
         let (class, backoff) = match error {
             Error::Auth(_) => (Class::Auth, AUTH),
@@ -83,30 +84,38 @@ impl Pacing {
             _ => spread(backoff.after(failures), 0.25),
         };
         self.needs_password |= class == Class::Auth;
-        self.hold = Some(Hold {
-            until: now + pause,
-            class,
-        });
-        pause
+        let hold = match self.hold {
+            Some(held) if held.class != Class::Network && held.until > now + pause => held,
+            _ => Hold {
+                until: now + pause,
+                class,
+            },
+        };
+        self.hold = Some(hold);
+        hold.until - now
     }
 
-    /// Records that the server accepted the password: the password prompt goes and refusals
-    /// start over.
+    /// Records that the server accepted the password: the password prompt and the pause after a
+    /// refusal go, and refusals start over.
     pub fn signed_in(&mut self) {
         self.failures[Class::Auth as usize] = 0;
         self.needs_password = false;
+        self.hold = self.hold.filter(|hold| hold.class != Class::Auth);
     }
 
-    /// Records that the server was reached and served a request: pauses start over.
+    /// Records that the server was reached and served a request: pauses start over, but a wait
+    /// the server asked for still runs out.
     pub fn succeeded(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            hold: self.hold.filter(|hold| hold.class == Class::Busy),
+            ..Self::default()
+        };
     }
 
     /// Records that the user entered a new password: the next sign-in may go at once, unless
     /// the server asked to be left alone.
     pub fn password_changed(&mut self) {
         self.signed_in();
-        self.hold = self.hold.filter(|hold| hold.class != Class::Auth);
     }
 
     /// How long a `check` must still wait at `now`; `None` when it may talk to the server.
@@ -198,10 +207,21 @@ mod tests {
         Error::TooManyConnections("NO too many connections".into())
     }
 
+    /// The pause after each of `errors`, each failing once the pause before it is over.
+    fn in_turn(pacing: &mut Pacing, errors: &[Error]) -> Vec<Duration> {
+        let mut now = Instant::now();
+        errors
+            .iter()
+            .map(|error| {
+                let pause = pacing.failed(error, now);
+                now += pause;
+                pause
+            })
+            .collect()
+    }
+
     fn pauses(error: &Error, failures: usize) -> Vec<Duration> {
-        let mut pacing = Pacing::default();
-        let now = Instant::now();
-        (0..failures).map(|_| pacing.failed(error, now)).collect()
+        in_turn(&mut Pacing::default(), &vec![error.clone(); failures])
     }
 
     /// Each pause lies between its base and a `spread` more, as jitter allows.
@@ -287,9 +307,7 @@ mod tests {
 
     #[test]
     fn a_failure_of_another_kind_does_not_reset_a_backoff() {
-        let mut pacing = Pacing::default();
-        let now = Instant::now();
-        let pauses = [auth(), network(), auth()].map(|error| pacing.failed(&error, now));
+        let pauses = in_turn(&mut Pacing::default(), &[auth(), network(), auth()]);
         assert!(
             within(&pauses, &[5 * MINUTE, SECOND, 10 * MINUTE], 0.25),
             "{pauses:?}"
@@ -298,10 +316,8 @@ mod tests {
 
     #[test]
     fn a_busy_server_that_also_drops_connections_still_backs_off() {
-        let mut pacing = Pacing::default();
-        let now = Instant::now();
-        let pauses = [busy(None), network(), busy(None), network(), busy(None)]
-            .map(|error| pacing.failed(&error, now));
+        let errors = [busy(None), network(), busy(None), network(), busy(None)];
+        let pauses = in_turn(&mut Pacing::default(), &errors);
         let bases = [MINUTE, SECOND, 2 * MINUTE, 2 * SECOND, 4 * MINUTE];
         assert!(within(&pauses, &bases, 0.25), "{pauses:?}");
     }
@@ -336,9 +352,45 @@ mod tests {
     fn a_manual_check_skips_a_network_backoff() {
         let mut pacing = Pacing::default();
         let now = Instant::now();
-        pacing.failed(&busy(None), now);
         pacing.failed(&network(), now);
         assert_eq!(pacing.wait(now, Check::Manual), None);
+    }
+
+    #[test]
+    fn a_network_failure_during_a_named_wait_does_not_cut_it_short() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        let pause = pacing.failed(&busy(Some(30 * MINUTE)), now);
+        let after = pacing.failed(&network(), now + MINUTE);
+        let waits = [Check::Manual, Check::Background].map(|check| pacing.wait(now + MINUTE, check));
+        assert_eq!((after, waits), (pause - MINUTE, [Some(pause - MINUTE); 2]));
+    }
+
+    #[test]
+    fn a_network_failure_during_a_password_pause_does_not_cut_it_short() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        let pause = pacing.failed(&auth(), now);
+        pacing.failed(&network(), now);
+        assert_eq!(pacing.wait(now, Check::Manual), Some(pause));
+    }
+
+    #[test]
+    fn a_network_failure_after_a_named_wait_backs_off_as_usual() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        let pause = pacing.failed(&busy(Some(MINUTE)), now);
+        let after = pacing.failed(&network(), now + pause);
+        assert!(within(&[after], &[SECOND], 0.25), "{after:?}");
+    }
+
+    #[test]
+    fn a_success_elsewhere_does_not_cut_a_named_wait_short() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        let pause = pacing.failed(&busy(Some(30 * MINUTE)), now);
+        pacing.succeeded();
+        assert_eq!(pacing.wait(now, Check::Manual), Some(pause));
     }
 
     #[test]
@@ -389,6 +441,16 @@ mod tests {
         let prompt = pacing.needs_password();
         let pause = pacing.failed(&auth(), now);
         assert!(!prompt && within(&[pause], &[5 * MINUTE], 0.25), "{pause:?}");
+    }
+
+    #[test]
+    fn signing_in_ends_the_pause_after_a_refused_password() {
+        let mut pacing = Pacing::default();
+        let now = Instant::now();
+        pacing.failed(&auth(), now);
+        pacing.signed_in();
+        let pause = pacing.failed(&network(), now);
+        assert!(within(&[pause], &[SECOND], 0.25), "{pause:?}");
     }
 
     #[test]
