@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
     AccountId, Action, Address, FlagUpdate, Mailbox, MailboxId, MailboxRole, MessageId, MessageSummary,
-    Result, SavedDraft, Uid, sync::LocalStore,
+    Result, SavedDraft, Uid, UidValidity, sync::LocalStore,
 };
 
 /// More new messages than this for one account raise one summary instead of one each.
@@ -190,7 +190,7 @@ impl Notifier {
 
     /// Reads what [`Notifier::save`] wrote, skipping anything malformed, and returns the alerts
     /// for mail that was queued but never shown: one summary per account, as its sender and
-    /// subject were not saved.
+    /// subject were not saved. Under do not disturb that mail is dropped and raises nothing.
     pub fn load(text: &str) -> (Notifier, Vec<Alert>) {
         let mut notifier = Notifier::default();
         let mut lines = text.lines();
@@ -209,6 +209,9 @@ impl Notifier {
                     unshown.push(queued.key);
                 }
             }
+        }
+        if notifier.quiet {
+            unshown.clear();
         }
         let mut accounts: Vec<AccountId> = unshown.iter().map(|k| k.account).collect();
         accounts.sort_unstable();
@@ -299,10 +302,21 @@ fn parse_queued(line: &str) -> Option<Queued> {
 
 /// A [`LocalStore`] that tells `on_change` what sync changed in each account's Inbox: new mail,
 /// and mail read, moved or deleted on any device.
+///
+/// Mail is new when its UID is at or past the UIDNEXT of the Inbox's last complete sync. The
+/// first sync and a sync after a UIDVALIDITY change report none, and each sync of an Inbox
+/// reports its new mail once, when the sync completes.
 pub struct InboxChanges<S, F> {
     store: S,
     on_change: F,
-    inboxes: RefCell<HashMap<MailboxId, AccountId>>,
+    inboxes: RefCell<HashMap<MailboxId, Inbox>>,
+}
+
+struct Inbox {
+    account: AccountId,
+    name: String,
+    synced: Option<(UidValidity, Uid)>,
+    arrived: Vec<NewMail>,
 }
 
 impl<S: LocalStore, F: FnMut(InboxChange)> InboxChanges<S, F> {
@@ -315,19 +329,48 @@ impl<S: LocalStore, F: FnMut(InboxChange)> InboxChanges<S, F> {
     }
 
     fn note(&self, account: AccountId, id: MailboxId, mailbox: &Mailbox) {
-        if mailbox.role == Some(MailboxRole::Inbox) {
-            self.inboxes.borrow_mut().insert(id, account);
+        if mailbox.role != Some(MailboxRole::Inbox) {
+            return;
+        }
+        let mut inboxes = self.inboxes.borrow_mut();
+        let inbox = inboxes.entry(id).or_insert_with(|| Inbox {
+            account,
+            name: mailbox.name.clone(),
+            synced: None,
+            arrived: Vec::new(),
+        });
+        if let Some(sync) = mailbox.sync {
+            if inbox.synced.is_some_and(|(v, _)| v != sync.uid_validity) {
+                inbox.arrived.clear();
+            }
+            inbox.synced = Some((sync.uid_validity, sync.uid_next));
         }
     }
 
-    fn inbox_account(&self, mailbox: MailboxId) -> Option<AccountId> {
-        self.inboxes.borrow().get(&mailbox).copied()
+    /// The Inbox that saving `mailbox` renumbers, dropping its stored messages.
+    fn renumbered(&self, account: AccountId, mailbox: &Mailbox) -> Option<MailboxId> {
+        let uid_validity = mailbox.sync?.uid_validity;
+        self.inboxes
+            .borrow()
+            .iter()
+            .find(|(_, inbox)| inbox.account == account && inbox.name == mailbox.name)
+            .filter(|(_, inbox)| inbox.synced.is_some_and(|(v, _)| v != uid_validity))
+            .map(|(&id, _)| id)
     }
 
     fn report_gone(&mut self, mailbox: MailboxId, uids: impl IntoIterator<Item = Uid>) {
-        let Some(account) = self.inbox_account(mailbox) else {
+        let Some(account) = self.inboxes.borrow().get(&mailbox).map(|i| i.account) else {
             return;
         };
+        self.report_gone_from(account, mailbox, uids);
+    }
+
+    fn report_gone_from(
+        &mut self,
+        account: AccountId,
+        mailbox: MailboxId,
+        uids: impl IntoIterator<Item = Uid>,
+    ) {
         let gone: Vec<MailKey> = uids
             .into_iter()
             .map(|uid| MailKey {
@@ -352,14 +395,34 @@ impl<S: LocalStore, F: FnMut(InboxChange)> LocalStore for InboxChanges<S, F> {
     }
 
     fn save_mailbox(&mut self, account: AccountId, mailbox: &Mailbox) -> Result<MailboxId> {
+        let dropped = match self.renumbered(account, mailbox) {
+            Some(id) => self.store.known_uids(id)?,
+            None => Vec::new(),
+        };
         let id = self.store.save_mailbox(account, mailbox)?;
         self.note(account, id, mailbox);
+        self.report_gone(id, dropped);
+        let arrived = match self.inboxes.borrow_mut().get_mut(&id) {
+            Some(inbox) if mailbox.sync.is_some() => std::mem::take(&mut inbox.arrived),
+            _ => Vec::new(),
+        };
+        if !arrived.is_empty() {
+            (self.on_change)(InboxChange::Arrived(arrived));
+        }
         Ok(id)
     }
 
     fn remove_mailbox(&mut self, mailbox: MailboxId) -> Result<()> {
-        self.inboxes.borrow_mut().remove(&mailbox);
-        self.store.remove_mailbox(mailbox)
+        let removed = self.inboxes.borrow_mut().remove(&mailbox);
+        let dropped = match removed {
+            Some(_) => self.store.known_uids(mailbox)?,
+            None => Vec::new(),
+        };
+        self.store.remove_mailbox(mailbox)?;
+        if let Some(inbox) = removed {
+            self.report_gone_from(inbox.account, mailbox, dropped);
+        }
+        Ok(())
     }
 
     fn known_uids(&self, mailbox: MailboxId) -> Result<Vec<Uid>> {
@@ -368,12 +431,17 @@ impl<S: LocalStore, F: FnMut(InboxChange)> LocalStore for InboxChanges<S, F> {
 
     fn add_messages(&mut self, mailbox: MailboxId, messages: &[MessageSummary]) -> Result<()> {
         self.store.add_messages(mailbox, messages)?;
-        let Some(account) = self.inbox_account(mailbox) else {
+        let mut inboxes = self.inboxes.borrow_mut();
+        let Some(inbox) = inboxes.get_mut(&mailbox) else {
             return Ok(());
         };
-        let arrived = messages
-            .iter()
-            .map(|m| NewMail {
+        let Some((_, uid_next)) = inbox.synced else {
+            return Ok(());
+        };
+        let account = inbox.account;
+        inbox
+            .arrived
+            .extend(messages.iter().filter(|m| m.uid >= uid_next).map(|m| NewMail {
                 key: MailKey {
                     account,
                     mailbox,
@@ -382,9 +450,7 @@ impl<S: LocalStore, F: FnMut(InboxChange)> LocalStore for InboxChanges<S, F> {
                 from: m.envelope.from.first().cloned(),
                 subject: m.envelope.subject.clone(),
                 seen: m.flags.seen,
-            })
-            .collect();
-        (self.on_change)(InboxChange::Arrived(arrived));
+            }));
         Ok(())
     }
 
@@ -693,33 +759,69 @@ mod tests {
         assert_eq!(notifier.withdraw(&[key(ADA, 1)]), []);
     }
 
-    /// Holds only an Inbox, and stores nothing in it, so sync fetches every message each time.
-    #[derive(Default)]
-    struct Forgetful;
+    #[test]
+    fn unshown_mail_saved_under_do_not_disturb_recovers_nothing() {
+        let mut notifier = Notifier::default();
+        notifier.arrived(&batch(ADA, 1..=2), None);
+        notifier.quiet = true;
+        assert_eq!(Notifier::load(&notifier.save()).1, []);
+    }
 
-    impl LocalStore for Forgetful {
+    /// Mailboxes with their sync state and the UIDs stored in them.
+    #[derive(Default)]
+    struct Memory {
+        mailboxes: Vec<(Mailbox, Vec<Uid>)>,
+    }
+
+    fn id(index: usize) -> MailboxId {
+        MailboxId(INBOX.0 + index as u64)
+    }
+
+    fn uids(mailbox: &mut Memory, id: MailboxId) -> &mut Vec<Uid> {
+        &mut mailbox.mailboxes[(id.0 - INBOX.0) as usize].1
+    }
+
+    impl LocalStore for Memory {
         fn mailboxes(&self, _: AccountId) -> Result<Vec<(MailboxId, Mailbox)>> {
-            Ok(vec![(INBOX, inbox())])
+            Ok(self
+                .mailboxes
+                .iter()
+                .enumerate()
+                .map(|(index, (mailbox, _))| (id(index), mailbox.clone()))
+                .collect())
         }
         fn save_mailbox(&mut self, _: AccountId, mailbox: &Mailbox) -> Result<MailboxId> {
-            Ok(match mailbox.role {
-                Some(MailboxRole::Inbox) => INBOX,
-                _ => MailboxId(INBOX.0 + 1),
-            })
+            let Some(index) = self.mailboxes.iter().position(|(m, _)| m.name == mailbox.name) else {
+                self.mailboxes.push((mailbox.clone(), Vec::new()));
+                return Ok(id(self.mailboxes.len() - 1));
+            };
+            let (stored, uids) = &mut self.mailboxes[index];
+            if let Some(sync) = mailbox.sync {
+                if stored.sync.is_some_and(|s| s.uid_validity != sync.uid_validity) {
+                    uids.clear();
+                }
+                stored.sync = Some(sync);
+            }
+            Ok(id(index))
         }
-        fn remove_mailbox(&mut self, _: MailboxId) -> Result<()> {
+        fn remove_mailbox(&mut self, mailbox: MailboxId) -> Result<()> {
+            uids(self, mailbox).clear();
             Ok(())
         }
-        fn known_uids(&self, _: MailboxId) -> Result<Vec<Uid>> {
-            Ok(Vec::new())
+        fn known_uids(&self, mailbox: MailboxId) -> Result<Vec<Uid>> {
+            Ok(self.mailboxes[(mailbox.0 - INBOX.0) as usize].1.clone())
         }
-        fn add_messages(&mut self, _: MailboxId, _: &[MessageSummary]) -> Result<()> {
+        fn add_messages(&mut self, mailbox: MailboxId, messages: &[MessageSummary]) -> Result<()> {
+            let uids = uids(self, mailbox);
+            uids.extend(messages.iter().map(|m| m.uid));
+            uids.sort_unstable();
             Ok(())
         }
         fn update_flags(&mut self, _: MailboxId, _: &[FlagUpdate]) -> Result<()> {
             Ok(())
         }
-        fn remove_messages(&mut self, _: MailboxId, _: &[Uid]) -> Result<()> {
+        fn remove_messages(&mut self, mailbox: MailboxId, gone: &[Uid]) -> Result<()> {
+            uids(self, mailbox).retain(|uid| !gone.contains(uid));
             Ok(())
         }
         fn settle_moves(&mut self, _: MailboxId) -> Result<()> {
@@ -770,44 +872,117 @@ mod tests {
     }
 
     fn changes_after(
-        change: impl FnOnce(&mut InboxChanges<Forgetful, &mut dyn FnMut(InboxChange)>),
+        change: impl FnOnce(&mut InboxChanges<Memory, &mut dyn FnMut(InboxChange)>),
     ) -> Vec<InboxChange> {
         let mut changes = Vec::new();
         let mut record = |c| changes.push(c);
-        let mut store = InboxChanges::new(Forgetful, &mut record as &mut dyn FnMut(InboxChange));
+        let inbox_holding = |uids: Vec<Uid>| Memory {
+            mailboxes: vec![(inbox(), uids)],
+        };
+        let three = (1..=3).filter_map(Uid::new).collect();
+        let mut store = InboxChanges::new(inbox_holding(three), &mut record as &mut dyn FnMut(InboxChange));
         store.mailboxes(ADA).unwrap();
         change(&mut store);
         drop(store);
         changes
     }
 
-    #[tokio::test]
-    async fn new_inbox_mail_from_sync_is_reported() {
-        let server = FakeServer::new("ada", "secret");
-        server
-            .deliver(
-                "INBOX",
-                b"From: Grace <grace@example.org>\r\nSubject: Lunch?\r\n\r\nHi\r\n",
-            )
-            .unwrap();
+    const LUNCH: &[u8] = b"From: Grace <grace@example.org>\r\nSubject: Lunch?\r\n\r\nHi\r\n";
+
+    /// Syncs `server` into `store` and returns what the Inbox reported.
+    async fn sync(server: &FakeServer, store: &mut Memory) -> Vec<InboxChange> {
         let mut imap = server.session();
         imap.login("ada", "secret").await.unwrap();
         let mut changes = Vec::new();
-        let mut store = InboxChanges::new(Forgetful, |c| changes.push(c));
-        sync_account(&mut imap, &mut store, ADA, drop).await.unwrap();
-        drop(store);
+        let mut inbox = InboxChanges::new(std::mem::take(store), |c| changes.push(c));
+        sync_account(&mut imap, &mut inbox, ADA, drop).await.unwrap();
+        *store = inbox.store;
+        changes
+    }
+
+    fn arrived(changes: &[InboxChange]) -> Vec<Vec<Uid>> {
+        changes
+            .iter()
+            .filter_map(|change| match change {
+                InboxChange::Arrived(mail) => Some(mail.iter().map(|m| m.key.uid).collect()),
+                InboxChange::Gone(_) => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_first_sync_reports_no_new_mail() {
+        let server = FakeServer::new("ada", "secret");
+        server.deliver("INBOX", LUNCH).unwrap();
+        assert_eq!(sync(&server, &mut Memory::default()).await, []);
+    }
+
+    #[tokio::test]
+    async fn new_inbox_mail_from_sync_is_reported() {
+        let server = FakeServer::new("ada", "secret");
+        let mut store = Memory::default();
+        sync(&server, &mut store).await;
+        server.deliver("INBOX", LUNCH).unwrap();
         let grace = Address {
             name: Some("Grace".into()),
             email: "grace@example.org".into(),
         };
         assert_eq!(
-            changes,
+            sync(&server, &mut store).await,
             [InboxChange::Arrived(vec![NewMail {
                 key: key(ADA, 1),
                 from: Some(grace),
                 subject: Some("Lunch?".into()),
                 seen: false,
             }])]
+        );
+    }
+
+    #[tokio::test]
+    async fn new_mail_fetched_in_several_chunks_is_reported_once() {
+        let server = FakeServer::new("ada", "secret");
+        let mut store = Memory::default();
+        sync(&server, &mut store).await;
+        for _ in 0..250 {
+            server.deliver("INBOX", LUNCH).unwrap();
+        }
+        let changes = sync(&server, &mut store).await;
+        let reported = arrived(&changes);
+        assert_eq!(reported.iter().map(Vec::len).collect::<Vec<_>>(), [250]);
+        let mut notifier = Notifier::default();
+        let InboxChange::Arrived(mail) = &changes[0] else {
+            unreachable!()
+        };
+        assert_eq!(
+            kinds(&notifier.arrived(mail, None)),
+            [AlertKind::Summary {
+                account: ADA,
+                count: 250
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_uidvalidity_reports_no_new_mail_and_withdraws_the_old() {
+        let server = FakeServer::new("ada", "secret");
+        let mut store = Memory::default();
+        sync(&server, &mut store).await;
+        server.deliver("INBOX", LUNCH).unwrap();
+        sync(&server, &mut store).await;
+        server.deliver("INBOX", LUNCH).unwrap();
+        server.change_uid_validity("INBOX").unwrap();
+        assert_eq!(
+            sync(&server, &mut store).await,
+            [InboxChange::Gone(vec![key(ADA, 1)])]
+        );
+    }
+
+    #[test]
+    fn removing_the_inbox_reports_its_mail_gone() {
+        let changes = changes_after(|store| store.remove_mailbox(INBOX).unwrap());
+        assert_eq!(
+            changes,
+            [InboxChange::Gone(vec![key(ADA, 1), key(ADA, 2), key(ADA, 3)])]
         );
     }
 

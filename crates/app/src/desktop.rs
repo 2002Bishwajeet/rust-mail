@@ -6,7 +6,7 @@
 mod linux;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use engine::{Alert, AlertId, AlertKind, InboxChange, MailKey, MailboxId, Notifier};
 use gpui_kit::{App, AppContext as _, Global};
@@ -14,6 +14,8 @@ use gpui_kit::{App, AppContext as _, Global};
 /// More notifications than this on screen close the oldest: each one holds a D-Bus connection.
 const MAX_SHOWN: usize = 5;
 const STATE_FILE: &str = "rust-mail/notifications";
+/// The line the state file carries when closing the window quits the app.
+const QUIT_ON_CLOSE: &str = "keep-running 0";
 
 /// What the tray and the notifications ask of the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +35,8 @@ struct Desktop {
     keep_running: bool,
     viewing: Option<MailboxId>,
     unread: usize,
-    state_file: Option<PathBuf>,
+    /// Hands the state file's text to the thread that writes it.
+    saves: Option<async_channel::Sender<String>>,
     shown: BTreeMap<AlertId, u32>,
     requests: async_channel::Sender<Request>,
     #[cfg(target_os = "linux")]
@@ -50,14 +53,14 @@ pub fn start(cx: &mut App) {
         .as_ref()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .unwrap_or_default();
-    let (notifier, recovered) = Notifier::load(&saved);
+    let (notifier, recovered, keep_running) = load(&saved);
     let (requests, received) = async_channel::unbounded();
     cx.set_global(Desktop {
         notifier,
-        keep_running: true,
+        keep_running,
         viewing: None,
         unread: 0,
-        state_file,
+        saves: state_file.map(|path| spawn_writer(path, cx)),
         shown: BTreeMap::new(),
         requests: requests.clone(),
         #[cfg(target_os = "linux")]
@@ -75,7 +78,8 @@ pub fn start(cx: &mut App) {
 }
 
 /// Reports what sync changed in an Inbox: new mail notifies, and mail read, moved or deleted
-/// anywhere withdraws its notification. Feed it from [`engine::InboxChanges`].
+/// anywhere withdraws its notification. Feed it from [`engine::InboxChanges`] once the app
+/// syncs (#13); until then only `--demo-mail`, in debug builds, calls it.
 pub fn mail_changed(change: InboxChange, cx: &mut App) {
     let Some(desktop) = cx.try_global::<Desktop>() else {
         return;
@@ -142,6 +146,7 @@ fn handle(request: Request, cx: &mut App) {
         }
         Request::SetKeepRunning(keep_running) => {
             cx.global_mut::<Desktop>().keep_running = keep_running;
+            save(cx);
             update_tray(cx);
         }
         Request::Shown(alert, id) => {
@@ -222,16 +227,53 @@ fn update_tray(cx: &mut App) {
 
 fn save(cx: &App) {
     let desktop = cx.global::<Desktop>();
-    let Some(path) = &desktop.state_file else {
-        return;
-    };
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(path, desktop.notifier.save()));
-    if let Err(error) = written {
-        log::warn!("can't save the notification queue to {}: {error}", path.display());
+    if let Some(saves) = &desktop.saves {
+        let _ = saves.try_send(state(&desktop.notifier, desktop.keep_running));
     }
+}
+
+fn state(notifier: &Notifier, keep_running: bool) -> String {
+    let mut text = notifier.save();
+    if !keep_running {
+        text += QUIT_ON_CLOSE;
+        text.push('\n');
+    }
+    text
+}
+
+/// Reads what [`state`] wrote. The notifier skips the keep-running line as one it doesn't know.
+fn load(text: &str) -> (Notifier, Vec<Alert>, bool) {
+    let (notifier, recovered) = Notifier::load(text);
+    let keep_running = !text.lines().any(|line| line == QUIT_ON_CLOSE);
+    (notifier, recovered, keep_running)
+}
+
+/// Writes each state sent to it to `path`, off the UI thread and in order; a state that a newer
+/// one overtook before its turn is skipped.
+fn spawn_writer(path: PathBuf, cx: &App) -> async_channel::Sender<String> {
+    let (saves, received) = async_channel::unbounded::<String>();
+    cx.background_spawn(async move {
+        while let Ok(mut text) = received.recv().await {
+            while let Ok(newer) = received.try_recv() {
+                text = newer;
+            }
+            if let Err(error) = write_replacing(&path, &text) {
+                log::warn!("can't save the notification queue to {}: {error}", path.display());
+            }
+        }
+    })
+    .detach();
+    saves
+}
+
+/// Writes a sibling file and renames it over `path`, so a crash leaves the old state or the new.
+fn write_replacing(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let written = path.with_extension("new");
+    std::fs::write(&written, text)?;
+    std::fs::rename(written, path)
 }
 
 /// `$XDG_STATE_HOME/rust-mail/notifications`, by default under `~/.local/state`.
@@ -337,6 +379,37 @@ mod tests {
     fn an_encrypted_message_says_so_instead_of_a_subject() {
         let alert = message(grace(None), None, true);
         assert_eq!(text(&alert).1, "Encrypted message");
+    }
+
+    #[test]
+    fn closing_the_window_quits_after_a_restart_once_keep_running_is_off() {
+        let (_, _, keep_running) = load(&state(&Notifier::default(), false));
+        assert!(!keep_running);
+    }
+
+    #[test]
+    fn keep_running_is_on_by_default_and_survives_a_restart() {
+        assert!(load("").2);
+        assert!(load(&state(&Notifier::default(), true)).2);
+    }
+
+    #[test]
+    fn the_keep_running_setting_leaves_the_queue_readable() {
+        let mut notifier = Notifier::default();
+        notifier.quiet = true;
+        assert!(load(&state(&notifier, false)).0.quiet);
+    }
+
+    #[test]
+    fn the_state_file_is_replaced_whole_in_a_new_directory() {
+        let dir = std::env::temp_dir().join(format!("rust-mail-desktop-{}", std::process::id()));
+        let path = dir.join("state/notifications");
+        write_replacing(&path, "old").unwrap();
+        write_replacing(&path, "new").unwrap();
+        let entries = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!((text.as_str(), entries), ("new", 1));
     }
 
     #[test]
