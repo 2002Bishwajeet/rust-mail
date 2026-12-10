@@ -533,9 +533,6 @@ where
             let result = sync_named(imap, store, account, &mailbox, false, &mut history, on_event).await;
             report_failure(result, mailbox, on_event)?;
         }
-        // ponytail: the Inbox is checked again after every batch, which costs a UID and flag
-        // listing per batch on a server without CONDSTORE; slice the history by time if that
-        // shows on large mailboxes.
         if backfill(imap, store, &mut history, on_event).await? {
             *retry = None;
             continue;
