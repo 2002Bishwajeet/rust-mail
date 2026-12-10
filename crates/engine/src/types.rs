@@ -28,15 +28,31 @@ pub enum TlsMode {
     Plain,
 }
 
-/// An IMAP/SMTP account. The password lives in the OS keyring, never here.
+/// An IMAP/SMTP or POP3/SMTP account. `host`, `port` and `tls` name the incoming server. The
+/// password lives in the OS keyring, never here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     pub id: AccountId,
+    pub protocol: Protocol,
     pub host: String,
     pub port: u16,
     pub tls: TlsMode,
     pub username: String,
     pub identities: Identities,
+}
+
+/// How an account receives mail.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Protocol {
+    #[default]
+    Imap,
+    /// Mail is downloaded from the server's one mailbox into the local Inbox; the account's
+    /// other mailboxes are local (SPEC §3.2a).
+    Pop3 {
+        /// Days after its download at which a message is deleted from the server. `None` leaves
+        /// it there (the default); `Some(0)` deletes it as soon as it is stored.
+        delete_after_days: Option<u32>,
+    },
 }
 
 /// IMAP message UID; never zero (RFC 9051 §2.3.1.1).

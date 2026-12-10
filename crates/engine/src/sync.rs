@@ -13,10 +13,10 @@ const UIDS_PER_FETCH: usize = 200;
 const BODY_CHUNK: u32 = 1024 * 1024;
 /// Under the 29 minutes after which RFC 2177 lets a server log out an idle client.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(25 * 60);
-const FIRST_RETRY: Duration = Duration::from_secs(1);
-const LAST_RETRY: Duration = Duration::from_secs(5 * 60);
-const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const INBOX: &str = "INBOX";
+pub(crate) const FIRST_RETRY: Duration = Duration::from_secs(1);
+pub(crate) const LAST_RETRY: Duration = Duration::from_secs(5 * 60);
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
+pub(crate) const INBOX: &str = "INBOX";
 
 /// The local copy of an account's mail that sync keeps in step with the server. It is a
 /// trait because the store crate builds on the engine's types.
@@ -395,7 +395,7 @@ async fn replay_reporting(
     }
 }
 
-async fn first_of(a: impl Future<Output = ()>, b: impl Future<Output = ()>) {
+pub(crate) async fn first_of(a: impl Future<Output = ()>, b: impl Future<Output = ()>) {
     let (mut a, mut b) = (pin!(a), pin!(b));
     poll_fn(|cx| match a.as_mut().poll(cx) {
         Poll::Ready(()) => Poll::Ready(()),
