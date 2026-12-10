@@ -31,6 +31,8 @@ struct Fetcher {
 struct Queue {
     waiting: VecDeque<Fetch>,
     workers: usize,
+    running: usize,
+    failed: usize,
 }
 
 struct Fetch {
@@ -57,7 +59,13 @@ impl RemoteNet {
 
     pub(crate) fn in_flight(&self) -> usize {
         let queue = self.fetcher.queue();
-        queue.waiting.len() + queue.workers
+        queue.waiting.len() + queue.running
+    }
+
+    /// Fetches that errored, plus the ones still unfinished.
+    pub(crate) fn failed(&self) -> usize {
+        let queue = self.fetcher.queue();
+        queue.failed + queue.waiting.len() + queue.running
     }
 
     fn resolve(&self, url: &Url) -> Option<String> {
@@ -88,6 +96,13 @@ impl Fetcher {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn fail(&self, fetch: Fetch, message: String) {
+        fetch.handler.error(fetch.requested, message);
+        let mut queue = self.queue();
+        queue.running -= 1;
+        queue.failed += 1;
+    }
+
     fn work(&self) {
         while let Some(fetch) = self.next_fetch() {
             let body = self.agent.get(&fetch.url).call().and_then(|mut response| {
@@ -98,11 +113,14 @@ impl Fetcher {
                     .read_to_vec()
             });
             match body {
-                Ok(bytes) if !self.take_image_bytes(&bytes) => fetch
-                    .handler
-                    .error(fetch.requested, "the image is too large".to_owned()),
-                Ok(bytes) => fetch.handler.bytes(fetch.requested, bytes.into()),
-                Err(error) => fetch.handler.error(fetch.requested, error.to_string()),
+                Ok(bytes) if !self.take_image_bytes(&bytes) => {
+                    self.fail(fetch, "the image is too large".to_owned())
+                }
+                Ok(bytes) => {
+                    fetch.handler.bytes(fetch.requested, bytes.into());
+                    self.queue().running -= 1;
+                }
+                Err(error) => self.fail(fetch, error.to_string()),
             }
         }
     }
@@ -124,7 +142,9 @@ impl Fetcher {
     fn next_fetch(&self) -> Option<Fetch> {
         let mut queue = self.queue();
         let fetch = queue.waiting.pop_front();
-        if fetch.is_none() {
+        if fetch.is_some() {
+            queue.running += 1;
+        } else {
             queue.workers -= 1;
         }
         fetch
@@ -318,9 +338,41 @@ mod tests {
         let (url, requests) = image_server(&GREEN_PNG, Duration::ZERO);
         let page = render(&remote_images(1, &url), 100., 1., Remote::Allowed).unwrap();
         assert_eq!(
-            (requests.served.load(Ordering::SeqCst), pixel(&page, 20, 20)),
-            (1, [0, 128, 0])
+            (
+                requests.served.load(Ordering::SeqCst),
+                pixel(&page, 20, 20),
+                page.failed_remote
+            ),
+            (1, [0, 128, 0], 0)
         );
+    }
+
+    #[test]
+    fn a_page_counts_the_remote_images_that_did_not_load() {
+        let (url, _) = image_server(&png_declaring(20_000, 20_000, 8, 6), Duration::ZERO);
+        let page = render(&remote_images(2, &url), 100., 1., Remote::Allowed).unwrap();
+        assert_eq!(page.failed_remote, 2);
+    }
+
+    #[test]
+    fn a_page_counts_an_unreachable_remote_image() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.png", closed.local_addr().unwrap());
+        drop(closed);
+        let page = render(&remote_images(1, &url), 100., 1., Remote::Allowed).unwrap();
+        assert_eq!(page.failed_remote, 1);
+    }
+
+    #[test]
+    fn a_blocked_page_has_no_failed_remote_content() {
+        let page = render(
+            &remote_images(1, "http://127.0.0.1:1/a.png"),
+            100.,
+            1.,
+            Remote::Blocked,
+        )
+        .unwrap();
+        assert_eq!(page.failed_remote, 0);
     }
 
     #[test]
@@ -333,6 +385,22 @@ mod tests {
             (12, true),
             "{peak}"
         );
+    }
+
+    #[test]
+    fn a_failed_fetch_is_never_counted_twice() {
+        let (url, _) = image_server(&png_declaring(20_000, 20_000, 8, 6), Duration::ZERO);
+        let count = 6;
+        let net = RemoteNet::new(&remote_images(count, &url).remote_resources);
+        for index in 0..count {
+            let request = Request::get(Url::parse(&format!("remote:{index}")).unwrap());
+            net.fetch(0, request, Box::new(Ignored));
+        }
+        let mut most = 0;
+        while net.in_flight() > 0 {
+            most = most.max(net.failed());
+        }
+        assert_eq!((most <= count, net.failed()), (true, count), "{most}");
     }
 
     #[test]
