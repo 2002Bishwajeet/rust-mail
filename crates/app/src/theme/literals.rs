@@ -47,7 +47,7 @@ const TEXT_HELPERS: [&str; 7] = [
     ".text_3xl()",
 ];
 
-/// The colour, pixel, spacing-scale and text-scale literals in `source`, as `(line number, line)`. Comments are skipped.
+/// The colour, pixel, spacing-scale, radius and text-scale literals in `source`, as `(line number, line)`. Comments are skipped.
 fn findings(source: &str) -> Vec<(usize, String)> {
     source
         .lines()
