@@ -215,6 +215,7 @@ mod tests {
             "attachments",
             "bodies",
             "contacts",
+            "counted_messages",
             "identities",
             "mailbox_messages",
             "mailboxes",

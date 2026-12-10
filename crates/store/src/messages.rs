@@ -239,10 +239,10 @@ impl Store {
                         add_ref.execute(params![id, reference])?;
                     }
                     index(&tx, id, envelope, "")?;
-                    contacts::record_envelope(&tx, role, envelope)?;
                     id
                 }
             };
+            contacts::record_envelope(&tx, role, envelope)?;
             insert_copy(&tx, id, mailbox, message)?;
             ids.push(MessageId(id));
         }

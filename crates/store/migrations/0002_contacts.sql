@@ -7,3 +7,6 @@ CREATE TABLE contacts (
     sent_count INTEGER NOT NULL DEFAULT 0,
     received_count INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
+
+-- Messages already counted in contacts, so a resync or a second copy never counts twice.
+CREATE TABLE counted_messages (key TEXT PRIMARY KEY) WITHOUT ROWID;
