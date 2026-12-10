@@ -1029,7 +1029,7 @@ mod tests {
             html: r#"<img src="remote:0" width="40" height="40">"#.to_owned(),
             remote_resources: vec![url],
         }));
-        let reader = cx.new(|_| Reader::new());
+        let reader = cx.new(Reader::new);
         reader.update(cx, |reader, cx| {
             reader.show(Some(message), cx);
             reader.set_viewport(VIEWPORT, cx);
@@ -1061,7 +1061,7 @@ mod tests {
             html: "<p>Hello</p>".to_owned(),
             remote_resources: Vec::new(),
         }));
-        let reader = cx.new(|_| Reader::new());
+        let reader = cx.new(Reader::new);
         reader.update(cx, |reader, cx| {
             reader.show(Some(message), cx);
             reader.toggle_remote_content(cx);
