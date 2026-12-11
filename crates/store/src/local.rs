@@ -93,8 +93,16 @@ impl LocalStore for Store {
         id: u64,
         draft: u64,
         versions: &[SavedDraft],
-    ) -> engine::Result<()> {
+    ) -> engine::Result<Vec<SavedDraft>> {
         Ok(Store::draft_saved(self, account, id, draft, versions)?)
+    }
+
+    fn cancel_draft(&mut self, account: AccountId, draft: u64) -> engine::Result<Vec<SavedDraft>> {
+        Ok(Store::cancel_draft(self, account, draft)?)
+    }
+
+    fn forget_draft(&mut self, account: AccountId, draft: u64) -> engine::Result<()> {
+        Ok(Store::forget_draft(self, account, draft)?)
     }
 
     fn settle_moves(&mut self, mailbox: MailboxId) -> engine::Result<()> {

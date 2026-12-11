@@ -100,9 +100,22 @@ pub trait LocalStore {
     fn dequeue(&mut self, id: u64) -> Result<()>;
 
     /// Dequeues `id`, a save of `draft` that left `versions` in the Drafts mailbox, and records
-    /// them as the versions the next save of `draft` replaces.
-    fn draft_saved(&mut self, account: AccountId, id: u64, draft: u64, versions: &[SavedDraft])
-    -> Result<()>;
+    /// them as the versions the next save of `draft` replaces. If `draft` was cancelled
+    /// meanwhile, returns `versions`, which the caller should delete, then `forget_draft`.
+    fn draft_saved(
+        &mut self,
+        account: AccountId,
+        id: u64,
+        draft: u64,
+        versions: &[SavedDraft],
+    ) -> Result<Vec<SavedDraft>>;
+
+    /// Drops the saves queued for `draft` and returns the versions known to be on the server.
+    /// They stay recorded until `forget_draft`.
+    fn cancel_draft(&mut self, account: AccountId, draft: u64) -> Result<Vec<SavedDraft>>;
+
+    /// Forgets the versions of `draft`, once they are deleted from the server.
+    fn forget_draft(&mut self, account: AccountId, draft: u64) -> Result<()>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
