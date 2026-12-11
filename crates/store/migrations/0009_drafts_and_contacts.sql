@@ -22,7 +22,9 @@ CREATE TABLE drafts (
 CREATE INDEX drafts_by_account ON drafts (account_id);
 
 -- Senders seen only in mailing-list, bulk or no-reply mail, suggested once the user sends to them.
-ALTER TABLE contacts ADD COLUMN bulk INTEGER NOT NULL DEFAULT 0;
+-- NULL: not known, for contacts counted before List-Id was looked at; the next mail from them
+-- decides.
+ALTER TABLE contacts ADD COLUMN bulk INTEGER;
 -- How often and how lately a contact was seen, as one number that orders them whatever the time
 -- now (store/src/contacts.rs, `rank`). The store fills it in for the contacts already here.
 ALTER TABLE contacts ADD COLUMN rank REAL NOT NULL DEFAULT 0;

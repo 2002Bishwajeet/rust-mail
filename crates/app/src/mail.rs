@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use engine::{
-    Account, AccountId, Action, Address, Delivery, Error, Identities, Identity, ImapSession as _,
-    InboxChange, InboxChanges, LocalDraft, MailboxRole, MessageId, Messages, Outbox, Pacing, StoreMode,
-    SyncEvent, TlsMode, UidValidity, fetch_body, watch_inbox,
+    Account, AccountId, Action, Address, Delivery, Error, Identities, Identity, ImapSession, InboxChange,
+    InboxChanges, LocalDraft, MailboxRole, MessageId, Messages, Outbox, Pacing, StoreMode, SyncEvent,
+    TlsMode, Transport, UidValidity, fetch_body, watch_inbox,
 };
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Task};
 use imap::Session;
@@ -35,6 +35,10 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(300);
 const IDLE_CONNECTION: Duration = Duration::from_secs(60);
 /// How long mail that couldn't be sent waits before the next try, unless sync wakes it sooner.
 const SEND_RETRY: Duration = Duration::from_secs(60);
+/// How many rounds that reach the IMAP server a draft may wait through before it goes back to
+/// the drafts: an SMTP server that is never reached may not be where it was guessed to be, and
+/// one may keep turning a message away.
+const SEND_TRIES: u32 = 5;
 const SUGGESTIONS: usize = 8;
 
 /// Where an account's sync stands.
@@ -867,13 +871,18 @@ async fn send_drafts(
     wake: &Notify,
     reports: &UnboundedSender<Report>,
 ) {
-    let mut sender = Sender {
-        store: None,
-        counted: HashSet::new(),
-        sent_copies: Vec::new(),
-    };
+    let mut store = None;
+    let mut sender = Sender::default();
     loop {
-        let outcomes = sender.round(login, submission, database, key).await;
+        if store.is_none() {
+            store = Store::open(database, key)
+                .inspect_err(|error| log::warn!("the outbox can't open the store: {error}"))
+                .ok();
+        }
+        let outcomes = match &mut store {
+            Some(store) => sender.round(store, login, submission).await,
+            None => Vec::new(),
+        };
         let waiting = !sender.sent_copies.is_empty()
             || outcomes.iter().any(|(_, outcome)| *outcome == Sending::Waiting);
         if !outcomes.is_empty() {
@@ -887,10 +896,11 @@ async fn send_drafts(
     }
 }
 
+#[derive(Default)]
 struct Sender {
-    store: Option<Store>,
-    /// Drafts whose recipients were counted as written to, so a retry doesn't count them again.
-    counted: HashSet<u64>,
+    /// Drafts still waiting after rounds that reached the server, by how many; their recipients
+    /// are counted already.
+    tries: HashMap<u64, u32>,
     /// Sent mail whose copy in Sent is still due.
     sent_copies: Vec<Outbox>,
 }
@@ -898,42 +908,48 @@ struct Sender {
 impl Sender {
     async fn round(
         &mut self,
+        store: &mut Store,
         login: &Login,
         submission: &Submission,
-        database: &Path,
-        key: &Key,
     ) -> Vec<(u64, Sending)> {
-        let store = match &mut self.store {
-            Some(store) => store,
-            None => match Store::open(database, key) {
-                Ok(store) => self.store.insert(store),
-                Err(error) => {
-                    log::warn!("the outbox can't open the store: {error}");
-                    return Vec::new();
-                }
-            },
-        };
-        let account = &submission.account;
-        let drafts = store.drafts_to_send(account.id).unwrap_or_default();
+        let drafts = store.drafts_to_send(submission.account.id).unwrap_or_default();
         if drafts.is_empty() && self.sent_copies.is_empty() {
             return Vec::new();
         }
-        let mut imap = match login.connect().await {
-            Ok(imap) => imap,
-            Err(error @ Error::Auth(_)) => return failed_all(store, drafts, &error),
-            Err(_) => return drafts.iter().map(|draft| (draft.id, Sending::Waiting)).collect(),
+        let outcomes = match login.connect().await {
+            Err(error @ Error::Auth(_)) => failed_all(store, drafts, &error),
+            Err(_) => drafts.iter().map(|draft| (draft.id, Sending::Waiting)).collect(),
+            Ok(mut imap) => match (submission.connect)(&submission.server, &login.password) {
+                Ok(mut smtp) => {
+                    self.deliver(store, submission, &mut imap, &mut smtp, drafts)
+                        .await
+                }
+                Err(error) => failed_all(store, drafts, &error),
+            },
         };
-        let mut smtp = match (submission.connect)(&submission.server, &login.password) {
-            Ok(smtp) => smtp,
-            Err(error) => return failed_all(store, drafts, &error),
-        };
+        self.tries
+            .retain(|draft, _| outcomes.contains(&(*draft, Sending::Waiting)));
+        outcomes
+    }
+
+    /// Sends `drafts` in order until one has to wait, once the Sent copies still due are made.
+    /// A draft still waiting after [`SEND_TRIES`] goes back to the drafts.
+    async fn deliver(
+        &mut self,
+        store: &mut Store,
+        submission: &Submission,
+        imap: &mut impl ImapSession,
+        smtp: &mut impl Transport,
+        drafts: Vec<LocalDraft>,
+    ) -> Vec<(u64, Sending)> {
         for copies in &mut self.sent_copies {
-            drop(copies.flush(&mut imap, &mut smtp).await);
+            drop(copies.flush(imap, smtp).await);
         }
         self.sent_copies.retain(|copies| !copies.is_empty());
+        let server = &submission.server;
         let mut outcomes = Vec::new();
         for draft in drafts {
-            let built = match mime_draft(&account.identities, &draft) {
+            let built = match mime_draft(&submission.account.identities, &draft) {
                 Ok(built) => built,
                 Err(problem) => {
                     outcomes.push((draft.id, not_sent(store, draft, &problem)));
@@ -942,21 +958,34 @@ impl Sender {
             };
             let message = outgoing(&built, &draft.bcc);
             let message_id = engine::message_id(&message.message).unwrap_or_default();
-            let mut outbox = Outbox::new(server_saves_sent(&submission.server.host));
-            let outcome = match outbox.send(&mut imap, &mut smtp, message).await {
+            let mut outbox = Outbox::new(server_saves_sent(&server.host));
+            let outcome = match outbox.send(imap, smtp, message).await {
                 Ok(Delivery::Sent) => Sending::Sent,
                 Ok(Delivery::Queued | Delivery::Held(_)) => Sending::Waiting,
                 Err(error) => not_sent(store, draft.clone(), &error.to_string()),
             };
-            if !matches!(outcome, Sending::Failed(_)) && self.counted.insert(draft.id) {
+            if !matches!(outcome, Sending::Failed(_)) && !self.tries.contains_key(&draft.id) {
                 let recipients = draft.recipients();
                 if let Err(error) = store.record_sent(&message_id, &recipients, SystemTime::now()) {
                     log::warn!("the recipients of draft {} weren't counted: {error}", draft.id);
                 }
             }
-            if outcome != Sending::Waiting {
-                self.counted.remove(&draft.id);
-            }
+            let outcome = match outcome {
+                Sending::Waiting => {
+                    let tries = self.tries.entry(draft.id).or_default();
+                    *tries += 1;
+                    if *tries < SEND_TRIES {
+                        Sending::Waiting
+                    } else {
+                        let problem = format!(
+                            "{}:{} didn't take it after {SEND_TRIES} tries",
+                            server.host, server.port
+                        );
+                        not_sent(store, draft.clone(), &problem)
+                    }
+                }
+                outcome => outcome,
+            };
             if outcome == Sending::Sent {
                 if let Err(error) = store.remove_draft(draft.id) {
                     log::warn!("sent draft {} stays in the store: {error}", draft.id);
@@ -1573,6 +1602,130 @@ mod tests {
             &local_draft(AccountId(1), "ada@example.org", vec![gone]),
         );
         assert!(built.is_err_and(|problem| problem.starts_with("slides.odp can't be read")));
+    }
+
+    struct FakeSmtp(engine::Result<()>);
+
+    impl Transport for FakeSmtp {
+        async fn send(&mut self, _: &engine::Outgoing) -> engine::Result<()> {
+            self.0.clone()
+        }
+    }
+
+    fn person(email: &str) -> Address {
+        Address {
+            name: None,
+            email: email.into(),
+        }
+    }
+
+    /// What became of a draft to tess@ and Bcc bea@ in each of `rounds` rounds against an SMTP
+    /// server answering `answer`, and the store afterwards.
+    fn delivered(answer: engine::Result<()>, rounds: usize) -> (tempfile::TempDir, Store, Vec<Sending>) {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::scratch(directory.path());
+        let mut store = Store::open(&profile.database, &profile.key).unwrap();
+        let account = crate::demo::seed(&mut store, 0).unwrap();
+        let account = store
+            .accounts()
+            .unwrap()
+            .into_iter()
+            .find(|found| found.id == account)
+            .unwrap();
+        let draft = LocalDraft {
+            to: vec![person("tess@example.net")],
+            bcc: vec![person("bea@example.net")],
+            sending: true,
+            ..local_draft(account.id, "demo1@example.org", Vec::new())
+        };
+        store.put_draft(&draft).unwrap();
+        let submission = Submission {
+            server: crate::profile::submission_server(&account),
+            account,
+            connect: Smtp::new,
+        };
+        let server = engine::testing::FakeServer::new("demo1@example.org", "secret");
+        server.add_mailbox("Sent", Some(MailboxRole::Sent));
+        let mut smtp = FakeSmtp(answer);
+        let mut sender = Sender::default();
+        let outcomes = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut imap = server.session();
+                imap.login("demo1@example.org", "secret").await.unwrap();
+                let mut outcomes = Vec::new();
+                for _ in 0..rounds {
+                    let drafts = store.drafts_to_send(submission.account.id).unwrap();
+                    let round = sender
+                        .deliver(&mut store, &submission, &mut imap, &mut smtp, drafts)
+                        .await;
+                    outcomes.extend(round.into_iter().map(|(_, outcome)| outcome));
+                }
+                outcomes
+            });
+        (directory, store, outcomes)
+    }
+
+    /// Whether the draft is still in the store and handed over, and who is suggested.
+    fn afterwards(store: &Store) -> (Option<bool>, Vec<String>) {
+        let draft = store.draft(41).unwrap().map(|draft| draft.sending);
+        let suggested = ["tess", "bea"]
+            .into_iter()
+            .flat_map(|prefix| store.suggest(prefix, 1).unwrap())
+            .map(|address| address.email)
+            .collect();
+        (draft, suggested)
+    }
+
+    #[test]
+    fn sent_mail_leaves_the_drafts_and_its_recipients_bcc_included_are_suggested() {
+        let (_directory, store, outcomes) = delivered(Ok(()), 1);
+        assert_eq!(
+            (outcomes, afterwards(&store)),
+            (
+                vec![Sending::Sent],
+                (None, vec!["tess@example.net".into(), "bea@example.net".into()])
+            )
+        );
+    }
+
+    #[test]
+    fn refused_mail_goes_back_to_the_drafts_and_suggests_nobody() {
+        let refused = Err(Error::Rejected("550 no such user".into()));
+        let (_directory, store, outcomes) = delivered(refused, 1);
+        assert_eq!(
+            (outcomes, afterwards(&store)),
+            (
+                vec![Sending::Failed(
+                    "Couldn't send \u{201c}Notes\u{201d}: rejected: 550 no such user. It's in your drafts."
+                        .into()
+                )],
+                (Some(false), Vec::new())
+            )
+        );
+    }
+
+    #[test]
+    fn mail_the_smtp_server_keeps_not_taking_waits_counted_then_goes_back_to_the_drafts() {
+        let deferred = Err(Error::Deferred("452 too many recipients".into()));
+        let (_directory, store, outcomes) = delivered(deferred, SEND_TRIES as usize);
+        let mut expected = vec![Sending::Waiting; SEND_TRIES as usize - 1];
+        expected.push(Sending::Failed(
+            "Couldn't send \u{201c}Notes\u{201d}: smtp.example.org:465 didn't take it after 5 tries. \
+             It's in your drafts."
+                .into(),
+        ));
+        assert_eq!(
+            (outcomes, afterwards(&store)),
+            (
+                expected,
+                (
+                    Some(false),
+                    vec!["tess@example.net".into(), "bea@example.net".into()]
+                )
+            )
+        );
     }
 
     #[gpui_kit::test]

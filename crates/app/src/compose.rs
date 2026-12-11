@@ -752,7 +752,7 @@ mod tests {
 
     use engine::Address;
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{TestAppContext, WindowOptions};
+    use gpui_kit::{AnyWindowHandle, TestAppContext, WindowOptions};
 
     use super::*;
 
@@ -832,8 +832,16 @@ mod tests {
         );
     }
 
-    #[gpui_kit::test]
-    async fn escape_closes_the_pane_and_keeps_the_draft_to_resume(cx: &mut TestAppContext) {
+    /// A compose window on a new draft of the demo account, with grace@ typed in To.
+    async fn typed_in(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Entity<Mail>,
+        AccountId,
+        AnyWindowHandle,
+        Entity<Compose>,
+    ) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::init(cx);
@@ -859,34 +867,69 @@ mod tests {
             })
         });
         let (window, compose) = opening.await.expect("open the compose window");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("grace@example.org", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        (directory, mail, account, window, compose)
+    }
+
+    /// The draft whose save to the server is queued, if any.
+    fn queued_save(mail: &Entity<Mail>, account: AccountId, cx: &mut TestAppContext) -> Option<u64> {
+        let next = mail.update(cx, |mail, _| mail.store().next_action(account).unwrap());
+        match next.map(|queued| queued.action) {
+            Some(engine::Action::AppendDraft { draft, .. }) => Some(draft),
+            _ => None,
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn escape_closes_the_pane_and_keeps_the_draft_here_and_on_the_server(cx: &mut TestAppContext) {
+        let (_directory, mail, account, window, compose) = typed_in(cx).await;
         let closed = Rc::new(Cell::new(false));
         cx.update(|cx| {
             let closed = closed.clone();
             cx.subscribe(&compose, move |_, _: &Closed, _| closed.set(true))
                 .detach();
         });
-        for step in [
-            |window: &mut Window, cx: &mut App| window.input("grace@example.org", cx),
-            |window: &mut Window, cx: &mut App| window.press("escape", cx),
-        ] {
-            cx.update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                step(window, cx);
-            })
-            .unwrap();
-            cx.run_until_parked();
-        }
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
         let kept = mail.update(cx, |mail, _| mail.draft_for(account, None));
         assert_eq!(
-            (closed.get(), kept.map(|kept| kept.to)),
+            (
+                closed.get(),
+                kept.map(|kept| kept.to),
+                queued_save(&mail, account, cx)
+            ),
             (
                 true,
                 Some(vec![Address {
                     name: None,
                     email: "grace@example.org".into()
-                }])
+                }]),
+                Some(1)
             )
         );
+    }
+
+    #[gpui_kit::test]
+    async fn a_pause_in_typing_saves_the_draft_to_the_server(cx: &mut TestAppContext) {
+        let (_directory, mail, account, _window, _compose) = typed_in(cx).await;
+        let mut saves = Vec::new();
+        for _ in 0..=PAUSE {
+            cx.executor().advance_clock(AUTOSAVE);
+            cx.run_until_parked();
+            saves.push(queued_save(&mail, account, cx));
+        }
+        let mut expected = vec![None; PAUSE as usize];
+        expected.push(Some(1));
+        assert_eq!(saves, expected);
     }
 
     #[test]

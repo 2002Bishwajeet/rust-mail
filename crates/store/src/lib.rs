@@ -280,9 +280,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_store_from_before_contact_counting_counts_its_messages_on_upgrade() {
-        let dir = TempDir::new().unwrap();
+    /// A store from before contacts were ranked, holding `sql`'s rows, opened and upgraded.
+    fn upgraded_from_before_contact_ranking(dir: &TempDir, sql: &str) -> Store {
         let path = dir.path().join("mail.db");
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", test_key().hex()))
@@ -294,21 +293,90 @@ mod tests {
             .unwrap();
         conn.execute_batch(
             "INSERT INTO accounts (id, host, port, tls, username) VALUES (1, 'h', 993, 'implicit', 'u');
-             INSERT INTO mailboxes (id, account_id, name, role) VALUES (1, 1, 'INBOX', 'inbox');
-             INSERT INTO messages (id, account_id, sender, recipients, cc, refs, date, message_id)
+             INSERT INTO mailboxes (id, account_id, name, role) VALUES (1, 1, 'INBOX', 'inbox');",
+        )
+        .unwrap();
+        conn.execute_batch(sql).unwrap();
+        drop(conn);
+        drop(Store::open(&path, &test_key()).unwrap());
+        Store::open(&path, &test_key()).unwrap()
+    }
+
+    fn suggested(store: &Store, prefix: &str) -> Vec<(Option<String>, String)> {
+        let found = store.suggest(prefix, 5).unwrap();
+        found
+            .into_iter()
+            .map(|address| (address.name, address.email))
+            .collect()
+    }
+
+    #[test]
+    fn a_store_from_before_contact_counting_counts_its_messages_on_upgrade() {
+        let dir = TempDir::new().unwrap();
+        let store = upgraded_from_before_contact_ranking(
+            &dir,
+            "INSERT INTO messages (id, account_id, sender, recipients, cc, refs, date, message_id)
                  VALUES (1, 1, 'Sam\u{1f}sam@example.com', '', '', '', 10, 'm@example.com');
              INSERT INTO mailbox_messages (message_id, mailbox_id, uid, flags, keywords)
                  VALUES (1, 1, 7, 0, '');",
-        )
-        .unwrap();
-        drop(conn);
-        drop(Store::open(&path, &test_key()).unwrap());
-        let store = Store::open(&path, &test_key()).unwrap();
+        );
         let counted: u32 = store
             .conn
             .query_row("SELECT received_count FROM contacts", [], |row| row.get(0))
             .unwrap();
         assert_eq!((store.suggest("sam", 5).unwrap().len(), counted), (1, 1));
+    }
+
+    #[test]
+    fn a_contact_seen_in_the_future_before_the_upgrade_takes_the_name_of_later_mail() {
+        let dir = TempDir::new().unwrap();
+        let mut store = upgraded_from_before_contact_ranking(
+            &dir,
+            "INSERT INTO contacts (address, name, words, last_seen, sent_count, received_count)
+                 VALUES ('sam@example.com', 'Spoofed', ' spoofed sam@example.com', 4102444800, 0, 1);",
+        );
+        let real = engine::Address {
+            name: Some("Sam Real".into()),
+            email: "sam@example.com".into(),
+        };
+        store
+            .record_sent("m@example.com", &[real], std::time::SystemTime::now())
+            .unwrap();
+        assert_eq!(
+            suggested(&store, "sam"),
+            [(Some("Sam Real".into()), "sam@example.com".into())]
+        );
+    }
+
+    #[test]
+    fn a_contact_only_received_from_before_the_upgrade_is_hidden_by_its_next_list_mail() {
+        let dir = TempDir::new().unwrap();
+        let mut store = upgraded_from_before_contact_ranking(
+            &dir,
+            "INSERT INTO contacts (address, name, words, last_seen, sent_count, received_count) VALUES
+                 ('rust-users@lists.example.org', NULL, ' rust-users@lists.example.org', 10, 0, 3),
+                 ('rusty@example.org', NULL, ' rusty@example.org', 10, 0, 3);",
+        );
+        let before = suggested(&store, "rust").len();
+        let list_mail = engine::MessageSummary {
+            uid: Uid::new(8).unwrap(),
+            flags: engine::Flags::default(),
+            envelope: engine::Envelope {
+                from: vec![engine::Address {
+                    name: None,
+                    email: "rust-users@lists.example.org".into(),
+                }],
+                message_id: Some("list@example.org".into()),
+                bulk: true,
+                ..engine::Envelope::default()
+            },
+            modseq: None,
+        };
+        store.add_messages(MailboxId(1), &[list_mail]).unwrap();
+        assert_eq!(
+            (before, suggested(&store, "rust")),
+            (2, vec![(None, "rusty@example.org".into())])
+        );
     }
 
     #[test]

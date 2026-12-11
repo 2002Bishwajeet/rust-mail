@@ -798,6 +798,7 @@ impl Inbox {
         let Some(account) = self.sending_account(cx) else {
             return;
         };
+        self.close_compose(cx);
         let draft = self.mail.update(cx, |mail, _| {
             if let Some(draft) = mail.draft_for(account, None) {
                 return Some(draft);
@@ -817,6 +818,7 @@ impl Inbox {
         let Some((key, message)) = self.reader.read(cx).shown() else {
             return;
         };
+        self.close_compose(cx);
         let mail = self.mail.read(cx);
         if let Some(draft) = mail.draft_for(key.account, Some((message, answer))) {
             self.open_compose(draft, window, cx);
@@ -861,10 +863,16 @@ impl Inbox {
         }));
     }
 
-    fn open_compose(&mut self, draft: engine::LocalDraft, window: &mut Window, cx: &mut Context<Self>) {
+    /// Keeps the draft in the compose pane, typing of the last few seconds included, and closes
+    /// the pane, so the draft read from the store next is the latest.
+    fn close_compose(&mut self, cx: &mut Context<Self>) {
         if let Some(open) = self.compose.take() {
             open.update(cx, |open, cx| open.close(cx));
         }
+    }
+
+    fn open_compose(&mut self, draft: engine::LocalDraft, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_compose(cx);
         let mail = self.mail.clone();
         let compose = cx.new(|cx| Compose::new(mail, draft, window, cx));
         self.compose_closed = Some(
@@ -1393,6 +1401,49 @@ mod tests {
             (inbox.setup.is_some(), list.searching(), list.len())
         });
         assert_eq!(shown, (false, false, 0));
+    }
+
+    #[gpui_kit::test]
+    async fn a_new_message_asked_for_again_reopens_with_what_was_just_typed(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::scratch(directory.path());
+        let mut store = mail_store::Store::open(&profile.database, &profile.key).unwrap();
+        crate::demo::seed(&mut store, 0).unwrap();
+        drop(store);
+        let mail = cx.update(|cx| Mail::open(profile, cx)).unwrap();
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Inbox::new(mail, window, cx))
+            })
+        });
+        let (window, view) = opening.await.expect("open the inbox window");
+        let new_message = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                view.update(cx, |inbox, cx| inbox.new_message(&NewMessage, window, cx));
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        new_message(cx);
+        cx.update_window(window, |_, window, cx| window.input("grace@example.org", cx))
+            .unwrap();
+        new_message(cx);
+        let to = cx.update(|cx| {
+            let compose = view.read(cx).compose().expect("the compose pane is open");
+            compose.read(cx).draft(cx).to
+        });
+        assert_eq!(
+            to,
+            [engine::Address {
+                name: None,
+                email: "grace@example.org".into()
+            }]
+        );
     }
 
     fn entry(name: &str, role: Option<MailboxRole>) -> MailboxEntry {

@@ -51,7 +51,7 @@ impl Store {
         }
         let mut stmt = self.conn.prepare_cached(
             "SELECT name, address FROM contacts
-             WHERE words GLOB ?1 AND (sent_count > 0 OR bulk = 0)
+             WHERE words GLOB ?1 AND (sent_count > 0 OR bulk IS NOT 1)
              ORDER BY sent_count > 0 DESC, rank DESC, address LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![glob_containing_word_start(&prefix), limit], |row| {
@@ -77,11 +77,17 @@ impl Store {
     }
 }
 
-/// Brings the contacts of a store from before their [`rank`] and bulk mark up to date: ranks
-/// each from its counts as if every sighting were its last, then counts every stored message as
-/// sync would have, since messages stored before contacts were counted at all never were. A
-/// message already counted is not counted again.
+/// Brings the contacts of a store from before their [`rank`] and bulk mark up to date: moves
+/// sightings dated in the future to now, ranks each contact from its counts as if every sighting
+/// were its last, then counts every stored message as sync would have, since messages stored
+/// before contacts were counted at all never were. A message already counted is not counted
+/// again. Stored messages don't say whether they came from a list, so the next mail from a
+/// contact only ever received from decides whether it is bulk.
 pub(crate) fn backfill(tx: &Transaction) -> Result<()> {
+    tx.execute(
+        "UPDATE contacts SET last_seen = min(last_seen, ?1)",
+        [unix_seconds(SystemTime::now())],
+    )?;
     let ranked: Vec<(String, u64, u32, u32)> = tx
         .prepare("SELECT address, last_seen, sent_count, received_count FROM contacts")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
@@ -118,6 +124,10 @@ pub(crate) fn backfill(tx: &Transaction) -> Result<()> {
         let role = row.get::<_, Option<String>>(6)?;
         record_envelope(tx, role.as_deref().and_then(parse_role), &envelope)?;
     }
+    tx.execute(
+        "UPDATE contacts SET bulk = NULL WHERE bulk = 0 AND sent_count = 0",
+        [],
+    )?;
     Ok(())
 }
 
@@ -239,7 +249,8 @@ fn sent_by_own_identity(tx: &Transaction, envelope: &Envelope) -> Result<bool> {
 
 /// A sighting at `at`, which counts no later than now: a Date in the future would otherwise keep
 /// a contact on top, and its name in place, for good. `bulk`: seen in mailing-list, bulk or
-/// no-reply mail; a contact stays bulk until mail comes from it that isn't, or it is sent to.
+/// no-reply mail; a contact stays bulk until mail comes from it that isn't, or it is sent to,
+/// and one not known to be either becomes what this sighting says.
 fn record(
     tx: &Transaction,
     address: &Address,
@@ -272,7 +283,7 @@ fn record(
              last_seen = max(last_seen, ?4),
              sent_count = sent_count + ?5,
              received_count = received_count + ?6,
-             bulk = min(bulk, ?7),
+             bulk = coalesce(min(bulk, ?7), ?7),
              rank = ?8",
     )?
     .execute(params![
