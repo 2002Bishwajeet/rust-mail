@@ -5,10 +5,10 @@ mod common;
 
 use std::future::poll_fn;
 use std::pin::pin;
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime};
 
-use common::open;
+use common::{Fixture, key, open};
 use engine::testing::{FakeServer, FakeSession};
 use engine::{
     AccountId, ByteBudget, Error, ImapSession, MailboxId, MessageId, SyncEvent, Uid, fetch_bodies,
@@ -145,6 +145,51 @@ async fn large_message_is_stored_without_its_attachment() {
         body.len() < 4096,
     );
     assert_eq!(kept, (true, false, true), "{body}");
+}
+
+/// The name, type and size of each attachment `raw` lists.
+fn attachments(raw: &[u8]) -> Vec<(Option<String>, String, usize)> {
+    mail_mime::parse(raw)
+        .attachments
+        .into_iter()
+        .map(|a| (a.name, a.content_type, a.size))
+        .collect()
+}
+
+/// `stored` lists the attachments of `raw` by name and type, with sizes within 5%.
+fn lists_attachments_of(stored: &[u8], raw: &[u8]) -> bool {
+    let (stored, raw) = (attachments(stored), attachments(raw));
+    stored.len() == raw.len()
+        && stored
+            .iter()
+            .zip(&raw)
+            .all(|(s, r)| (&s.0, &s.1) == (&r.0, &r.1) && s.2.abs_diff(r.2) <= r.2 / 20)
+}
+
+#[tokio::test]
+async fn large_message_still_lists_its_attachment() {
+    let (server, mut store) = synced(&[report(1)]).await;
+    fetch_all(&server, &mut store, SystemTime::now()).await;
+    let body = store.body(id(&store, 1)).unwrap().unwrap();
+    assert!(
+        lists_attachments_of(&body, &report(1)),
+        "{:?}",
+        attachments(&body)
+    );
+}
+
+#[tokio::test]
+async fn opened_large_message_still_lists_its_attachment() {
+    let (server, mut store) = synced(&[report(1)]).await;
+    let message = id(&store, 1);
+    let body = fetch_body(&mut session(&server).await, &mut store, message)
+        .await
+        .unwrap();
+    assert!(
+        lists_attachments_of(&body, &report(1)),
+        "{:?}",
+        attachments(&body)
+    );
 }
 
 #[tokio::test]
@@ -333,6 +378,42 @@ async fn renumbered_mailbox_is_left_for_the_next_sync() {
         (server.take_section_fetches().len(), failures(&store, 1)),
         (0, Some(0))
     );
+}
+
+fn now_or_never<T>(future: impl Future<Output = T>) -> T {
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("future is pending"),
+    }
+}
+
+#[tokio::test]
+async fn mailbox_renumbered_between_pages_gets_no_bodies() {
+    let server = FakeServer::new("ada", "secret");
+    for n in 1..=201 {
+        server.deliver("INBOX", &small(n)).unwrap();
+    }
+    let Fixture {
+        dir: _dir,
+        path,
+        mut store,
+        ..
+    } = open();
+    sync_account(&mut session(&server).await, &mut store, ACCOUNT, |_| {})
+        .await
+        .unwrap();
+    let mut live_sync = Store::open(&path, &key()).unwrap();
+    let live = server.clone();
+    server.after_next_section_fetch(move || {
+        live.change_uid_validity("INBOX").unwrap();
+        now_or_never(async {
+            sync_account(&mut session(&live).await, &mut live_sync, ACCOUNT, |_| {}).await
+        })
+        .unwrap();
+    });
+    fetch_all(&server, &mut store, SystemTime::now()).await;
+    let with_body = (1..=201).filter(|&n| body_of(&store, n).is_some()).count();
+    assert_eq!(with_body, 0);
 }
 
 #[tokio::test]

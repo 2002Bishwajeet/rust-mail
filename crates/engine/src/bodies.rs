@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use crate::sync::report_failure;
 use crate::{
     AccountId, BodyPart, Error, ImapSession, LocalStore, Mailbox, MailboxId, MailboxRole, MessageId,
-    MessageStructure, Result, Section, SyncEvent, Uid,
+    MessageStructure, Result, Section, SyncEvent, Uid, UidValidity,
 };
 
 /// Messages up to this size are fetched whole.
@@ -96,12 +96,14 @@ impl Drop for Reservation<'_> {
 ///
 /// Each message is planned from its BODYSTRUCTURE. One up to 2 MiB, or signed or encrypted with
 /// OpenPGP (RFC 3156), which needs every byte, is fetched whole; a larger one only its header and
-/// text parts, its attachments left for [`fetch_source`]. Messages with the same plan share a
+/// text parts, its attachments left for [`fetch_source`] and stored as their MIME header with the
+/// size the RFC 2183 `size` parameter of their Content-Disposition gives. Messages with the same plan share a
 /// FETCH of up to 8 MiB, which first waits for its bytes in `budget`.
 ///
 /// A FETCH whose answer can't be read is split in halves until the messages that break it are
 /// alone. Those keep their headers only and are tried again after a minute for the first 3
-/// failures, 15 minutes up to 20, then daily; [`fetch_body`] doesn't wait. A mailbox that fails
+/// failures, 15 minutes up to 20, then daily; [`fetch_body`] doesn't wait. A mailbox renumbered
+/// with a new UIDVALIDITY meanwhile is left for the next fetch. A mailbox that fails
 /// is reported as [`SyncEvent::Failed`] and skipped; only a lost connection or a refused login
 /// stops the fetch.
 pub async fn fetch_bodies(
@@ -115,7 +117,7 @@ pub async fn fetch_bodies(
     let mut mailboxes = store.mailboxes(account)?;
     mailboxes.sort_by_key(|(_, m)| m.role != Some(MailboxRole::Inbox));
     for (id, mailbox) in mailboxes {
-        let result = mailbox_bodies(imap, store, budget, id, &mailbox, now).await;
+        let result = mailbox_bodies(imap, store, budget, account, id, &mailbox, now).await;
         report_failure(result, mailbox.name, &mut on_event)?;
     }
     Ok(())
@@ -125,6 +127,7 @@ async fn mailbox_bodies(
     imap: &mut impl ImapSession,
     store: &mut impl LocalStore,
     budget: &ByteBudget,
+    account: AccountId,
     id: MailboxId,
     mailbox: &Mailbox,
     now: SystemTime,
@@ -133,7 +136,8 @@ async fn mailbox_bodies(
     let Some(stored) = mailbox.sync.filter(|_| !wanted.is_empty()) else {
         return Ok(());
     };
-    if imap.select(&mailbox.name).await?.uid_validity != stored.uid_validity {
+    let selected = imap.select(&mailbox.name).await?.uid_validity;
+    if selected != stored.uid_validity {
         return Ok(());
     }
     while !wanted.is_empty() {
@@ -152,7 +156,11 @@ async fn mailbox_bodies(
             let mut isolating = Isolating::new(&uids);
             while let Some(part) = isolating.next_batch() {
                 let fetched = imap.fetch_sections(part, &batch.plan).await;
-                for (uid, sections) in isolating.found(part, fetched)? {
+                let found = isolating.found(part, fetched)?;
+                if renumbered(store, account, id, selected)? {
+                    return Ok(());
+                }
+                for (uid, sections) in found {
                     let message = wanted.iter().find(|w| w.uid == uid).map(|w| w.message);
                     let structure = batch.messages.iter().find(|s| s.uid == uid);
                     if let (Some(message), Some(structure)) = (message, structure) {
@@ -166,9 +174,29 @@ async fn mailbox_bodies(
             let failures = failed.failures + 1;
             store.body_failed(failed.message, failures, now + retry_after(failures))?;
         }
+        if renumbered(store, account, id, selected)? {
+            return Ok(());
+        }
         wanted = store.bodies_wanted(id, now, PAGE)?;
     }
     Ok(())
+}
+
+/// Whether sync on another connection gave `mailbox` a UIDVALIDITY other than `selected` since
+/// it was selected, or removed it: the stored UIDs then name other messages than this session's
+/// (RFC 9051 §2.3.1.1).
+fn renumbered(
+    store: &impl LocalStore,
+    account: AccountId,
+    mailbox: MailboxId,
+    selected: UidValidity,
+) -> Result<bool> {
+    let stored = store
+        .mailboxes(account)?
+        .into_iter()
+        .find(|(id, _)| *id == mailbox)
+        .and_then(|(_, m)| m.sync);
+    Ok(stored.map(|s| s.uid_validity) != Some(selected))
 }
 
 fn save(
@@ -185,8 +213,8 @@ fn save(
 }
 
 /// The message to read: from the store, or else fetched and stored. A message over 2 MiB comes
-/// with its text parts only, its attachments left on the server for [`fetch_source`], unless it
-/// is signed or encrypted with OpenPGP. Unlike [`fetch_bodies`] it tries at once, however often
+/// with its text parts only, its attachments left on the server for [`fetch_source`] and listed
+/// as in [`fetch_bodies`], unless it is signed or encrypted with OpenPGP. Unlike [`fetch_bodies`] it tries at once, however often
 /// the message failed before, and fetches the whole message when its structure can't be read.
 pub async fn fetch_body(
     imap: &mut impl ImapSession,
@@ -309,7 +337,8 @@ fn retry_after(failures: u32) -> Duration {
     }
 }
 
-/// What to fetch of a message: all of it, or its header and text parts.
+/// What to fetch of a message: all of it, or its header, the MIME header of each part and the
+/// content of its text parts.
 fn plan(structure: &MessageStructure) -> Vec<Section> {
     let body = &structure.body;
     let pgp = matches!(
@@ -323,27 +352,26 @@ fn plan(structure: &MessageStructure) -> Vec<Section> {
     if is_text(body) {
         plan.push(Section::Text);
     }
-    text_sections(body, &mut Vec::new(), &mut plan);
+    part_sections(body, &mut Vec::new(), &mut plan);
     plan
 }
 
-fn text_sections(part: &BodyPart, path: &mut Vec<u32>, plan: &mut Vec<Section>) {
+fn part_sections(part: &BodyPart, path: &mut Vec<u32>, plan: &mut Vec<Section>) {
     for (n, child) in (1..).zip(&part.parts) {
         path.push(n);
-        if is_text(child) {
-            plan.extend([Section::Mime(path.clone()), Section::Part(path.clone())]);
+        if child.parts.is_empty() {
+            plan.push(Section::Mime(path.clone()));
         }
-        text_sections(child, path, plan);
+        if is_text(child) {
+            plan.push(Section::Part(path.clone()));
+        }
+        part_sections(child, path, plan);
         path.pop();
     }
 }
 
 fn is_text(part: &BodyPart) -> bool {
     part.parts.is_empty() && part.content_type.starts_with("text/") && !part.attachment
-}
-
-fn is_readable(part: &BodyPart) -> bool {
-    is_text(part) || part.parts.iter().any(is_readable)
 }
 
 struct Batch<'a> {
@@ -395,8 +423,9 @@ fn part_at<'a>(body: &'a BodyPart, path: &[u32]) -> Option<&'a BodyPart> {
 }
 
 /// The message as read without its attachments, from `sections` fetched by `plan`: its header
-/// without the MIME fields, then its text parts inside the multiparts that held them, under
-/// boundaries that occur nowhere in the fetched bytes.
+/// without the MIME fields, then its parts inside the multiparts that held them, under
+/// boundaries that occur nowhere in the fetched bytes. The other parts keep their MIME header,
+/// so they are still listed, and have an empty body.
 fn readable(body: &BodyPart, plan: &[Section], sections: &[Vec<u8>]) -> Vec<u8> {
     let fetched = |wanted: &Section| {
         plan.iter()
@@ -408,14 +437,13 @@ fn readable(body: &BodyPart, plan: &[Section], sections: &[Vec<u8>]) -> Vec<u8> 
     if plan.contains(&Section::Text) {
         return [header, fetched(&Section::Text)].concat();
     }
-    let mut out = without_mime_fields(header);
-    if is_readable(body) {
-        out.extend_from_slice(b"MIME-Version: 1.0\r\n");
-        let boundary = unused_boundary(sections);
-        write_multipart(body, &mut Vec::new(), &fetched, &boundary, &mut out);
-    } else {
-        out.extend_from_slice(b"\r\n");
+    if body.parts.is_empty() {
+        return left_out(header, body);
     }
+    let mut out = without_mime_fields(header);
+    out.extend_from_slice(b"MIME-Version: 1.0\r\n");
+    let boundary = unused_boundary(sections);
+    write_multipart(body, &mut Vec::new(), &fetched, &boundary, &mut out);
     out
 }
 
@@ -435,16 +463,19 @@ fn write_multipart<'a>(
         )
         .as_bytes(),
     );
-    for (n, child) in (1..).zip(&part.parts).filter(|(_, c)| is_readable(c)) {
+    for (n, child) in (1..).zip(&part.parts) {
         path.push(n);
         out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        if is_text(child) {
-            let mime = fetched(&Section::Mime(path.clone())).trim_ascii_end();
+        let mime = fetched(&Section::Mime(path.clone()));
+        if !child.parts.is_empty() {
+            write_multipart(child, path, fetched, base, out);
+        } else if is_text(child) {
+            let mime = mime.trim_ascii_end();
             out.extend_from_slice(mime);
             out.extend_from_slice(if mime.is_empty() { b"\r\n" } else { b"\r\n\r\n" });
             out.extend_from_slice(fetched(&Section::Part(path.clone())));
         } else {
-            write_multipart(child, path, fetched, base, out);
+            out.extend_from_slice(&left_out(mime, child));
         }
         out.extend_from_slice(b"\r\n");
         path.pop();
@@ -469,23 +500,65 @@ fn unused_boundary(sections: &[Vec<u8>]) -> String {
 
 /// The header fields up to the blank line, without those that describe the body's MIME type.
 fn without_mime_fields(header: &[u8]) -> Vec<u8> {
+    fields(header)
+        .into_iter()
+        .filter(|field| !MIME_FIELDS.iter().any(|name| is_named(field, name)))
+        .flat_map(|field| [field, b"\r\n"])
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+/// A part left on the server, `header` being its MIME header: that header, with the size the
+/// part has decoded as the RFC 2183 `size` parameter of its Content-Disposition, and an empty
+/// body.
+fn left_out(header: &[u8], part: &BodyPart) -> Vec<u8> {
+    let fields = fields(header);
+    let field = |name| fields.iter().find(|f| is_named(f, name));
+    let base64 = field("Content-Transfer-Encoding")
+        .is_some_and(|f| f.to_ascii_lowercase().windows(6).any(|w| w == b"base64"));
+    let size = if base64 { part.size / 4 * 3 } else { part.size };
     let mut out = Vec::new();
-    let mut skipping = false;
+    if field("Content-Type").is_none() {
+        out.extend_from_slice(format!("Content-Type: {}\r\n", part.content_type).as_bytes());
+    }
+    for field in &fields {
+        out.extend_from_slice(field);
+        if is_named(field, "Content-Disposition") {
+            out.extend_from_slice(format!(";\r\n size={size}").as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+    if field("Content-Disposition").is_none() {
+        out.extend_from_slice(format!("Content-Disposition: inline; size={size}\r\n").as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// The fields of `header` up to the blank line, each with its folded lines and without its
+/// final line break.
+fn fields(header: &[u8]) -> Vec<&[u8]> {
+    let mut fields = Vec::new();
+    let (mut start, mut end) = (0, 0);
     for line in header.split_inclusive(|&b| b == b'\n') {
         if line.trim_ascii().is_empty() {
             break;
         }
-        if !line.starts_with(b" ") && !line.starts_with(b"\t") {
-            let name = line.split(|&b| b == b':').next().unwrap_or_default().trim_ascii();
-            skipping = MIME_FIELDS
-                .iter()
-                .any(|f| name.eq_ignore_ascii_case(f.as_bytes()));
+        if end > start && !line.starts_with(b" ") && !line.starts_with(b"\t") {
+            fields.push(header[start..end].trim_ascii_end());
+            start = end;
         }
-        if !skipping {
-            out.extend_from_slice(line);
-        }
+        end += line.len();
     }
-    out
+    if end > start {
+        fields.push(header[start..end].trim_ascii_end());
+    }
+    fields
+}
+
+fn is_named(field: &[u8], name: &str) -> bool {
+    let field_name = field.split(|&b| b == b':').next().unwrap_or_default();
+    field_name.trim_ascii().eq_ignore_ascii_case(name.as_bytes())
 }
 
 #[cfg(test)]
@@ -561,6 +634,10 @@ mod tests {
             b"Caf=C3=A9".to_vec(),
             b"Content-Type: text/html; charset=utf-8\r\n\r\n".to_vec(),
             b"<p>Caf\xc3\xa9</p>".to_vec(),
+            b"Content-Type: application/pdf; name=\"report.pdf\"\r\n\
+              Content-Disposition: attachment;\r\n filename=\"report.pdf\"\r\n\
+              Content-Transfer-Encoding: base64\r\n\r\n"
+                .to_vec(),
         ];
         (plan, sections)
     }
@@ -576,7 +653,7 @@ mod tests {
     }
 
     #[test]
-    fn large_message_fetches_its_header_and_text_parts_only() {
+    fn large_message_fetches_its_text_parts_and_the_mime_header_of_the_others() {
         assert_eq!(
             plan(&structure(1, 6 * MIB, report())),
             [
@@ -585,6 +662,7 @@ mod tests {
                 Section::Part(vec![1, 1]),
                 Section::Mime(vec![1, 2]),
                 Section::Part(vec![1, 2]),
+                Section::Mime(vec![2]),
             ]
         );
     }
@@ -637,7 +715,6 @@ mod tests {
             message.body_text(0).map(|t| t.into_owned()),
             message.body_html(0).map(|t| t.into_owned()),
             message.subject().map(str::to_owned),
-            message.attachments().count(),
         );
         assert_eq!(
             read,
@@ -645,8 +722,45 @@ mod tests {
                 Some("Café".to_owned()),
                 Some("<p>Café</p>".to_owned()),
                 Some("Report".to_owned()),
-                0
             )
+        );
+    }
+
+    #[test]
+    fn readable_message_lists_the_attachment_with_its_decoded_size() {
+        let (plan, sections) = report_sections();
+        let readable = readable(&report(), &plan, &sections);
+        let message = MessageParser::new().parse(&readable).unwrap();
+        let listed: Vec<_> = message
+            .attachments()
+            .map(|a| {
+                let size = a.content_disposition().and_then(|d| d.attribute("size"));
+                (
+                    a.attachment_name().map(str::to_owned),
+                    a.content_type().and_then(|t| t.subtype()).map(str::to_owned),
+                    size.map(str::to_owned),
+                    a.decoded_len(),
+                )
+            })
+            .collect();
+        let decoded = (5 * MIB / 4 * 3).to_string();
+        assert_eq!(
+            listed,
+            [(
+                Some("report.pdf".to_owned()),
+                Some("pdf".to_owned()),
+                Some(decoded),
+                0
+            )]
+        );
+    }
+
+    #[test]
+    fn left_out_part_without_a_mime_header_keeps_its_type() {
+        let left = left_out(b"", &leaf("image/png", 9));
+        assert_eq!(
+            left,
+            b"Content-Type: image/png\r\nContent-Disposition: inline; size=9\r\n\r\n"
         );
     }
 
@@ -680,10 +794,14 @@ mod tests {
     }
 
     #[test]
-    fn readable_message_without_text_is_its_header() {
+    fn readable_message_without_text_is_its_header_with_the_size() {
         let header = b"Subject: Zip\r\nContent-Type: application/zip\r\n\r\n".to_vec();
         let readable = readable(&attachment("application/zip", 9), &[Section::Header], &[header]);
-        assert_eq!(readable, b"Subject: Zip\r\n\r\n");
+        assert_eq!(
+            readable,
+            b"Subject: Zip\r\nContent-Type: application/zip\r\n\
+              Content-Disposition: inline; size=9\r\n\r\n"
+        );
     }
 
     #[test]

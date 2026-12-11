@@ -34,6 +34,7 @@ struct State {
     unreadable: Vec<(String, Uid)>,
     fetched: Vec<UidRange>,
     section_fetches: Vec<Vec<Uid>>,
+    after_section_fetch: Option<Box<dyn FnOnce() + Send>>,
     condstore: bool,
     qresync: bool,
     idle: bool,
@@ -70,6 +71,7 @@ impl FakeServer {
                 unreadable: Vec::new(),
                 fetched: Vec::new(),
                 section_fetches: Vec::new(),
+                after_section_fetch: None,
                 condstore: true,
                 qresync: true,
                 idle: true,
@@ -122,6 +124,12 @@ impl FakeServer {
     /// The UIDs of each `fetch_sections` since the last call.
     pub fn take_section_fetches(&self) -> Vec<Vec<Uid>> {
         std::mem::take(&mut self.lock().section_fetches)
+    }
+
+    /// Runs `hook` once, as soon as the next `fetch_sections` of any session has answered, as
+    /// another connection would between two fetches.
+    pub fn after_next_section_fetch(&self, hook: impl FnOnce() + Send + 'static) {
+        self.lock().after_section_fetch = Some(Box::new(hook));
     }
 
     /// The ranges `fetch_summaries` was asked for since the last call.
@@ -443,7 +451,8 @@ impl ImapSession for FakeSession {
     ) -> Result<Vec<(Uid, Vec<Vec<u8>>)>> {
         self.server.injected_failure("fetch_sections")?;
         self.server.lock().section_fetches.push(uids.to_vec());
-        self.raw_messages(uids)?
+        let fetched = self
+            .raw_messages(uids)?
             .into_iter()
             .map(|(uid, raw)| {
                 let parts = sections.iter().map(|s| section(&raw, s)).collect::<Option<_>>();
@@ -452,7 +461,12 @@ impl ImapSession for FakeSession {
                     parts.ok_or_else(|| Error::Protocol("no such section".into()))?,
                 ))
             })
-            .collect()
+            .collect();
+        let hook = self.server.lock().after_section_fetch.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        fetched
     }
 
     async fn store_flags(&mut self, uids: &[Uid], mode: StoreMode, flags: &Flags) -> Result<()> {
