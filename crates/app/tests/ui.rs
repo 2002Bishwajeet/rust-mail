@@ -693,7 +693,7 @@ async fn the_command_palette_opens_with_its_key(cx: &mut TestAppContext) {
 async fn a_message_whose_body_is_not_downloaded_says_so_while_offline_until_it_arrives(
     cx: &mut TestAppContext,
 ) {
-    let newest = envelope("Not downloaded yet", SystemTime::now());
+    let newest = envelope("Not downloaded yet", SystemTime::now() + Duration::from_secs(60));
     let mut added = Vec::new();
     let opened = open_with(cx, |store| added = seed_with(store, vec![(100, newest)])).await;
     let message = added[0];
@@ -794,7 +794,10 @@ async fn the_arrow_keys_scroll_the_reader_a_line_and_the_page_keys_a_page(cx: &m
 async fn the_page_keys_scroll_a_plain_text_body(cx: &mut TestAppContext) {
     let mut added = Vec::new();
     let Opened { window, .. } = &open_with(cx, |store| {
-        added = seed_with(store, vec![(100, envelope("Long", SystemTime::now()))]);
+        added = seed_with(
+            store,
+            vec![(100, envelope("Long", SystemTime::now() + Duration::from_secs(60)))],
+        );
         let long = "A line of the message\r\n".repeat(400);
         let raw = format!("Content-Type: text/plain\r\n\r\n{long}");
         store.save_body(added[0], raw.as_bytes()).unwrap();
