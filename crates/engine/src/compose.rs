@@ -127,7 +127,9 @@ pub fn is_valid_email(email: &str) -> bool {
         && domain.contains('.')
         && !domain.starts_with('.')
         && !domain.ends_with('.')
-        && !email.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';'))
+        && !email
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';'))
 }
 
 const FILE_EXTENSIONS: [&str; 18] = [
@@ -145,9 +147,7 @@ pub fn mentions_attachment(text: &str) -> bool {
         .flat_map(str::split_whitespace)
         .filter(|word| !word.contains("://") && !word.to_lowercase().starts_with("www."))
         .any(|word| {
-            let word = word
-                .trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase();
+            let word = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
             word.starts_with("attach") || word.starts_with("enclos") || names_a_file(&word)
         })
 }
@@ -232,7 +232,15 @@ mod tests {
     #[test]
     fn deliverable_addresses_are_valid() {
         let valid = ["ada@example.org", "a.b+c@mail.example.co.uk"];
-        let invalid = ["ada", "@example.org", "ada@", "ada@localhost", "ada@@x.org", "a da@x.org", "ada@x.org."];
+        let invalid = [
+            "ada",
+            "@example.org",
+            "ada@",
+            "ada@localhost",
+            "ada@@x.org",
+            "a da@x.org",
+            "ada@x.org.",
+        ];
         assert_eq!(
             (
                 valid.iter().all(|email| is_valid_email(email)),

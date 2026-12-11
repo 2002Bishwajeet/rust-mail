@@ -782,7 +782,9 @@ mod tests {
                 .unwrap();
         }
         let lately = person("", "x-lately@example.com");
-        store.record_sent("new1", std::slice::from_ref(&lately), now).unwrap();
+        store
+            .record_sent("new1", std::slice::from_ref(&lately), now)
+            .unwrap();
         store.record_sent("new2", &[lately], now).unwrap();
         assert_eq!(
             emails(store.suggest("x", 5).unwrap()),

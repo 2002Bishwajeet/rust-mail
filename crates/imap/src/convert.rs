@@ -631,7 +631,8 @@ mod tests {
 
     #[test]
     fn a_list_id_among_the_fields_marks_bulk_mail_and_is_no_reference() {
-        let header = "References: <30@corpus.rust-mail.test>\r\nList-Id: Users <users.rust-mail.test>\r\n\r\n";
+        let header =
+            "References: <30@corpus.rust-mail.test>\r\nList-Id: Users <users.rust-mail.test>\r\n\r\n";
         let line = format!(
             "* 29 FETCH (UID 29 FLAGS () ENVELOPE {ENVELOPE} BODY[HEADER.FIELDS (REFERENCES LIST-ID)] {{{}}}\r\n{header})\r\n",
             header.len()

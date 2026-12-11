@@ -28,7 +28,8 @@ pub use error::{Error, Result};
 pub use identity::{Identities, Identity};
 pub use imap::{IdleEvent, ImapSession};
 pub use notifications::{
-    Alert, AlertId, AlertKind, InboxChange, InboxChanges, MailKey, NewMail, Notifier, SUMMARY_OVER, is_automated,
+    Alert, AlertId, AlertKind, InboxChange, InboxChanges, MailKey, NewMail, Notifier, SUMMARY_OVER,
+    is_automated,
 };
 pub use pacing::{Check, Pacing, server_busy};
 pub use search::{Day, Query, Searchable, Term};

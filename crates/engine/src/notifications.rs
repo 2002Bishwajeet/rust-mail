@@ -136,7 +136,9 @@ impl Notifier {
             }
         }
         if let Some(first) = alerts.first_mut() {
-            first.sound = fresh.iter().any(|m| m.from.as_ref().is_some_and(|from| !is_automated(from)));
+            first.sound = fresh
+                .iter()
+                .any(|m| m.from.as_ref().is_some_and(|from| !is_automated(from)));
         }
         alerts
     }
