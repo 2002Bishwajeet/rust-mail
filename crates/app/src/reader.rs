@@ -774,37 +774,37 @@ mod tests {
         assert_eq!((ssh, https.as_deref()), (None, Some("https://example.com/")));
     }
 
+    fn revealed(scroll_top: f32, height: f32, top: f32, bottom: f32) -> f32 {
+        f32::from(revealed_scroll_top(
+            px(scroll_top),
+            px(height),
+            px(top),
+            px(bottom),
+        ))
+    }
+
     #[test]
     fn a_visible_link_keeps_the_scroll_position() {
-        assert_eq!(
-            revealed_scroll_top(px(100.), px(500.), px(200.), px(220.)),
-            px(100.)
-        );
+        assert_eq!(revealed(100., 500., 200., 220.), 100.);
     }
 
     #[test]
     fn a_link_above_the_viewport_scrolls_to_its_top() {
-        assert_eq!(revealed_scroll_top(px(100.), px(500.), px(40.), px(60.)), px(40.));
+        assert_eq!(revealed(100., 500., 40., 60.), 40.);
     }
 
     #[test]
     fn a_link_below_the_viewport_scrolls_until_its_bottom_shows() {
-        assert_eq!(
-            revealed_scroll_top(px(100.), px(500.), px(900.), px(920.)),
-            px(420.)
-        );
+        assert_eq!(revealed(100., 500., 900., 920.), 420.);
     }
 
     #[test]
     fn a_link_taller_than_the_viewport_shows_its_top() {
-        assert_eq!(
-            revealed_scroll_top(px(0.), px(500.), px(900.), px(1600.)),
-            px(900.)
-        );
+        assert_eq!(revealed(0., 500., 900., 1600.), 900.);
     }
 
     const FAR_APART_LINKS: &str = r#"<p><a href="https://example.com/near">Near</a></p>
-        <div style="height:3000px"></div>
+        <div style="height:1500px"></div>
         <p><a href="https://example.com/far">Far</a></p>"#;
 
     async fn focused_reader(cx: &mut TestAppContext, html: &str) -> AnyWindowHandle {
