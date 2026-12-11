@@ -12,6 +12,8 @@ use crate::{
 
 /// Messages up to this size are fetched whole.
 const WHOLE_UP_TO: u64 = 2 * 1024 * 1024;
+/// Text parts of a large message over this are left on the server like attachments.
+const TEXT_PART_UP_TO: u64 = 1024 * 1024;
 /// Estimated bytes of planned messages that share one FETCH.
 const BATCH_BYTES: u64 = 8 * 1024 * 1024;
 /// OpenPGP messages over this are left for [`fetch_body`], which reads them in chunks.
@@ -397,7 +399,10 @@ fn part_sections(part: &BodyPart, path: &mut Vec<u32>, plan: &mut Vec<Section>) 
 }
 
 fn is_text(part: &BodyPart) -> bool {
-    part.parts.is_empty() && part.content_type.starts_with("text/") && !part.attachment
+    part.parts.is_empty()
+        && part.content_type.starts_with("text/")
+        && !part.attachment
+        && part.size <= TEXT_PART_UP_TO
 }
 
 struct Batch<'a> {
@@ -704,8 +709,23 @@ mod tests {
     }
 
     #[test]
+    fn oversized_text_part_is_left_out_like_an_attachment() {
+        let body = multipart("mixed", vec![leaf("text/plain", 10), leaf("text/csv", 3 * MIB)]);
+        let plan = plan(&structure(1, 3 * MIB, body));
+        assert!(plan.contains(&Section::Part(vec![1])), "{plan:?}");
+        assert!(!plan.contains(&Section::Part(vec![2])), "{plan:?}");
+        assert!(plan.contains(&Section::Mime(vec![2])), "{plan:?}");
+    }
+
+    #[test]
+    fn oversized_single_part_text_fetches_the_header_only() {
+        let plan = plan(&structure(1, 3 * MIB, leaf("text/csv", 3 * MIB)));
+        assert_eq!(plan, [Section::Header]);
+    }
+
+    #[test]
     fn large_single_part_text_fetches_header_and_text() {
-        let plan = plan(&structure(1, 3 * MIB, leaf("text/plain", 3 * MIB)));
+        let plan = plan(&structure(1, 3 * MIB, leaf("text/plain", MIB)));
         assert_eq!(plan, [Section::Header, Section::Text]);
     }
 
@@ -851,8 +871,8 @@ mod tests {
 
     #[test]
     fn message_over_a_batch_goes_alone() {
-        let text = |n| structure(n, 9 * MIB, leaf("text/plain", 9 * MIB));
-        let structures = [text(1), text(2)];
+        let signed = |n| structure(n, 9 * MIB, multipart("signed", vec![report()]));
+        let structures = [signed(1), signed(2)];
         let sizes: Vec<usize> = batches(&structures).iter().map(|b| b.messages.len()).collect();
         assert_eq!(sizes, [1, 1]);
     }
