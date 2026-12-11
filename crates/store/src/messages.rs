@@ -1,10 +1,10 @@
 use std::collections::HashMap;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use engine::{
     Account, AccountId, Action, Address, Envelope, FlagUpdate, Flags, Identities, Identity, Mailbox,
     MailboxId, MailboxRole, MessageId, MessageSummary, ModSeq, StoreMode, SyncState, ThreadId, TlsMode, Uid,
-    UidValidity,
+    UidValidity, WantedBody,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -352,16 +352,7 @@ impl Store {
 
     /// Stores the raw message compressed and indexes `text`, its readable body.
     pub fn set_body(&mut self, id: MessageId, raw: &[u8], text: &str) -> Result<()> {
-        let tx = self.write()?;
-        let message = load(&tx, id)?.ok_or(Error::NoSuchMessage(id.0))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO bodies (message_id, raw) VALUES (?1, ?2)",
-            params![id.0, miniz_oxide::deflate::compress_to_vec(raw, 6)],
-        )?;
-        tx.execute("UPDATE messages SET body_fetched = 1 WHERE id = ?1", [id.0])?;
-        index(&tx, id.0, &message.envelope, text)?;
-        tx.commit()?;
-        Ok(())
+        self.write_body(id, raw, text, true)
     }
 
     /// Stores the raw message compressed and indexes its readable text.
@@ -369,20 +360,84 @@ impl Store {
         self.set_body(id, raw, &mail_mime::parse(raw).plain_text())
     }
 
-    /// The raw message, if its body has been fetched.
+    /// Stores `readable`, the message without its attachments, and indexes its text, unless the
+    /// raw message is stored already.
+    pub fn save_text_parts(&mut self, id: MessageId, readable: &[u8]) -> Result<()> {
+        self.write_body(id, readable, &mail_mime::parse(readable).plain_text(), false)
+    }
+
+    fn write_body(&mut self, id: MessageId, body: &[u8], text: &str, complete: bool) -> Result<()> {
+        let tx = self.write()?;
+        let message = load(&tx, id)?.ok_or(Error::NoSuchMessage(id.0))?;
+        let written = tx.execute(
+            "INSERT INTO bodies (message_id, raw, complete) VALUES (?1, ?2, ?3)
+             ON CONFLICT (message_id) DO UPDATE SET raw = ?2, complete = ?3 WHERE ?3 OR NOT complete",
+            params![id.0, miniz_oxide::deflate::compress_to_vec(body, 6), complete],
+        )?;
+        if written > 0 {
+            tx.execute(
+                "UPDATE messages SET body_fetched = 1, body_failures = 0, body_retry_at = NULL
+                 WHERE id = ?1",
+                [id.0],
+            )?;
+            index(&tx, id.0, &message.envelope, text)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The stored message to read: the raw message, or the message without its attachments.
     pub fn body(&self, id: MessageId) -> Result<Option<Vec<u8>>> {
-        let compressed: Option<Vec<u8>> = self
-            .conn
-            .query_row("SELECT raw FROM bodies WHERE message_id = ?1", [id.0], |row| {
-                row.get(0)
-            })
-            .optional()?;
+        self.stored_body(id, "SELECT raw FROM bodies WHERE message_id = ?1")
+    }
+
+    /// The raw message, if it is stored whole.
+    pub fn source(&self, id: MessageId) -> Result<Option<Vec<u8>>> {
+        self.stored_body(id, "SELECT raw FROM bodies WHERE message_id = ?1 AND complete")
+    }
+
+    fn stored_body(&self, id: MessageId, sql: &str) -> Result<Option<Vec<u8>>> {
+        let compressed: Option<Vec<u8>> = self.conn.query_row(sql, [id.0], |row| row.get(0)).optional()?;
         compressed
             .map(|data| {
                 miniz_oxide::inflate::decompress_to_vec(&data)
                     .map_err(|e| Error::Database(format!("corrupt body of message {}: {e}", id.0)))
             })
             .transpose()
+    }
+
+    /// Up to `limit` messages of `mailbox` without a body whose next background fetch is due at
+    /// `now`, the highest UID first.
+    pub fn bodies_wanted(
+        &self,
+        mailbox: MailboxId,
+        now: SystemTime,
+        limit: usize,
+    ) -> Result<Vec<WantedBody>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.id, c.uid, m.body_failures FROM mailbox_messages c
+             JOIN messages m ON m.id = c.message_id
+             WHERE c.mailbox_id = ?1 AND c.uid IS NOT NULL AND NOT m.body_fetched
+             AND (m.body_retry_at IS NULL OR m.body_retry_at <= ?2)
+             ORDER BY c.uid DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![mailbox.0, unix_seconds(now), limit], |row| {
+            Ok(WantedBody {
+                message: MessageId(row.get(0)?),
+                uid: non_zero(Uid::new(row.get(1)?))?,
+                failures: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Records `failures` failed background fetches of the body, the next not before `retry_at`.
+    pub fn body_failed(&mut self, id: MessageId, failures: u32, retry_at: SystemTime) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET body_failures = ?2, body_retry_at = ?3 WHERE id = ?1",
+            params![id.0, failures, unix_seconds(retry_at)],
+        )?;
+        Ok(())
     }
 
     /// Messages whose sender, recipients, subject or body have a word starting with each word
@@ -675,6 +730,10 @@ fn address_text(list: &[Address]) -> String {
         .flat_map(|a| a.name.as_deref().into_iter().chain([a.email.as_str()]))
         .collect();
     words.join(" ")
+}
+
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 pub(crate) fn non_zero<T>(value: Option<T>) -> rusqlite::Result<T> {

@@ -2,15 +2,14 @@ use std::convert::Infallible;
 use std::future::poll_fn;
 use std::pin::pin;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::{
     AccountId, Action, Error, FlagUpdate, IdleEvent, ImapSession, Mailbox, MailboxId, MailboxRole, MessageId,
-    MessageSummary, Result, SavedDraft, SyncState, Uid, UidRange, replay,
+    MessageSummary, Result, SavedDraft, SyncState, Uid, UidRange, WantedBody, replay,
 };
 
 const UIDS_PER_FETCH: usize = 200;
-const BODY_CHUNK: u32 = 1024 * 1024;
 /// Under the 29 minutes after which RFC 2177 lets a server log out an idle client.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(25 * 60);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -67,14 +66,33 @@ pub trait LocalStore {
     /// the moved messages.
     fn settle_moves(&mut self, mailbox: MailboxId) -> Result<()>;
 
-    /// The raw message, when its body is stored.
+    /// The stored message to read: the raw message, or what [`save_text_parts`] stored.
+    ///
+    /// [`save_text_parts`]: LocalStore::save_text_parts
     fn body(&self, message: MessageId) -> Result<Option<Vec<u8>>>;
+
+    /// The raw message, when it is stored whole.
+    fn source(&self, message: MessageId) -> Result<Option<Vec<u8>>>;
 
     /// A mailbox holding `message`, and its UID there.
     fn copy_of(&self, message: MessageId) -> Result<Option<(Mailbox, Uid)>>;
 
-    /// Stores the raw message and makes its text searchable.
+    /// Stores the raw message and makes its text searchable; [`Error::NotFound`] when `message`
+    /// is no longer stored.
     fn save_body(&mut self, message: MessageId, raw: &[u8]) -> Result<()>;
+
+    /// Stores `readable`, the message with its attachments left out, and makes its text
+    /// searchable, unless the raw message is stored already; [`Error::NotFound`] when `message`
+    /// is no longer stored.
+    fn save_text_parts(&mut self, message: MessageId, readable: &[u8]) -> Result<()>;
+
+    /// Up to `limit` messages of `mailbox` stored without a body whose next background attempt
+    /// is due at `now`, the highest UID first.
+    fn bodies_wanted(&self, mailbox: MailboxId, now: SystemTime, limit: usize) -> Result<Vec<WantedBody>>;
+
+    /// Records that the background fetch of `message`'s body failed `failures` times, and holds
+    /// off the next attempt until `retry_at`.
+    fn body_failed(&mut self, message: MessageId, failures: u32, retry_at: SystemTime) -> Result<()>;
 
     /// The oldest action queued for `account`, with its queue id.
     fn next_action(&self, account: AccountId) -> Result<Option<(u64, Action)>>;
@@ -160,7 +178,11 @@ async fn sync_listed(
     Ok(())
 }
 
-fn report_failure(result: Result<()>, mailbox: String, on_event: &mut impl FnMut(SyncEvent)) -> Result<()> {
+pub(crate) fn report_failure(
+    result: Result<()>,
+    mailbox: String,
+    on_event: &mut impl FnMut(SyncEvent),
+) -> Result<()> {
     match result {
         Err(error @ (Error::Network(_) | Error::Auth(_))) => Err(error),
         Ok(()) | Err(Error::NotFound(_)) => Ok(()),
@@ -307,37 +329,6 @@ fn new_uid_batches(from: Uid, until: Uid) -> Vec<UidRange> {
         end = start;
     }
     ranges
-}
-
-/// The raw message: from the store, or else fetched from the server in chunks and stored.
-pub async fn fetch_body(
-    imap: &mut impl ImapSession,
-    store: &mut impl LocalStore,
-    message: MessageId,
-) -> Result<Vec<u8>> {
-    if let Some(raw) = store.body(message)? {
-        return Ok(raw);
-    }
-    let (mailbox, uid) = store
-        .copy_of(message)?
-        .ok_or_else(|| Error::NotFound(format!("message {}", message.0)))?;
-    let state = imap.select(&mailbox.name).await?;
-    if mailbox.sync.map(|s| s.uid_validity) != Some(state.uid_validity) {
-        return Err(Error::UidValidityChanged {
-            mailbox: mailbox.name,
-        });
-    }
-    let mut raw = Vec::new();
-    loop {
-        let chunk = imap.fetch_body_chunk(uid, raw.len() as u64, BODY_CHUNK).await?;
-        let last = chunk.len() < BODY_CHUNK as usize;
-        raw.extend_from_slice(&chunk);
-        if last {
-            break;
-        }
-    }
-    store.save_body(message, &raw)?;
-    Ok(raw)
 }
 
 /// Keeps `account` in step on a connection of its own, opened by `connect`. Over and over, it

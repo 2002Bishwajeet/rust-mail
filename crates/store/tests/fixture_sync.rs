@@ -4,13 +4,13 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use common::{key, open};
 use engine::{
-    AccountId, Action, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxId, MailboxRole,
-    MessageSummary, Messages, ModSeq, Result, StoreMode, SyncEvent, SyncState, Uid, UidRange, UidValidity,
-    fetch_body, sync_account, watch_inbox,
+    AccountId, Action, ByteBudget, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxId,
+    MailboxRole, MessageStructure, MessageSummary, Messages, ModSeq, Result, Section, StoreMode, SyncEvent,
+    SyncState, Uid, UidRange, UidValidity, fetch_bodies, fetch_body, fetch_source, sync_account, watch_inbox,
 };
 use fixture::{ALICE, Account, BOB};
 use imap::Session;
@@ -397,6 +397,18 @@ impl ImapSession for Imap {
         self.session.fetch_body_chunk(uid, offset, max_len).await
     }
 
+    async fn fetch_structures(&mut self, uids: &[Uid]) -> Result<Vec<MessageStructure>> {
+        self.session.fetch_structures(uids).await
+    }
+
+    async fn fetch_sections(
+        &mut self,
+        uids: &[Uid],
+        sections: &[Section],
+    ) -> Result<Vec<(Uid, Vec<Vec<u8>>)>> {
+        self.session.fetch_sections(uids, sections).await
+    }
+
     async fn store_flags(&mut self, uids: &[Uid], mode: StoreMode, flags: &Flags) -> Result<()> {
         self.session.store_flags(uids, mode, flags).await
     }
@@ -777,4 +789,86 @@ async fn syncing_2000_messages_grows_peak_rss_by_less_than_50_mb(server: Server)
     let growth_kib = peak.saturating_sub(baseline);
     eprintln!("2000 messages: peak RSS grew {growth_kib} KiB");
     assert!(growth_kib < 50 * 1024, "peak RSS grew {growth_kib} KiB");
+}
+
+async fn fetch_all_bodies(imap: &mut impl ImapSession, store: &mut Store) -> Vec<SyncEvent> {
+    let mut events = Vec::new();
+    let budget = ByteBudget::new(16 * 1024 * 1024);
+    fetch_bodies(imap, store, &budget, ACCOUNT, SystemTime::now(), |e| {
+        events.push(e)
+    })
+    .await
+    .unwrap();
+    events
+}
+
+#[tokio::test]
+async fn background_fetch_stores_every_body_whole() {
+    if !fresh_fixture() {
+        return;
+    }
+    let mut store = open().store;
+    let mut imap = login(ALICE).await.unwrap();
+    sync(&mut imap, &mut store).await;
+    let events = fetch_all_bodies(&mut imap, &mut store).await;
+    let missing: usize = ["INBOX", "Archive", "Sent Items"]
+        .iter()
+        .map(|name| {
+            store
+                .bodies_wanted(mailbox(&store, name), SystemTime::now(), 100)
+                .unwrap()
+                .len()
+        })
+        .sum();
+    let pgp = store.source(at(&store, "INBOX", 27).id).unwrap();
+    assert_eq!(
+        (events, missing, pgp),
+        (Vec::new(), 0, Some(corpus("INBOX/27-pgp.eml")))
+    );
+}
+
+/// Over 2 MiB: a text and an HTML alternative, then a 3 MiB attachment.
+fn large_report() -> Vec<u8> {
+    let attachment = "QVRUQUNIRUQ=\r\n".repeat(3 * 1024 * 1024 / 14);
+    format!(
+        "From: Load <load@rust-mail.test>\r\nTo: Bob <bob@rust-mail.test>\r\nSubject: Large report\r\n\
+         Message-ID: <large@rust-mail.test>\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n\
+         --outer\r\nContent-Type: multipart/alternative; boundary=\"inner\"\r\n\r\n\
+         --inner\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe pelican report.\r\n\
+         --inner\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>The pelican report.</p>\r\n\
+         --inner--\r\n\
+         --outer\r\nContent-Type: application/octet-stream; name=\"data.bin\"\r\n\
+         Content-Disposition: attachment; filename=\"data.bin\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{attachment}--outer--\r\n"
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn large_message_is_fetched_without_its_attachment_until_its_source_is_asked_for() {
+    if !fresh_fixture() {
+        return;
+    }
+    let mut imap = login(BOB).await.unwrap();
+    imap.append("INBOX", &large_report(), &Flags::default())
+        .await
+        .unwrap();
+    let mut store = open().store;
+    sync(&mut imap, &mut store).await;
+    fetch_all_bodies(&mut imap, &mut store).await;
+    let id = at(&store, "INBOX", 1).id;
+    let readable = store.body(id).unwrap().unwrap();
+    let parsed = mail_mime::parse(&readable);
+    let read = (
+        parsed.text.as_deref().map(str::trim),
+        parsed.html.is_some(),
+        readable.len() < 4096,
+        store.source(id).unwrap().is_none(),
+    );
+    let source = fetch_source(&mut imap, &mut store, id).await.unwrap();
+    assert_eq!(
+        (read, source == large_report()),
+        ((Some("The pelican report."), true, true, true), true)
+    );
 }
