@@ -29,6 +29,7 @@ struct State {
     failures: Vec<(&'static str, Error)>,
     broken: Vec<(String, Error)>,
     fetched: Vec<UidRange>,
+    opened: Vec<String>,
     condstore: bool,
     qresync: bool,
     idle: bool,
@@ -63,6 +64,7 @@ impl FakeServer {
                 failures: Vec::new(),
                 broken: Vec::new(),
                 fetched: Vec::new(),
+                opened: Vec::new(),
                 condstore: true,
                 qresync: true,
                 idle: true,
@@ -109,6 +111,11 @@ impl FakeServer {
     /// The ranges `fetch_summaries` was asked for since the last call.
     pub fn take_fetched(&self) -> Vec<UidRange> {
         std::mem::take(&mut self.lock().fetched)
+    }
+
+    /// The mailboxes sessions selected since the last call, in order.
+    pub fn take_opened(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().opened)
     }
 
     /// Delivers `raw` to `mailbox` as new mail, without a session.
@@ -299,10 +306,18 @@ impl ImapSession for FakeSession {
         let condstore = state.condstore;
         let selected = state.mailbox_mut(mailbox)?;
         let (sync, seen_modseq) = (selected.sync_state(condstore), selected.highest_modseq);
+        state.opened.push(mailbox.to_owned());
         drop(state);
         self.selected = Some(mailbox.to_owned());
         self.seen_modseq = seen_modseq;
         Ok(sync)
+    }
+
+    async fn status(&mut self, mailbox: &str) -> Result<SyncState> {
+        self.server.injected_failure("status")?;
+        let mut state = self.authenticated()?;
+        let condstore = state.condstore;
+        Ok(state.mailbox_mut(mailbox)?.sync_state(condstore))
     }
 
     async fn select_qresync(
@@ -842,6 +857,14 @@ Hello.\r\n";
             .unwrap();
         session.expunge(&[uid(1)]).await.unwrap();
         assert_eq!(session.list_uids().await.unwrap(), [uid(2)]);
+    }
+
+    #[tokio::test]
+    async fn status_matches_select_without_opening_the_mailbox() {
+        let (server, mut session, selected) = inbox_with_one_message().await;
+        server.take_opened();
+        let status = session.status("INBOX").await.unwrap();
+        assert_eq!((status, server.take_opened()), (selected, vec![]));
     }
 
     #[tokio::test]

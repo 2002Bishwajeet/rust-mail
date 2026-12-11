@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use engine::{AccountId, MailKey, MailboxId, Uid};
 use gpui_kit::SharedString;
 use mail_mime::SanitizedHtml;
 
@@ -75,6 +76,19 @@ const NEWSLETTERS: [&[u8]; 5] = [
     include_bytes!("../../mime/tests/corpus/32-newsletter-promo-columns.eml"),
 ];
 
+/// Where the fake Inbox's messages live, until real data arrives with the store (#13).
+pub(crate) const FAKE_INBOX: MailboxId = MailboxId(1);
+const FAKE_ACCOUNT: AccountId = AccountId(1);
+
+/// The fake Inbox's message `uid`.
+pub(crate) fn fake_key(uid: u64) -> Option<MailKey> {
+    Some(MailKey {
+        account: FAKE_ACCOUNT,
+        mailbox: FAKE_INBOX,
+        uid: Uid::new(u32::try_from(uid).ok()?)?,
+    })
+}
+
 /// A fake message summary for the list spike (#11); real data arrives with the store.
 #[derive(Clone)]
 pub struct Message {
@@ -88,6 +102,10 @@ pub struct Message {
 }
 
 impl Message {
+    pub(crate) fn key(&self) -> Option<MailKey> {
+        fake_key(self.uid)
+    }
+
     /// "18:00" for today, "Dec 8" for earlier days.
     pub(crate) fn date_label(&self) -> SharedString {
         let minutes_since_new_year =
@@ -126,6 +144,34 @@ pub fn fake_messages(count: usize) -> Vec<Message> {
             }
         })
         .collect()
+}
+
+/// The two oldest messages of the fake Inbox, as sync would report them arriving.
+#[cfg(debug_assertions)]
+pub(crate) fn demo_mail() -> engine::InboxChange {
+    use engine::{Address, InboxChange, NewMail};
+
+    let mail = fake_messages(2)
+        .iter()
+        .filter_map(|message| {
+            let first_name = message
+                .sender
+                .split(' ')
+                .next()
+                .unwrap_or_default()
+                .to_lowercase();
+            Some(NewMail {
+                key: message.key()?,
+                from: Some(Address {
+                    name: Some(message.sender.to_string()),
+                    email: format!("{first_name}@example.org"),
+                }),
+                subject: Some(message.subject.to_string()),
+                seen: false,
+            })
+        })
+        .collect();
+    InboxChange::Arrived(mail)
 }
 
 /// The corpus newsletters as unread messages from "now", numbered on from `first_uid`.

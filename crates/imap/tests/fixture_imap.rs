@@ -115,6 +115,25 @@ async fn list_reports_special_use_roles() {
 }
 
 #[tokio::test]
+async fn status_reports_what_select_reports() {
+    if !fresh_fixture() {
+        return;
+    }
+    let mut session = login(fixture::ALICE).await;
+    let status = session.status("Archive").await.unwrap();
+    assert_eq!(status, session.select("Archive").await.unwrap());
+}
+
+#[tokio::test]
+async fn status_of_a_missing_mailbox_is_not_found() {
+    if !fresh_fixture() {
+        return;
+    }
+    let result = login(fixture::ALICE).await.status("Nope").await;
+    assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
+}
+
+#[tokio::test]
 async fn select_with_condstore_reports_highest_modseq() {
     if !fresh_fixture() {
         return;
