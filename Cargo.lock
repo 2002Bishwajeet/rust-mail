@@ -398,6 +398,7 @@ dependencies = [
  "log",
  "mail-mime",
  "mail-render",
+ "mail-smtp",
  "mail-store",
  "notify-rust",
  "rustls",

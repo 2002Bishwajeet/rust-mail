@@ -1,0 +1,36 @@
+# Against the local mail fixture, after alice.txt added alice's account to this profile: write
+# to bob from alice's Inbox, taking him from the suggestions, and send it over the fixture's SMTP
+# server (#20). The message then shows in alice's Sent. Light and dark at each step.
+wait-idle 60000
+key ctrl-k
+type alice
+key enter
+wait-idle 60000
+key c
+wait-idle
+type bob
+screenshot alice-compose-01-suggested-light.png
+appearance dark
+screenshot alice-compose-01-suggested-dark.png
+key enter
+click compose-subject
+type Lunch on Friday
+click compose-body
+type Shall we try the new place by the station at noon?
+screenshot alice-compose-02-written-dark.png
+appearance light
+screenshot alice-compose-02-written-light.png
+key ctrl-enter
+wait-idle 60000
+# The notification fades in.
+wait 500
+screenshot alice-compose-03-sent-light.png
+appearance dark
+screenshot alice-compose-03-sent-dark.png
+key ctrl-k
+type Sent – alice
+key enter
+wait-idle 60000
+screenshot alice-compose-04-in-sent-dark.png
+appearance light
+screenshot alice-compose-04-in-sent-light.png

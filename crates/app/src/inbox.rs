@@ -1,11 +1,12 @@
-//! The main window: accounts and their mailboxes, the message list with search, and the reader,
-//! all read from the local store and refreshed as the sync workers change it (SPEC §3.3–3.5).
+//! The main window: accounts and their mailboxes, the message list with search, and the reader
+//! or the compose pane, all read from the local store and refreshed as the sync workers change it
+//! (SPEC §3.3–3.6).
 
 use std::time::{Duration, SystemTime};
 
 use engine::{
-    AccountId, Action as MailAction, Flags, MailKey, MailboxId, MailboxRole, MessageId, Messages, Query,
-    StoreMode, Uid, UidValidity,
+    AccountId, Action as MailAction, Answer, Flags, MailKey, MailboxId, MailboxRole, MessageId, Messages,
+    Query, StoreMode, Uid, UidValidity,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::actions::{Confirm, SelectDown, SelectUp};
@@ -22,6 +23,7 @@ use jiff::tz::TimeZone;
 use mail_store::{Order, Store, StoredMessage, ThreadRow};
 
 use crate::components::{MailboxRow, ToolbarButton};
+use crate::compose::{self, Closed, Compose};
 use crate::mail::{BodyState, Mail, MailEvent};
 use crate::palette::{self, Entry, Run};
 use crate::reader::{
@@ -45,15 +47,19 @@ actions!(
         FocusSearch,
         OpenPalette,
         AddAccount,
-        FocusMessageList
+        FocusMessageList,
+        NewMessage,
+        Reply,
+        ReplyAll,
+        Forward
     ]
 );
 
 const LIST_KEY_CONTEXT: &str = "MessageList";
 pub(crate) const WINDOW_KEY_CONTEXT: &str = "Inbox";
-/// Single-letter keys must not fire while a text input has focus: gpui-kit's inputs set the
-/// "Input" key context.
-const TYPING_FREE_CONTEXT: &str = "Inbox && !Input";
+/// Single-letter keys must not fire while a text input or the compose pane has focus: gpui-kit's
+/// inputs set the "Input" key context.
+const TYPING_FREE_CONTEXT: &str = "Inbox && !Input && !Compose";
 const PALETTE_KEY: &str = if cfg!(target_os = "macos") {
     "cmd-k"
 } else {
@@ -77,6 +83,10 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("s", ToggleFlag, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("u", ToggleRead, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("/", FocusSearch, Some(TYPING_FREE_CONTEXT)),
+        KeyBinding::new("c", NewMessage, Some(TYPING_FREE_CONTEXT)),
+        KeyBinding::new("r", Reply, Some(TYPING_FREE_CONTEXT)),
+        KeyBinding::new("a", ReplyAll, Some(TYPING_FREE_CONTEXT)),
+        KeyBinding::new("f", Forward, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new(PALETTE_KEY, OpenPalette, Some(WINDOW_KEY_CONTEXT)),
         KeyBinding::new("escape", FocusMessageList, Some(WINDOW_KEY_CONTEXT)),
         KeyBinding::new("up", LineUp, Some(reader::KEY_CONTEXT)),
@@ -156,6 +166,11 @@ pub struct Inbox {
     /// the thread, until the user opens another.
     opened: Option<MessageId>,
     marking_read: Option<Task<()>>,
+    /// Shown over the reader while a message is written.
+    compose: Option<Entity<Compose>>,
+    compose_closed: Option<Subscription>,
+    /// Reading the message to answer before the compose pane opens.
+    opening: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -189,6 +204,9 @@ impl Inbox {
             parsing: None,
             opened: None,
             marking_read: None,
+            compose: None,
+            compose_closed: None,
+            opening: None,
             _subscriptions: subscriptions,
         };
         inbox.reload(window, cx);
@@ -210,6 +228,10 @@ impl Inbox {
         self.setup.as_ref()
     }
 
+    pub fn compose(&self) -> Option<&Entity<Compose>> {
+        self.compose.as_ref()
+    }
+
     /// Row of the selected message, if any.
     pub fn selected_row(&self, cx: &App) -> Option<usize> {
         self.list.read(cx).selected_index().map(|index| index.row)
@@ -226,6 +248,7 @@ impl Inbox {
         !self.mail.read(cx).busy()
             && self.parsing.is_none()
             && self.marking_read.is_none()
+            && self.opening.is_none()
             && !self.reader.read(cx).rendering()
             && !self.setup.as_ref().is_some_and(|setup| setup.read(cx).checking())
     }
@@ -519,6 +542,7 @@ impl Inbox {
             MailEvent::Changed => self.reload(window, cx),
             MailEvent::Body(_) => self.show_selected(cx),
             MailEvent::Problem(problem) => window.push_notification(problem.clone(), cx),
+            MailEvent::Sent => window.push_notification("Message sent.", cx),
             MailEvent::Inbox(_) => {}
         }
     }
@@ -755,6 +779,106 @@ impl Inbox {
         }
     }
 
+    /// The account a new message comes from: the shown mailbox's, or the first.
+    fn sending_account(&self, cx: &App) -> Option<AccountId> {
+        let shown = self
+            .current
+            .and_then(|current| self.account_of(current))
+            .map(|mailbox| mailbox.account);
+        shown.or_else(|| {
+            self.mail
+                .read(cx)
+                .accounts()
+                .first()
+                .map(|state| state.account.id)
+        })
+    }
+
+    fn new_message(&mut self, _: &NewMessage, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(account) = self.sending_account(cx) else {
+            return;
+        };
+        let draft = self.mail.update(cx, |mail, _| {
+            if let Some(draft) = mail.draft_for(account, None) {
+                return Some(draft);
+            }
+            let state = mail.accounts().iter().find(|state| state.account.id == account)?;
+            let draft = mail_mime::Draft::new(&state.account.identities.default_identity());
+            Some(compose::local_draft(mail.new_draft_id(), account, None, draft))
+        });
+        if let Some(draft) = draft {
+            self.open_compose(draft, window, cx);
+        }
+    }
+
+    /// Opens the draft answering the message in the reader that way, the one being written or a
+    /// new one with its headers and quote, once the message is read off the UI thread.
+    fn answer(&mut self, answer: Answer, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, message)) = self.reader.read(cx).shown() else {
+            return;
+        };
+        let mail = self.mail.read(cx);
+        if let Some(draft) = mail.draft_for(key.account, Some((message, answer))) {
+            self.open_compose(draft, window, cx);
+            return;
+        }
+        let Some(state) = mail
+            .accounts()
+            .iter()
+            .find(|state| state.account.id == key.account)
+        else {
+            return;
+        };
+        let identities = state.account.identities.clone();
+        let bodies = mail.bodies();
+        let preparing = cx.background_spawn(async move {
+            let raw = bodies
+                .read(message)?
+                .ok_or("Open the message once it has downloaded to answer it.")?;
+            let original = mail_mime::parse(&raw);
+            Ok::<_, String>(match answer {
+                Answer::Reply => mail_mime::Draft::reply(&original, &identities, false),
+                Answer::ReplyAll => mail_mime::Draft::reply(&original, &identities, true),
+                Answer::Forward => {
+                    mail_mime::Draft::forward(&original, &identities.for_reply(&original.envelope))
+                }
+            })
+        });
+        self.opening = Some(cx.spawn_in(window, async move |this, cx| {
+            let prepared = preparing.await;
+            this.update_in(cx, |this, window, cx| {
+                this.opening = None;
+                match prepared {
+                    Ok(draft) => {
+                        let id = this.mail.update(cx, |mail, _| mail.new_draft_id());
+                        let draft = compose::local_draft(id, key.account, Some((message, answer)), draft);
+                        this.open_compose(draft, window, cx);
+                    }
+                    Err(problem) => window.push_notification(problem, cx),
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn open_compose(&mut self, draft: engine::LocalDraft, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self.compose.take() {
+            open.update(cx, |open, cx| open.close(cx));
+        }
+        let mail = self.mail.clone();
+        let compose = cx.new(|cx| Compose::new(mail, draft, window, cx));
+        self.compose_closed = Some(
+            cx.subscribe_in(&compose, window, |this, _, _: &Closed, window, cx| {
+                this.compose = None;
+                this.compose_closed = None;
+                this.list.update(cx, |list, cx| list.focus(window, cx));
+                cx.notify();
+            }),
+        );
+        self.compose = Some(compose);
+        cx.notify();
+    }
+
     fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |search, cx| search.focus(window, cx));
     }
@@ -776,6 +900,10 @@ impl Inbox {
             Entry::action("Flag or unflag", ToggleFlag),
             Entry::action("Mark as read or unread", ToggleRead),
             Entry::action("Search", FocusSearch),
+            Entry::action("New message", NewMessage),
+            Entry::action("Reply", Reply),
+            Entry::action("Reply all", ReplyAll),
+            Entry::action("Forward", Forward),
             Entry::action("Next message in the thread", NextInThread),
             Entry::action("Previous message in the thread", PreviousInThread),
             Entry::action("Simplified view", ToggleSimplified),
@@ -962,7 +1090,20 @@ impl Inbox {
                 "Mark as read or unread",
                 &ToggleRead,
             ))
+            .child(button("reply", IconName::Reply, "Reply", &Reply))
+            .child(button("reply-all", IconName::ReplyAll, "Reply all", &ReplyAll))
+            .child(button("forward", IconName::Forward, "Forward", &Forward))
             .child(div().flex_1())
+            .child(
+                ToolbarButton::new(
+                    "new-message",
+                    IconName::SquarePen,
+                    "New message",
+                    &NewMessage,
+                    WINDOW_KEY_CONTEXT,
+                )
+                .icon_only(),
+            )
             .child(
                 ToolbarButton::new(
                     "palette",
@@ -1018,6 +1159,12 @@ impl Render for Inbox {
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::add_account))
+            .on_action(cx.listener(Self::new_message))
+            .on_action(cx.listener(|this, _: &Reply, window, cx| this.answer(Answer::Reply, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ReplyAll, window, cx| this.answer(Answer::ReplyAll, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &Forward, window, cx| this.answer(Answer::Forward, window, cx)))
             .on_action(cx.listener(|this, _: &FocusMessageList, window, cx| {
                 this.list.update(cx, |list, cx| list.focus(window, cx));
             }))
@@ -1027,13 +1174,14 @@ impl Render for Inbox {
             .text_color(foreground)
             .child(self.render_sidebar(compact, cx))
             .child(self.render_list_column(cx))
-            .child(
-                v_flex()
+            .child(match &self.compose {
+                Some(compose) => div().flex_1().min_w_0().child(compose.clone()),
+                None => v_flex()
                     .flex_1()
                     .min_w_0()
                     .child(self.render_toolbar(cx))
                     .child(self.reader.clone()),
-            )
+            })
             .into_any_element()
     }
 }

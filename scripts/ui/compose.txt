@@ -1,0 +1,56 @@
+# Compose (#20) on a demo account, which never syncs: reply to the newest newsletter (headers
+# summed up in one line, the quote below the text), open the headers, take a contact from the
+# suggestions, drop a file in, close with the draft kept and reopen it with r. Then write a new
+# message that mentions an attachment it lacks and has no subject, and see the questions asked
+# before sending. Light and dark at each step.
+seed 30
+wait-idle
+appearance light
+key r
+wait-idle
+screenshot compose-01-reply-light.png
+appearance dark
+screenshot compose-01-reply-dark.png
+type Thanks, this was a good read.
+click compose-header
+click compose-cc
+type ada
+screenshot compose-02-suggestions-dark.png
+appearance light
+screenshot compose-02-suggestions-light.png
+key enter
+drop compose compose-01-reply-light.png
+screenshot compose-03-attached-light.png
+appearance dark
+screenshot compose-03-attached-dark.png
+key escape
+wait-idle
+screenshot compose-04-closed-dark.png
+key r
+wait-idle
+screenshot compose-05-resumed-dark.png
+appearance light
+screenshot compose-05-resumed-light.png
+key escape
+key c
+wait-idle
+type grace
+key enter
+click compose-body
+type The notes are attached.
+key ctrl-enter
+# The dialog fades in.
+wait 500
+screenshot compose-06-no-subject-light.png
+appearance dark
+screenshot compose-06-no-subject-dark.png
+key enter
+wait 500
+screenshot compose-07-no-attachment-dark.png
+appearance light
+screenshot compose-07-no-attachment-light.png
+key escape
+wait 500
+key escape
+wait-idle
+screenshot compose-08-kept-light.png

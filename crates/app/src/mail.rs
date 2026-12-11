@@ -1,20 +1,23 @@
 //! The open profile: its store, and for each account with a saved password a worker on a
-//! background runtime that keeps the account in step (`engine::watch_inbox`) and downloads the
-//! bodies asked for (`engine::fetch_body`), each on a connection and a store connection of its
-//! own. The UI reads the store directly, except for bodies ([`Bodies`]), and hears about changes
-//! as [`MailEvent`]s.
+//! background runtime that keeps the account in step (`engine::watch_inbox`), downloads the
+//! bodies asked for (`engine::fetch_body`) and sends the drafts handed over to it, each on a
+//! connection and a store connection of its own. The UI reads the store directly, except for
+//! bodies ([`Bodies`]), and hears about changes as [`MailEvent`]s.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use engine::{
-    Account, AccountId, Action, Error, Identities, Identity, ImapSession as _, InboxChange, InboxChanges,
-    MailboxRole, MessageId, Messages, Pacing, StoreMode, SyncEvent, TlsMode, fetch_body, watch_inbox,
+    Account, AccountId, Action, Address, Delivery, Error, Identities, Identity, ImapSession as _,
+    InboxChange, InboxChanges, LocalDraft, MailboxRole, MessageId, Messages, Outbox, Pacing, StoreMode,
+    SyncEvent, TlsMode, UidValidity, fetch_body, watch_inbox,
 };
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Task};
 use imap::Session;
+use mail_mime::{Draft, NewAttachment, build_message};
+use mail_smtp::{Smtp, SmtpServer, outgoing, server_saves_sent};
 use mail_store::{Key, Store};
 use rustls::ClientConfig;
 use tokio::runtime::Runtime;
@@ -30,6 +33,9 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(300);
 /// A body connection unused for longer is closed rather than reused: sleep or a NAT may have cut
 /// it without either end noticing, and the next download would wait out `BODY_TIMEOUT` on it.
 const IDLE_CONNECTION: Duration = Duration::from_secs(60);
+/// How long mail that couldn't be sent waits before the next try, unless sync wakes it sooner.
+const SEND_RETRY: Duration = Duration::from_secs(60);
+const SUGGESTIONS: usize = 8;
 
 /// Where an account's sync stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +82,7 @@ impl AccountState {
 
 struct Worker {
     wake: Arc<Notify>,
+    send: Arc<Notify>,
     bodies: UnboundedSender<MessageId>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -94,9 +101,11 @@ pub enum MailEvent {
     Body(MessageId),
     /// Sync stored new mail in an Inbox, or saw Inbox mail read, moved or deleted.
     Inbox(InboxChange),
-    /// The server refused a change, which is undone at the next sync, or a mailbox didn't sync:
-    /// a sentence saying which and why.
+    /// The server refused a change, which is undone at the next sync, a mailbox didn't sync, or
+    /// a message wasn't sent: a sentence saying which and why.
     Problem(String),
+    /// The SMTP server accepted a message.
+    Sent,
 }
 
 /// A message body, or why it isn't here yet.
@@ -123,6 +132,17 @@ enum Report {
     Inbox(InboxChange),
     /// A newer request came in before the download started, so it never did.
     Skipped(MessageId),
+    /// What became of the drafts a send round tried.
+    Sending(AccountId, Vec<(u64, Sending)>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Sending {
+    Sent,
+    /// Still waiting to go: the server can't be reached or turned it away for now.
+    Waiting,
+    /// Back in the drafts: a sentence saying why.
+    Failed(String),
 }
 
 /// Reads stored bodies on a store connection of its own, so the UI thread never decrypts and
@@ -163,6 +183,10 @@ pub struct Mail {
     accounts: Vec<AccountState>,
     fetches: HashMap<MessageId, Fetch>,
     announced_failures: HashSet<(AccountId, String)>,
+    /// Drafts handed to a worker to send that it hasn't reported on yet.
+    sending: HashSet<u64>,
+    /// Drafts said to be waiting for the server, so a retry doesn't say it again.
+    announced_waiting: HashSet<u64>,
     runtime: Option<Runtime>,
     reports: UnboundedSender<Report>,
     _listening: Task<()>,
@@ -202,6 +226,8 @@ impl Mail {
                 accounts: Vec::new(),
                 fetches: HashMap::new(),
                 announced_failures: HashSet::new(),
+                sending: HashSet::new(),
+                announced_waiting: HashSet::new(),
                 runtime: None,
                 reports,
                 _listening: listening,
@@ -242,10 +268,11 @@ impl Mail {
             .sum()
     }
 
-    /// Whether a sync or a body download is under way.
+    /// Whether a sync, a body download or a send is under way.
     pub fn busy(&self) -> bool {
         self.accounts.iter().any(|state| state.status == Status::Syncing)
             || self.fetches.values().any(|fetch| matches!(fetch, Fetch::Pending))
+            || !self.sending.is_empty()
     }
 
     /// Picks up accounts saved in the store since it was opened.
@@ -278,20 +305,31 @@ impl Mail {
     fn start(&mut self, index: usize, password: String) {
         let state = &mut self.accounts[index];
         let login = Login::new(&state.account, password, self.profile.tls.clone());
+        let submission = Submission {
+            account: state.account.clone(),
+            server: (self.profile.smtp_server)(&state.account),
+            connect: self.profile.smtp,
+        };
         let wake = Arc::new(Notify::new());
+        let send = Arc::new(Notify::new());
         let (bodies, requests) = unbounded_channel();
         let work = run(
-            state.account.id,
             login,
+            submission,
             self.profile.database.clone(),
             self.profile.key.clone(),
-            wake.clone(),
+            (wake.clone(), send.clone()),
             requests,
             self.reports.clone(),
         );
         let task = self.runtime.get_or_insert_with(runtime).spawn(work);
         state.status = Status::Syncing;
-        state.worker = Some(Worker { wake, bodies, task });
+        state.worker = Some(Worker {
+            wake,
+            send,
+            bodies,
+            task,
+        });
     }
 
     /// Applies `action` to the store at once and queues it for the server.
@@ -310,6 +348,144 @@ impl Mail {
         cx.emit(MailEvent::Changed);
         cx.notify();
         Ok(())
+    }
+
+    /// A few known addresses or names starting with `prefix`, the most written to first.
+    pub fn suggest(&self, prefix: &str) -> Vec<Address> {
+        self.store.suggest(prefix, SUGGESTIONS).unwrap_or_default()
+    }
+
+    /// Stops suggesting `email` until it is written to again.
+    pub fn forget_contact(&mut self, email: &str) -> Result<(), String> {
+        self.store
+            .forget_contact(email)
+            .map_err(|error| error.to_string())
+    }
+
+    /// An id for a new draft, above any the store tracks.
+    pub fn new_draft_id(&mut self) -> u64 {
+        self.store.next_draft_id()
+    }
+
+    /// The draft of `account` still being written that answers `answers` that way, or its newest
+    /// new message for `None`.
+    pub fn draft_for(
+        &self,
+        account: AccountId,
+        answers: Option<(MessageId, engine::Answer)>,
+    ) -> Option<LocalDraft> {
+        self.store.draft_for(account, answers).ok().flatten()
+    }
+
+    /// Keeps `draft` in the store, in place of its earlier version.
+    pub fn keep_draft(&mut self, draft: &LocalDraft) -> Result<(), String> {
+        self.store.put_draft(draft).map_err(|error| error.to_string())
+    }
+
+    /// Saves `draft` to the account's Drafts mailbox in place of its earlier saves, once it is
+    /// built off the UI thread, unless it was sent or discarded meanwhile.
+    pub fn save_draft_to_server(&mut self, draft: LocalDraft, cx: &mut Context<Self>) {
+        let Some(account) = self.account(draft.account).cloned() else {
+            return;
+        };
+        let building = cx.background_spawn(async move {
+            let message = mime_draft(&account.identities, &draft).map(|built| build_message(&built));
+            (draft, message)
+        });
+        cx.spawn(async move |this, cx| {
+            let (draft, message) = building.await;
+            this.update(cx, |mail, cx| {
+                let still_written = mail
+                    .store
+                    .draft(draft.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|kept| !kept.sending);
+                let save = Action::AppendDraft {
+                    draft: draft.id,
+                    message: message?,
+                    replaces: Vec::new(),
+                };
+                if still_written {
+                    mail.queue(draft.account, &save, cx)?;
+                }
+                Ok::<_, String>(())
+            })
+            .ok()
+            .and_then(Result::err)
+            .inspect(|error| log::warn!("draft {} wasn't saved to the server: {error}", draft.id));
+        })
+        .detach();
+    }
+
+    /// Drops `draft` from the store and deletes its saves from the Drafts mailbox.
+    pub fn discard_draft(&mut self, account: AccountId, draft: u64, cx: &mut Context<Self>) {
+        if let Err(error) = self.store.remove_draft(draft) {
+            log::warn!("draft {draft} wasn't removed: {error}");
+        }
+        self.delete_saved_draft(account, draft, cx);
+    }
+
+    /// Hands `draft` over to its account's worker to send.
+    pub fn send(&mut self, mut draft: LocalDraft, cx: &mut Context<Self>) -> Result<(), String> {
+        draft.sending = true;
+        self.keep_draft(&draft)?;
+        match self.worker(draft.account) {
+            Some(worker) => {
+                worker.send.notify_one();
+                self.sending.insert(draft.id);
+            }
+            None => {
+                let email = self.email(draft.account).unwrap_or_default();
+                cx.emit(MailEvent::Problem(format!(
+                    "The message will be sent once {email} syncs."
+                )));
+            }
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// Cancels the saves of `draft` to the Drafts mailbox still queued and queues deleting the
+    /// ones made.
+    fn delete_saved_draft(&mut self, account: AccountId, draft: u64, cx: &mut Context<Self>) {
+        let deleting = self.store.cancel_draft(account, draft).and_then(|saved| {
+            let drafts = self
+                .store
+                .mailboxes(account)?
+                .into_iter()
+                .find(|(_, mailbox)| mailbox.role == Some(MailboxRole::Drafts));
+            if let Some((_, mailbox)) = drafts {
+                let mut by_validity: HashMap<UidValidity, Vec<_>> = HashMap::new();
+                for version in saved {
+                    by_validity
+                        .entry(version.uid_validity)
+                        .or_default()
+                        .push(version.uid);
+                }
+                for (uid_validity, uids) in by_validity {
+                    let messages = Messages {
+                        mailbox: mailbox.name.clone(),
+                        uid_validity,
+                        uids,
+                    };
+                    self.store.queue(account, &Action::Delete { messages })?;
+                }
+            }
+            self.store.forget_draft(account, draft)
+        });
+        if let Err(error) = deleting {
+            log::warn!("the saves of draft {draft} weren't deleted: {error}");
+        }
+        if let Some(worker) = self.worker(account) {
+            worker.wake.notify_one();
+        }
+        cx.emit(MailEvent::Changed);
+    }
+
+    fn account(&self, account: AccountId) -> Option<&Account> {
+        let state = self.accounts.iter().find(|state| state.account.id == account)?;
+        Some(&state.account)
     }
 
     /// Whether `message`'s body is stored, asking `account`'s worker to download it when it isn't.
@@ -480,12 +656,41 @@ impl Mail {
                     cx.emit(MailEvent::Body(message));
                 }
                 Report::Inbox(change) => cx.emit(MailEvent::Inbox(change)),
+                Report::Sending(account, outcomes) => {
+                    changed = true;
+                    for (draft, outcome) in outcomes {
+                        self.sent_or_not(account, draft, outcome, cx);
+                    }
+                }
             }
         }
         if changed {
             cx.emit(MailEvent::Changed);
         }
         cx.notify();
+    }
+
+    fn sent_or_not(&mut self, account: AccountId, draft: u64, outcome: Sending, cx: &mut Context<Self>) {
+        self.sending.remove(&draft);
+        match outcome {
+            Sending::Sent => {
+                self.announced_waiting.remove(&draft);
+                self.delete_saved_draft(account, draft, cx);
+                cx.emit(MailEvent::Sent);
+            }
+            Sending::Waiting => {
+                if self.announced_waiting.insert(draft) {
+                    let email = self.email(account).unwrap_or_default();
+                    cx.emit(MailEvent::Problem(format!(
+                        "Can't send from {email} now. The message will go when the server is back."
+                    )));
+                }
+            }
+            Sending::Failed(problem) => {
+                self.announced_waiting.remove(&draft);
+                cx.emit(MailEvent::Problem(problem));
+            }
+        }
     }
 
     fn email(&self, account: AccountId) -> Option<String> {
@@ -607,14 +812,15 @@ async fn answer_within<T>(
 }
 
 async fn run(
-    account: AccountId,
     login: Login,
+    submission: Submission,
     database: PathBuf,
     key: Key,
-    wake: Arc<Notify>,
+    (wake, send): (Arc<Notify>, Arc<Notify>),
     requests: UnboundedReceiver<MessageId>,
     reports: UnboundedSender<Report>,
 ) {
+    let account = submission.account.id;
     let sync = async {
         let store = match Store::open(&database, &key) {
             Ok(store) => store,
@@ -639,8 +845,223 @@ async fn run(
     };
     tokio::join!(
         sync,
-        fetch_bodies(account, &login, &database, &key, requests, &reports)
+        fetch_bodies(account, &login, &database, &key, requests, &reports),
+        send_drafts(&login, &submission, &database, &key, &send, &reports)
     );
+}
+
+/// Where and how an account submits mail.
+struct Submission {
+    account: Account,
+    server: SmtpServer,
+    connect: fn(&SmtpServer, &str) -> engine::Result<Smtp>,
+}
+
+/// Sends the account's drafts handed over to be sent, each time it is woken and, while some
+/// wait for the server, every [`SEND_RETRY`].
+async fn send_drafts(
+    login: &Login,
+    submission: &Submission,
+    database: &Path,
+    key: &Key,
+    wake: &Notify,
+    reports: &UnboundedSender<Report>,
+) {
+    let mut sender = Sender {
+        store: None,
+        counted: HashSet::new(),
+        sent_copies: Vec::new(),
+    };
+    loop {
+        let outcomes = sender.round(login, submission, database, key).await;
+        let waiting = !sender.sent_copies.is_empty()
+            || outcomes.iter().any(|(_, outcome)| *outcome == Sending::Waiting);
+        if !outcomes.is_empty() {
+            drop(reports.send(Report::Sending(submission.account.id, outcomes)));
+        }
+        if waiting {
+            drop(tokio::time::timeout(SEND_RETRY, wake.notified()).await);
+        } else {
+            wake.notified().await;
+        }
+    }
+}
+
+struct Sender {
+    store: Option<Store>,
+    /// Drafts whose recipients were counted as written to, so a retry doesn't count them again.
+    counted: HashSet<u64>,
+    /// Sent mail whose copy in Sent is still due.
+    sent_copies: Vec<Outbox>,
+}
+
+impl Sender {
+    async fn round(
+        &mut self,
+        login: &Login,
+        submission: &Submission,
+        database: &Path,
+        key: &Key,
+    ) -> Vec<(u64, Sending)> {
+        let store = match &mut self.store {
+            Some(store) => store,
+            None => match Store::open(database, key) {
+                Ok(store) => self.store.insert(store),
+                Err(error) => {
+                    log::warn!("the outbox can't open the store: {error}");
+                    return Vec::new();
+                }
+            },
+        };
+        let account = &submission.account;
+        let drafts = store.drafts_to_send(account.id).unwrap_or_default();
+        if drafts.is_empty() && self.sent_copies.is_empty() {
+            return Vec::new();
+        }
+        let mut imap = match login.connect().await {
+            Ok(imap) => imap,
+            Err(error @ Error::Auth(_)) => return failed_all(store, drafts, &error),
+            Err(_) => return drafts.iter().map(|draft| (draft.id, Sending::Waiting)).collect(),
+        };
+        let mut smtp = match (submission.connect)(&submission.server, &login.password) {
+            Ok(smtp) => smtp,
+            Err(error) => return failed_all(store, drafts, &error),
+        };
+        for copies in &mut self.sent_copies {
+            drop(copies.flush(&mut imap, &mut smtp).await);
+        }
+        self.sent_copies.retain(|copies| !copies.is_empty());
+        let mut outcomes = Vec::new();
+        for draft in drafts {
+            let built = match mime_draft(&account.identities, &draft) {
+                Ok(built) => built,
+                Err(problem) => {
+                    outcomes.push((draft.id, not_sent(store, draft, &problem)));
+                    continue;
+                }
+            };
+            let message = outgoing(&built, &draft.bcc);
+            let message_id = engine::message_id(&message.message).unwrap_or_default();
+            let mut outbox = Outbox::new(server_saves_sent(&submission.server.host));
+            let outcome = match outbox.send(&mut imap, &mut smtp, message).await {
+                Ok(Delivery::Sent) => Sending::Sent,
+                Ok(Delivery::Queued | Delivery::Held(_)) => Sending::Waiting,
+                Err(error) => not_sent(store, draft.clone(), &error.to_string()),
+            };
+            if !matches!(outcome, Sending::Failed(_)) && self.counted.insert(draft.id) {
+                let recipients = draft.recipients();
+                if let Err(error) = store.record_sent(&message_id, &recipients, SystemTime::now()) {
+                    log::warn!("the recipients of draft {} weren't counted: {error}", draft.id);
+                }
+            }
+            if outcome != Sending::Waiting {
+                self.counted.remove(&draft.id);
+            }
+            if outcome == Sending::Sent {
+                if let Err(error) = store.remove_draft(draft.id) {
+                    log::warn!("sent draft {} stays in the store: {error}", draft.id);
+                }
+                if !outbox.is_empty() {
+                    self.sent_copies.push(outbox);
+                }
+            }
+            let stop = outcome == Sending::Waiting;
+            outcomes.push((draft.id, outcome));
+            if stop {
+                break;
+            }
+        }
+        outcomes
+    }
+}
+
+/// Puts `draft` back among the drafts being written, as not sent because of `problem`.
+fn not_sent(store: &mut Store, mut draft: LocalDraft, problem: &str) -> Sending {
+    draft.sending = false;
+    if let Err(error) = store.put_draft(&draft) {
+        log::warn!("draft {} stays handed over: {error}", draft.id);
+    }
+    let subject = match draft.subject.trim() {
+        "" => "the message".to_owned(),
+        subject => format!("\u{201c}{subject}\u{201d}"),
+    };
+    Sending::Failed(format!(
+        "Couldn't send {subject}: {problem}. It's in your drafts."
+    ))
+}
+
+fn failed_all(store: &mut Store, drafts: Vec<LocalDraft>, error: &Error) -> Vec<(u64, Sending)> {
+    let problem = error.to_string();
+    drafts
+        .into_iter()
+        .map(|draft| (draft.id, not_sent(store, draft, &problem)))
+        .collect()
+}
+
+/// `draft` as the mime crate builds it, from the identity it is sent as, with its files read.
+fn mime_draft(identities: &Identities, draft: &LocalDraft) -> Result<Draft, String> {
+    let identity = identities
+        .all()
+        .iter()
+        .find(|identity| identity.email.eq_ignore_ascii_case(&draft.from.email))
+        .cloned()
+        .unwrap_or_else(|| identities.default_identity());
+    let attachments = draft
+        .attachments
+        .iter()
+        .map(|file| {
+            let data = std::fs::read(&file.path)
+                .map_err(|error| format!("{} can't be read ({error})", file.name))?;
+            Ok(NewAttachment {
+                content_type: content_type(&file.name).to_owned(),
+                name: file.name.clone(),
+                data,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Draft {
+        from: draft.from.clone(),
+        to: draft.to.clone(),
+        cc: draft.cc.clone(),
+        subject: draft.subject.clone(),
+        text: draft.text.clone(),
+        quoted: draft.quoted.clone(),
+        in_reply_to: draft.in_reply_to.clone(),
+        references: draft.references.clone(),
+        attachments,
+        ..Draft::new(&identity)
+    })
+}
+
+/// The MIME type of a file by its extension.
+// Adapted from Aviary's `src/ui/attachments.rs` (`inferred_mime`, Apache-2.0), see
+// THIRD_PARTY_NOTICES.md.
+fn content_type(name: &str) -> &'static str {
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("pdf") => "application/pdf",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("txt" | "md") => "text/plain",
+        Some("csv") => "text/csv",
+        Some("ics") => "text/calendar",
+        Some("eml") => "message/rfc822",
+        Some("zip") => "application/zip",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("odt") => "application/vnd.oasis.opendocument.text",
+        _ => "application/octet-stream",
+    }
 }
 
 /// Where an account stands once `watch_inbox` gave up with `error`.
@@ -1067,5 +1488,133 @@ mod tests {
             [stopped(refused, &pacing), stopped(other, &Pacing::default())],
             [Status::LoginRefused, Status::Stopped("store: disk full".into())]
         );
+    }
+
+    fn local_draft(account: AccountId, from: &str, attachments: Vec<engine::AttachedFile>) -> LocalDraft {
+        LocalDraft {
+            id: 41,
+            account,
+            answers: None,
+            from: Address {
+                name: None,
+                email: from.into(),
+            },
+            to: vec![Address {
+                name: None,
+                email: "grace@example.org".into(),
+            }],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Notes".into(),
+            text: "Here they are.".into(),
+            quoted: String::new(),
+            in_reply_to: None,
+            references: Vec::new(),
+            attachments,
+            sending: false,
+        }
+    }
+
+    #[test]
+    fn a_draft_goes_out_as_the_identity_it_is_from_with_its_files_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let notes = directory.path().join("notes.PDF");
+        std::fs::write(&notes, b"%PDF-1.7").unwrap();
+        let mut identities = Identities::new(Identity {
+            name: None,
+            email: "ada@example.org".into(),
+            reply_to: None,
+            signature: String::new(),
+        });
+        identities.add(Identity {
+            name: Some("Ada Lovelace".into()),
+            email: "ada@work.example".into(),
+            reply_to: None,
+            signature: "Ada, at work".into(),
+        });
+        let file = engine::AttachedFile {
+            path: notes.display().to_string(),
+            name: "notes.PDF".into(),
+            size: 8,
+        };
+        let built = mime_draft(
+            &identities,
+            &local_draft(AccountId(1), "ADA@work.example", vec![file]),
+        )
+        .unwrap();
+        assert_eq!(
+            (built.signature.as_str(), &built.attachments[..]),
+            (
+                "Ada, at work",
+                &[NewAttachment {
+                    name: "notes.PDF".into(),
+                    content_type: "application/pdf".into(),
+                    data: b"%PDF-1.7".to_vec(),
+                }][..]
+            )
+        );
+    }
+
+    #[test]
+    fn a_draft_whose_file_is_gone_is_not_built() {
+        let identities = Identities::new(Identity {
+            name: None,
+            email: "ada@example.org".into(),
+            reply_to: None,
+            signature: String::new(),
+        });
+        let gone = engine::AttachedFile {
+            path: "/nonexistent/rust-mail/slides.odp".into(),
+            name: "slides.odp".into(),
+            size: 1,
+        };
+        let built = mime_draft(
+            &identities,
+            &local_draft(AccountId(1), "ada@example.org", vec![gone]),
+        );
+        assert!(built.is_err_and(|problem| problem.starts_with("slides.odp can't be read")));
+    }
+
+    #[gpui_kit::test]
+    async fn mail_from_an_account_that_does_not_sync_waits_handed_over(cx: &mut TestAppContext) {
+        let (_directory, mail) = open(cx);
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let heard = heard.clone();
+            cx.subscribe(&mail, move |_, event: &MailEvent, _| {
+                if let MailEvent::Problem(problem) = event {
+                    heard.borrow_mut().push(problem.clone());
+                }
+            })
+            .detach();
+        });
+        let waiting = mail.update(cx, |mail, cx| {
+            let account = crate::demo::seed(mail.store_mut(), 0).unwrap();
+            mail.reload(cx);
+            mail.send(local_draft(account, "demo1@example.org", Vec::new()), cx)
+                .unwrap();
+            let waiting = mail.store.drafts_to_send(account).unwrap();
+            (waiting.len(), mail.draft_for(account, None), mail.busy())
+        });
+        assert_eq!(waiting, (1, None, false));
+        assert_eq!(
+            heard.take(),
+            ["The message will be sent once demo1@example.org syncs."]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn a_discarded_draft_is_no_longer_resumed(cx: &mut TestAppContext) {
+        let (_directory, mail) = open(cx);
+        let resumed = mail.update(cx, |mail, cx| {
+            let account = crate::demo::seed(mail.store_mut(), 0).unwrap();
+            mail.reload(cx);
+            let draft = local_draft(account, "demo1@example.org", Vec::new());
+            mail.keep_draft(&draft).unwrap();
+            let kept = mail.draft_for(account, None).map(|kept| kept.id);
+            mail.discard_draft(account, draft.id, cx);
+            (kept, mail.draft_for(account, None))
+        });
+        assert_eq!(resumed, (Some(41), None));
     }
 }

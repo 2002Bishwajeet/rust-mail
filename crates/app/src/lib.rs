@@ -2,6 +2,7 @@
 
 mod assets;
 pub mod components;
+mod compose;
 mod dates;
 pub mod demo;
 pub mod desktop;
@@ -15,6 +16,7 @@ pub mod mail;
 mod palette;
 pub mod profile;
 mod reader;
+mod recipients;
 pub mod setup;
 pub mod theme;
 mod thread_list;
@@ -40,6 +42,8 @@ pub use reader::{
 pub fn init(cx: &mut App) {
     theme::init(cx);
     inbox::init(cx);
+    compose::init(cx);
+    recipients::init(cx);
     #[cfg(any(debug_assertions, feature = "driver"))]
     gallery::init(cx);
 }
@@ -71,7 +75,7 @@ pub fn keep_mail(mail: Entity<Mail>, cx: &mut App) {
     cx.subscribe(&mail, |mail, event: &MailEvent, cx| match event {
         MailEvent::Changed => desktop::set_unread(mail.read(cx).inbox_unread(), cx),
         MailEvent::Inbox(change) => desktop::mail_changed(change.clone(), cx),
-        MailEvent::Body(_) | MailEvent::Problem(_) => {}
+        MailEvent::Body(_) | MailEvent::Problem(_) | MailEvent::Sent => {}
     })
     .detach();
     cx.set_global(KeptMail(mail));

@@ -9,7 +9,7 @@ publish.workspace = true
 # Scripted headless runs that end in screenshots: GPUI_KIT_DRIVER=stdin (src/driver.rs). Driver
 # builds keep their profile in $RUST_MAIL_HOME or a temporary directory, know the local
 # fixture's passwords and trust its self-signed certificate.
-driver = ["gpui-kit/test-support", "dep:fixture", "dep:tempfile"]
+driver = ["gpui-kit/test-support", "dep:fixture", "dep:tempfile", "mail-smtp/testing"]
 
 [dependencies]
 # Tray and notification threads hand their events to the UI thread.
@@ -28,6 +28,7 @@ keyring-core = "1"
 log = "0.4"
 mail-mime = { path = "../mime" }
 mail-render = { path = "../render" }
+mail-smtp = { path = "../smtp" }
 mail-store = { path = "../store" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = { version = "3", optional = true }
