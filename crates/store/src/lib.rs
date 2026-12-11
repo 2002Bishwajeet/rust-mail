@@ -53,7 +53,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0003_outbox_actions.sql"),
     include_str!("../migrations/0004_body_fetch.sql"),
     include_str!("../migrations/0005_draft_cancelled.sql"),
-    include_str!("../migrations/0006_synced_at.sql"),
+    include_str!("../migrations/0006_history_below.sql"),
+    include_str!("../migrations/0007_synced_at.sql"),
 ];
 
 /// One profile's database. Not `Sync`: give each thread its own `Store`.
