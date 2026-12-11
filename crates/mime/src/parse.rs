@@ -609,4 +609,16 @@ mod tests {
         let date = rfc822_date(UNIX_EPOCH + Duration::from_secs(1_637_446_921));
         assert_eq!(date, "Sat, 20 Nov 2021 22:22:01 +0000");
     }
+
+    #[test]
+    fn a_deeply_nested_html_only_message_parses_to_text() {
+        let depth = 10_000;
+        let raw = format!(
+            "Content-Type: text/html\r\n\r\n{}deep{}",
+            "<div>".repeat(depth),
+            "</div>".repeat(depth)
+        );
+        let msg = parse(raw.as_bytes());
+        assert_eq!((msg.text.as_deref(), msg.plain_text().trim()), (None, "deep"));
+    }
 }

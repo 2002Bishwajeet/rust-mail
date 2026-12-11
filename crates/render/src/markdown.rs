@@ -1,10 +1,16 @@
 use htmd::element_handler::{Context, Element, HandlerResult, Handlers};
 use htmd::{HtmlToMarkdown, options::Options};
 
+use mail_mime::MAX_HTML_BYTES;
+
+const TRUNCATED: &str = "*Message truncated.*";
+
 /// Markdown for the simplified reader: text, headings, lists and links. Images are left out
 /// (remote ones stay blocked), and layout tables become a run of blocks instead of a grid.
 pub fn to_markdown(html: &str) -> String {
-    HtmlToMarkdown::builder()
+    let end = html.floor_char_boundary(MAX_HTML_BYTES);
+    let cut = end < html.len();
+    let markdown = HtmlToMarkdown::builder()
         .options(Options {
             bare_pre_as_code_block: true,
             ..Options::default()
@@ -15,8 +21,13 @@ pub fn to_markdown(html: &str) -> String {
             as_blocks,
         )
         .build()
-        .convert(html)
-        .unwrap_or_default()
+        .convert(&html[..end])
+        .unwrap_or_default();
+    if cut {
+        format!("{markdown}\n\n{TRUNCATED}")
+    } else {
+        markdown
+    }
 }
 
 fn as_blocks(handlers: &dyn Handlers, element: &Element) -> Option<HandlerResult> {
@@ -32,6 +43,27 @@ fn as_blocks(handlers: &dyn Handlers, element: &Element) -> Option<HandlerResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deeply_nested_sanitised_html_converts() {
+        let depth = 10_000;
+        let body = format!("{}deep{}", "<div>".repeat(depth), "</div>".repeat(depth));
+        let html = mail_mime::sanitize_html(&body, &[]);
+        assert_eq!(to_markdown(&html.html), "deep");
+    }
+
+    #[test]
+    fn a_huge_body_is_cut_off() {
+        let html = "<p>é</p>".repeat(MAX_HTML_BYTES);
+        assert!(to_markdown(&html).ends_with(TRUNCATED));
+    }
+
+    #[test]
+    fn a_cut_inside_a_multibyte_character_does_not_panic() {
+        let html = format!("<p>x{}", "日".repeat(MAX_HTML_BYTES));
+        assert!(!html.is_char_boundary(MAX_HTML_BYTES));
+        assert!(to_markdown(&html).ends_with(TRUNCATED));
+    }
 
     #[test]
     fn keeps_headings_and_links() {

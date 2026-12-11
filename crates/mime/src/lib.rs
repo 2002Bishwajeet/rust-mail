@@ -10,4 +10,4 @@ pub use build::{
     references,
 };
 pub use parse::{Attachment, ParsedMessage, Pgp, PgpPayload, parse, pgp_payload};
-pub use sanitize::{SanitizedHtml, html_to_text, sanitize_html};
+pub use sanitize::{MAX_HTML_BYTES, SanitizedHtml, html_to_text, sanitize_html};

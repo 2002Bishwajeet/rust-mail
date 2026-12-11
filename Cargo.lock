@@ -5672,6 +5672,7 @@ dependencies = [
  "ammonia",
  "engine",
  "html2text",
+ "html5ever 0.40.1",
  "insta",
  "mail-builder",
  "mail-parser",
