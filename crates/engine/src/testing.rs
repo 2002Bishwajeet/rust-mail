@@ -203,6 +203,12 @@ impl FakeServer {
         self.lock().failures.push((command, error));
     }
 
+    /// Makes the next `append` of any session store the message, then fail with `error`, as a
+    /// connection lost before the server's reply does.
+    pub fn fail_after_next_append(&self, error: Error) {
+        self.lock().failures.push(("append reply", error));
+    }
+
     fn injected_failure(&self, command: &str) -> Result<()> {
         let mut state = self.lock();
         match state.failures.iter().position(|(c, _)| *c == command) {
@@ -594,6 +600,7 @@ impl ImapSession for FakeSession {
             .mailbox_mut(mailbox)?
             .deliver(message.to_vec(), flags.clone());
         self.server.run_hook("append");
+        self.server.injected_failure("append reply")?;
         Ok(Some(uid))
     }
 

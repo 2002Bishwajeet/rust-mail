@@ -20,6 +20,7 @@ pub use agent_log::AgentCall;
 pub use key::TestKey;
 pub use key::{Key, KeySource, KeyringKey};
 pub use messages::StoredMessage;
+pub use outbox::FailedDraft;
 pub use search::{Found, Order};
 
 /// Store errors. Messages are owned strings so the enum crosses FFI unchanged (ADR-0005).
@@ -55,6 +56,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0005_draft_cancelled.sql"),
     include_str!("../migrations/0006_history_below.sql"),
     include_str!("../migrations/0007_synced_at.sql"),
+    include_str!("../migrations/0008_outbox_refusals.sql"),
 ];
 
 /// One profile's database. Not `Sync`: give each thread its own `Store`.

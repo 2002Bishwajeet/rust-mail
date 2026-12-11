@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::{
     AccountId, Action, Check, Error, FlagUpdate, IdleEvent, ImapSession, Mailbox, MailboxId, MailboxRole,
-    MessageId, MessageSummary, Pacing, Result, SavedDraft, SyncState, Uid, UidRange, UidValidity, WantedBody,
-    replay,
+    MessageId, MessageSummary, Pacing, Queued, Result, SavedDraft, SyncState, Uid, UidRange, UidValidity,
+    WantedBody, replay,
 };
 
 const UIDS_PER_FETCH: usize = 200;
@@ -101,10 +101,19 @@ pub trait LocalStore {
     /// off the next attempt until `retry_at`.
     fn body_failed(&mut self, message: MessageId, failures: u32, retry_at: SystemTime) -> Result<()>;
 
-    /// The oldest action queued for `account`, with its queue id.
-    fn next_action(&self, account: AccountId) -> Result<Option<(u64, Action)>>;
+    /// The oldest action queued for `account`, leaving out draft saves kept as failed.
+    fn next_action(&self, account: AccountId) -> Result<Option<Queued>>;
 
     fn dequeue(&mut self, id: u64) -> Result<()>;
+
+    /// Records that the server turned `id` away for now `deferrals` times, and holds it back
+    /// until `retry_at`.
+    fn defer(&mut self, id: u64, deferrals: u32, retry_at: SystemTime) -> Result<()>;
+
+    /// Takes `id`, which the server refused for `error`, off the queue. A draft save stays, kept
+    /// as failed with its message and `error` so the draft isn't lost. A move's messages return
+    /// from its target to their mailbox and UIDs.
+    fn give_up(&mut self, id: u64, error: &Error) -> Result<()>;
 
     /// Dequeues `id`, a save of `draft` that left `versions` in the Drafts mailbox, and records
     /// them as the versions the next save of `draft` replaces. If `draft` was cancelled
@@ -136,8 +145,13 @@ pub enum SyncEvent {
     },
     /// `mailbox` could not be synced and was skipped.
     Failed { mailbox: String, error: Error },
-    /// The server refused a queued action, which is dropped.
-    Refused { action: Action, error: Error },
+    /// The server refused a queued action, or turned it away for now too often, and it was given
+    /// up ([`LocalStore::give_up`]). `summary` says so for the user ([`Action::refusal`]).
+    Refused {
+        action: Action,
+        error: Error,
+        summary: String,
+    },
     /// The Inbox watcher is in step with the server, history included, and waits for news.
     Watching,
     /// The Inbox watcher lost its connection, or could not open one, and tries again `after`.
@@ -674,7 +688,12 @@ async fn replay_reporting(
     let mut mailboxes = Vec::new();
     for (action, error) in replayed.refused {
         mailboxes.extend(action.messages().map(|m| m.mailbox.clone()));
-        on_event(SyncEvent::Refused { action, error });
+        let summary = action.refusal(&error);
+        on_event(SyncEvent::Refused {
+            action,
+            error,
+            summary,
+        });
     }
     match replayed.stopped {
         Some(error) => Err(error),

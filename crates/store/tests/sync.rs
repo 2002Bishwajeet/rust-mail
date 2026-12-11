@@ -12,10 +12,10 @@ use common::{key, open, search};
 use engine::testing::{FakeServer, FakeSession};
 use engine::{
     AccountId, Action, Check, Error, Flags, ImapSession, MailboxId, MailboxRole, MessageId, Messages, Pacing,
-    Replay, SavedDraft, StoreMode, SyncEvent, Uid, UidRange, UidValidity, cancel_draft, fetch_body, replay,
-    save_draft, sync_account, sync_mailbox, watch_inbox,
+    Queued, Replay, SavedDraft, StoreMode, SyncEvent, Uid, UidRange, UidValidity, cancel_draft, fetch_body,
+    replay, save_draft, sync_account, sync_mailbox, watch_inbox,
 };
-use mail_store::{Store, StoredMessage};
+use mail_store::{FailedDraft, Store, StoredMessage};
 use tokio::sync::Notify;
 
 const ACCOUNT: AccountId = AccountId(1);
@@ -595,7 +595,10 @@ async fn actions_wait_while_offline_and_replay_in_order() {
     assert_eq!(offline.stopped, Some(Error::Network("connection refused".into())));
     assert!(matches!(
         store.next_action(ACCOUNT),
-        Ok(Some((_, Action::Flag { .. })))
+        Ok(Some(Queued {
+            action: Action::Flag { .. },
+            ..
+        }))
     ));
 
     assert_eq!(replay(&mut imap, &mut store, ACCOUNT).await.stopped, None);
@@ -632,18 +635,18 @@ async fn refusal_before_a_lost_connection_is_still_reported() {
     };
     store.queue(ACCOUNT, &draft).unwrap();
     store.queue(ACCOUNT, &flag).unwrap();
-    let over_quota = Error::Protocol("APPEND: NO [OVERQUOTA] mailbox full".into());
+    let no_permission = Error::Protocol("APPEND: NO [NOPERM] read-only".into());
     let reset = Error::Network("connection reset".into());
-    server.fail_next("append", over_quota.clone());
+    server.fail_next("append", no_permission.clone());
     server.fail_next("store_flags", reset.clone());
     let replayed = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
     let expected = Replay {
-        refused: vec![(draft, over_quota)],
+        refused: vec![(draft, no_permission)],
         moved_to: Vec::new(),
         undeleted: Vec::new(),
         stopped: Some(reset),
     };
-    let queued = store.next_action(ACCOUNT).unwrap().map(|(_, action)| action);
+    let queued = store.next_action(ACCOUNT).unwrap().map(|queued| queued.action);
     assert_eq!((replayed, queued), (expected, Some(flag)));
 }
 
@@ -663,6 +666,220 @@ async fn message_of_a_refused_move_returns_with_its_body_on_the_next_sync() {
             store.body(id).unwrap()
         ),
         (vec![1], (mailbox(&store, "INBOX"), Some(uid(1))), Some(raw(1)))
+    );
+}
+
+#[tokio::test]
+async fn refused_move_puts_the_message_back_at_once_and_leaves_no_copy_in_the_target() {
+    let server = server();
+    let (mut store, id) = inbox_with_a_stored_body(&server).await;
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
+    server.fail_next("move_messages", refusal());
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    let back = (uids(&store, "INBOX"), store.body(id).unwrap());
+    store
+        .remove_messages(mailbox(&store, "INBOX"), &[uid(1)])
+        .unwrap();
+    let anywhere_else = store.message(id).unwrap();
+    assert_eq!((back, anywhere_else), ((vec![1], Some(raw(1))), None));
+}
+
+#[tokio::test]
+async fn message_of_a_refused_delete_returns_when_its_mailbox_syncs() {
+    let server = server();
+    deliver(&server, "INBOX", [1]);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    let delete = Action::Delete {
+        messages: inbox_messages(&[1]),
+    };
+    store.queue(ACCOUNT, &delete).unwrap();
+    server.fail_next("store_flags", refusal());
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    let gone = uids(&store, "INBOX");
+    sync_mailbox(&mut session(&server).await, &mut store, ACCOUNT, "INBOX", drop)
+        .await
+        .unwrap();
+    assert_eq!((gone, uids(&store, "INBOX")), (vec![], vec![1]));
+}
+
+fn in_use() -> Error {
+    Error::Deferred("[INUSE] IMAP MOVE failed: NO mailbox in use".into())
+}
+
+fn queued_actions(store: &Store) -> Option<Action> {
+    store.next_action(ACCOUNT).unwrap().map(|queued| queued.action)
+}
+
+#[tokio::test]
+async fn deferred_action_stays_queued_and_holds_back_the_later_ones_until_its_retry() {
+    let server = server();
+    deliver(&server, "INBOX", 1..=2);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    let star_two = Action::Flag {
+        messages: inbox_messages(&[2]),
+        mode: StoreMode::Add,
+        flags: flagged(),
+    };
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
+    store.queue(ACCOUNT, &star_two).unwrap();
+    server.fail_next("move_messages", in_use());
+    let first = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    let again = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    assert_eq!(
+        (
+            first,
+            again,
+            queued_actions(&store),
+            on_server(&server, "INBOX").await
+        ),
+        (
+            Replay::default(),
+            Replay::default(),
+            Some(archive(&[1])),
+            vec![(1, Flags::default()), (2, Flags::default())]
+        )
+    );
+}
+
+#[tokio::test]
+async fn deferred_action_waits_a_minute_before_its_retry() {
+    let server = server();
+    deliver(&server, "INBOX", [1]);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
+    server.fail_next("move_messages", in_use());
+    let before = std::time::SystemTime::now();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    let held = store.next_action(ACCOUNT).unwrap().unwrap();
+    let wait = held.retry_at.unwrap().duration_since(before).unwrap();
+    assert_eq!(
+        (held.deferrals, wait > 50 * SECOND && wait <= 2 * MINUTE),
+        (1, true),
+        "{wait:?}"
+    );
+}
+
+#[tokio::test]
+async fn deferred_action_is_made_once_its_retry_is_due() {
+    let server = server();
+    deliver(&server, "INBOX", [1]);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
+    server.fail_next("move_messages", in_use());
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    let held = store.next_action(ACCOUNT).unwrap().unwrap();
+    store
+        .defer(held.id, held.deferrals, std::time::UNIX_EPOCH)
+        .unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    assert_eq!(
+        (queued_actions(&store), on_server(&server, "Archive").await.len()),
+        (None, 1)
+    );
+}
+
+#[tokio::test]
+async fn action_deferred_too_often_is_refused_and_undone() {
+    let server = server();
+    deliver(&server, "INBOX", [1]);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
+    let mut replayed = Replay::default();
+    for _ in 0..10 {
+        if let Some(held) = store.next_action(ACCOUNT).unwrap() {
+            store
+                .defer(held.id, held.deferrals, std::time::UNIX_EPOCH)
+                .unwrap();
+        }
+        server.fail_next("move_messages", in_use());
+        replayed = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+        if !replayed.refused.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        (replayed.refused, queued_actions(&store), uids(&store, "INBOX")),
+        (vec![(archive(&[1]), in_use())], None, vec![1])
+    );
+}
+
+#[tokio::test]
+async fn refused_draft_save_is_kept_as_a_failed_draft() {
+    let server = server();
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    let read_only = Error::NotFound("Drafts: [NOPERM] IMAP APPEND failed: NO read-only".into());
+    server.fail_next("append", read_only.clone());
+    let replayed = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    let failed = FailedDraft {
+        draft: 1,
+        message: raw(1),
+        error: read_only.to_string(),
+    };
+    assert_eq!(
+        (
+            replayed.refused,
+            queued_actions(&store),
+            store.failed_drafts(ACCOUNT).unwrap()
+        ),
+        (vec![(draft_save(1), read_only)], None, vec![failed])
+    );
+}
+
+#[tokio::test]
+async fn failed_draft_queued_again_lands_in_drafts() {
+    let server = server();
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    server.fail_next("append", refusal());
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    let failed = store.failed_drafts(ACCOUNT).unwrap().remove(0);
+    store.queue(ACCOUNT, &draft_save_of(failed.draft, 1)).unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    assert_eq!(
+        (
+            store.failed_drafts(ACCOUNT).unwrap(),
+            drafts_on_server(&server).await
+        ),
+        (vec![], vec![raw(1)])
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_failed_draft_drops_it() {
+    let server = server();
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    server.fail_next("append", refusal());
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    cancel_draft(&mut session(&server).await, &mut store, ACCOUNT, 1)
+        .await
+        .unwrap();
+    assert_eq!(store.failed_drafts(ACCOUNT).unwrap(), vec![]);
+}
+
+#[tokio::test]
+async fn draft_appended_before_the_connection_dropped_counts_as_saved() {
+    let server = server();
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    server.fail_after_next_append(Error::Network("connection reset".into()));
+    let dropped = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    store.queue(ACCOUNT, &draft_save(2)).unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    assert_eq!(
+        (dropped.stopped.is_some(), drafts_on_server(&server).await),
+        (true, vec![raw(2)])
     );
 }
 
@@ -1071,13 +1288,14 @@ async fn watcher_replays_the_queue_once_back_online() {
 }
 
 #[tokio::test]
-async fn watcher_reports_refused_actions() {
+async fn watcher_reports_refused_actions_in_words() {
     let server = server();
     deliver(&server, "INBOX", [1]);
     let mut store = open().store;
     sync(&server, &mut store).await;
     store.queue(ACCOUNT, &archive(&[1])).unwrap();
-    server.fail_next("move_messages", refusal());
+    let read_only = Error::Protocol("[NOPERM] IMAP MOVE failed: NO read-only".into());
+    server.fail_next("move_messages", read_only.clone());
     let mut attempts = 0;
     let connect = || {
         attempts += 1;
@@ -1102,7 +1320,8 @@ async fn watcher_reports_refused_actions() {
     .await;
     let refused = SyncEvent::Refused {
         action: archive(&[1]),
-        error: refusal(),
+        error: read_only,
+        summary: "Couldn't move 1 message to Archive: no permission".into(),
     };
     assert_eq!(events.first(), Some(&refused));
 }
@@ -1509,14 +1728,14 @@ async fn queued_save_replaces_the_version_an_earlier_replay_saved() {
 async fn save_queued_while_an_earlier_one_is_on_its_way_replaces_what_that_one_saved() {
     let mut store = open().store;
     store.queue(ACCOUNT, &draft_save(1)).unwrap();
-    let (on_its_way, _) = store.next_action(ACCOUNT).unwrap().unwrap();
+    let on_its_way = store.next_action(ACCOUNT).unwrap().unwrap().id;
     store.queue(ACCOUNT, &draft_save(2)).unwrap();
     let saved = SavedDraft {
         uid_validity: UidValidity::new(1).unwrap(),
         uid: uid(7),
     };
     store.draft_saved(ACCOUNT, on_its_way, 1, &[saved]).unwrap();
-    let next = store.next_action(ACCOUNT).unwrap().map(|(_, action)| action);
+    let next = store.next_action(ACCOUNT).unwrap().map(|queued| queued.action);
     let expected = Action::AppendDraft {
         draft: 1,
         message: raw(2),
@@ -1991,7 +2210,7 @@ async fn cancelled_draft_saves_are_not_replayed_and_its_versions_are_handed_back
 async fn a_save_finishing_after_its_draft_was_cancelled_hands_its_versions_back() {
     let mut store = open().store;
     store.queue(ACCOUNT, &draft_save(1)).unwrap();
-    let (on_its_way, _) = store.next_action(ACCOUNT).unwrap().unwrap();
+    let on_its_way = store.next_action(ACCOUNT).unwrap().unwrap().id;
     store.cancel_draft(ACCOUNT, 1).unwrap();
     let saved = SavedDraft {
         uid_validity: UidValidity::new(1).unwrap(),
@@ -2006,7 +2225,7 @@ async fn a_save_finishing_after_its_draft_was_cancelled_hands_its_versions_back(
 async fn a_save_dequeued_by_a_concurrent_replay_is_not_taken_for_a_cancelled_draft() {
     let mut store = open().store;
     store.queue(ACCOUNT, &draft_save(1)).unwrap();
-    let (id, _) = store.next_action(ACCOUNT).unwrap().unwrap();
+    let id = store.next_action(ACCOUNT).unwrap().unwrap().id;
     store.dequeue(id).unwrap();
     let saved = SavedDraft {
         uid_validity: UidValidity::new(1).unwrap(),

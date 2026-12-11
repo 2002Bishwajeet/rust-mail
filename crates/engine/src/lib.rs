@@ -16,7 +16,7 @@ mod sync;
 pub mod testing;
 mod types;
 
-pub use actions::{Action, Messages, Replay, cancel_draft, replay};
+pub use actions::{Action, Messages, Queued, Replay, cancel_draft, replay};
 pub use bodies::{ByteBudget, Reservation, fetch_bodies, fetch_body, fetch_source};
 pub use drafts::{DraftSave, SavedDraft, delete_draft, save_draft};
 pub use error::{Error, Result};
