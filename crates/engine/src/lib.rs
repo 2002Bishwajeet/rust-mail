@@ -7,6 +7,7 @@ mod error;
 mod identity;
 mod imap;
 mod notifications;
+mod pacing;
 mod search;
 mod send;
 mod server_search;
@@ -24,6 +25,7 @@ pub use imap::{IdleEvent, ImapSession};
 pub use notifications::{
     Alert, AlertId, AlertKind, InboxChange, InboxChanges, MailKey, NewMail, Notifier, SUMMARY_OVER,
 };
+pub use pacing::{Check, Pacing, server_busy};
 pub use search::{Day, Query, Searchable, Term};
 pub use send::{Delivery, Outbox, Outgoing, Rejected, Transport};
 pub use server_search::{SERVER_PAGE, ServerHit, ServerSearch};

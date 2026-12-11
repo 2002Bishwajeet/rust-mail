@@ -350,6 +350,7 @@ impl FakeSession {
 
 impl ImapSession for FakeSession {
     async fn login(&mut self, username: &str, password: &str) -> Result<()> {
+        self.server.injected_failure("login")?;
         let state = self.server.lock();
         if state.username != username || state.password != password {
             return Err(Error::Auth("invalid credentials".into()));
