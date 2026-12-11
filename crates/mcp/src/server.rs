@@ -482,14 +482,15 @@ fn list_mailboxes(store: &Store) -> mail_store::Result<String> {
         let mailboxes: Vec<Value> = store
             .mailboxes(account.id)?
             .into_iter()
-            .map(|(_, m)| {
-                json!({
+            .map(|(id, m)| {
+                Ok(json!({
                     "mailbox": m.name,
                     "role": m.role.map(|r| format!("{r:?}")),
                     "messages": m.sync.map(|s| s.message_count),
-                })
+                    "synced_at": date(store.synced_at(id)?),
+                }))
             })
-            .collect();
+            .collect::<mail_store::Result<_>>()?;
         accounts.push(json!({
             "account": account.id.0,
             "email": account.identities.default_identity().email,

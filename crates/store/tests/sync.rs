@@ -175,6 +175,18 @@ async fn first_sync_stores_the_mailboxes_with_their_roles() {
 }
 
 #[tokio::test]
+async fn sync_records_when_each_mailbox_was_last_in_step() {
+    let server = server();
+    let mut store = open().store;
+    let inbox = mailbox(&store, "INBOX");
+    let before = store.synced_at(inbox).unwrap();
+    let start = std::time::SystemTime::now() - Duration::from_secs(1);
+    sync(&server, &mut store).await;
+    let after = store.synced_at(inbox).unwrap();
+    assert_eq!((before, after.is_some_and(|t| t >= start)), (None, true));
+}
+
+#[tokio::test]
 async fn mailbox_the_server_no_longer_lists_is_dropped_with_its_messages() {
     let server = server();
     deliver(&server, "Archive", [1]);

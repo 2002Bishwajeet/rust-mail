@@ -1,3 +1,5 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use engine::{AccountId, Action, MailboxId, Messages, SavedDraft, StoreMode, Uid, UidValidity};
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -107,9 +109,17 @@ impl Store {
 
     /// Drops the copies that queued moves put in `mailbox` ahead of the server, unless a move to
     /// it is still queued, along with any message then in no mailbox. Meant for when `mailbox` is
-    /// in step with the server: its sync has then stored the copies the moves made.
+    /// in step with the server: its sync has then stored the copies the moves made. Notes the
+    /// time as the mailbox's last sync ([`Store::synced_at`]).
     pub fn settle_moves(&mut self, mailbox: MailboxId) -> Result<()> {
         let tx = self.write()?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        tx.execute(
+            "UPDATE mailboxes SET synced_at = ?2 WHERE id = ?1",
+            params![mailbox.0, now],
+        )?;
         let settled: Vec<u64> = tx
             .prepare(
                 "DELETE FROM mailbox_messages WHERE mailbox_id = ?1 AND uid IS NULL

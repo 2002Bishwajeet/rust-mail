@@ -46,7 +46,7 @@ pub trait LocalStore {
 
     /// Drops the copies that queued moves put in `mailbox` ahead of the server, unless a move to
     /// it is still queued. Called once `mailbox` is in step with the server, which by then holds
-    /// the moved messages.
+    /// the moved messages; the store notes the time as the mailbox's last sync.
     fn settle_moves(&mut self, mailbox: MailboxId) -> Result<()>;
 
     /// The raw message, when its body is stored.

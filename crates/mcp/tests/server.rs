@@ -259,7 +259,7 @@ async fn list_mailboxes_shows_each_account_and_role() {
     let listed: Value = serde_json::from_str(text(&result)).unwrap();
     assert_eq!(
         listed["accounts"][0]["mailboxes"][0],
-        json!({"mailbox": "INBOX", "role": "Inbox", "messages": null})
+        json!({"mailbox": "INBOX", "role": "Inbox", "messages": null, "synced_at": null})
     );
 }
 

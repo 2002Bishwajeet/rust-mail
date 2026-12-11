@@ -1,4 +1,4 @@
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use engine::{
     Account, AccountId, Action, Address, Envelope, FlagUpdate, Flags, Identities, Identity, Mailbox,
@@ -196,6 +196,17 @@ impl Store {
         ))?;
         let rows = stmt.query_map([account.0], stored_mailbox)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// When `mailbox` was last in step with the server; `None` before its first sync.
+    pub fn synced_at(&self, mailbox: MailboxId) -> Result<Option<SystemTime>> {
+        let seconds: Option<u64> = self
+            .conn
+            .prepare_cached("SELECT synced_at FROM mailboxes WHERE id = ?1")?
+            .query_row([mailbox.0], |row| row.get(0))
+            .optional()?
+            .flatten();
+        Ok(seconds.map(|s| UNIX_EPOCH + Duration::from_secs(s)))
     }
 
     /// The UIDs stored in `mailbox`, ascending.
