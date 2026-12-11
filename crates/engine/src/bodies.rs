@@ -138,19 +138,27 @@ async fn mailbox_bodies(
     }
     while !wanted.is_empty() {
         let uids: Vec<Uid> = wanted.iter().map(|w| w.uid).collect();
-        let mut structures = isolating(&uids, async |uids| imap.fetch_structures(uids).await).await?;
+        let mut structures = Vec::new();
+        let mut isolating = Isolating::new(&uids);
+        while let Some(part) = isolating.next_batch() {
+            let fetched = imap.fetch_structures(part).await;
+            structures.extend(isolating.found(part, fetched)?);
+        }
         structures.sort_by_key(|s| Reverse(s.uid));
         let mut stored = Vec::new();
         for batch in batches(&structures) {
             let _held = budget.reserve(batch.bytes).await;
             let uids: Vec<Uid> = batch.messages.iter().map(|s| s.uid).collect();
-            let fetched = isolating(&uids, async |uids| imap.fetch_sections(uids, &batch.plan).await).await?;
-            for (uid, sections) in fetched {
-                let message = wanted.iter().find(|w| w.uid == uid).map(|w| w.message);
-                let structure = batch.messages.iter().find(|s| s.uid == uid);
-                if let (Some(message), Some(structure)) = (message, structure) {
-                    save(store, message, structure, &batch.plan, &sections)?;
-                    stored.push(uid);
+            let mut isolating = Isolating::new(&uids);
+            while let Some(part) = isolating.next_batch() {
+                let fetched = imap.fetch_sections(part, &batch.plan).await;
+                for (uid, sections) in isolating.found(part, fetched)? {
+                    let message = wanted.iter().find(|w| w.uid == uid).map(|w| w.message);
+                    let structure = batch.messages.iter().find(|s| s.uid == uid);
+                    if let (Some(message), Some(structure)) = (message, structure) {
+                        save(store, message, structure, &batch.plan, &sections)?;
+                        stored.push(uid);
+                    }
                 }
             }
         }
@@ -261,23 +269,35 @@ async fn fetch_whole(imap: &mut impl ImapSession, uid: Uid) -> Result<Vec<u8>> {
     }
 }
 
-/// Runs `fetch` on `uids`. When the answer can't be read, splits the batch in halves, down to
-/// single messages, and leaves out those that still fail alone.
-async fn isolating<T>(uids: &[Uid], mut fetch: impl AsyncFnMut(&[Uid]) -> Result<Vec<T>>) -> Result<Vec<T>> {
-    let mut fetched = Vec::new();
-    let mut pending = vec![uids];
-    while let Some(batch) = pending.pop() {
-        match fetch(batch).await {
-            Ok(found) => fetched.extend(found),
-            Err(Error::Protocol(_)) if batch.len() > 1 => {
-                let (first, second) = batch.split_at(batch.len() / 2);
-                pending.extend([second, first]);
+/// The batches to fetch of some UIDs: all of them at first, then the halves of each batch whose
+/// answer can't be read, down to single messages, which are left out.
+struct Isolating<'a> {
+    pending: Vec<&'a [Uid]>,
+}
+
+impl<'a> Isolating<'a> {
+    fn new(uids: &'a [Uid]) -> Self {
+        Self { pending: vec![uids] }
+    }
+
+    fn next_batch(&mut self) -> Option<&'a [Uid]> {
+        self.pending.pop()
+    }
+
+    /// What the fetch of `batch` found: nothing when its answer couldn't be read, so the halves
+    /// are tried next; only a lost connection or another error than a protocol one stops.
+    fn found<T>(&mut self, batch: &'a [Uid], fetched: Result<Vec<T>>) -> Result<Vec<T>> {
+        match fetched {
+            Err(Error::Protocol(_)) => {
+                if batch.len() > 1 {
+                    let (first, second) = batch.split_at(batch.len() / 2);
+                    self.pending.extend([second, first]);
+                }
+                Ok(Vec::new())
             }
-            Err(Error::Protocol(_)) => {}
-            Err(error) => return Err(error),
+            other => other,
         }
     }
-    Ok(fetched)
 }
 
 /// How long a message whose body failed `failures` times waits for the next background attempt.
@@ -709,29 +729,34 @@ mod tests {
         }
     }
 
-    fn all_but(broken: u32, calls: &mut Vec<Vec<u32>>, uids: &[Uid]) -> Result<Vec<u32>> {
-        let numbers: Vec<u32> = uids.iter().map(|u| u.get()).collect();
-        calls.push(numbers.clone());
-        match numbers.contains(&broken) {
-            true => Err(Error::Protocol("unreadable FETCH".into())),
-            false => Ok(numbers),
+    /// Fetches `uids` through [`Isolating`] from a server that can't send `broken`: what was
+    /// found, and the UIDs of every fetch.
+    fn isolate(uids: &[Uid], broken: u32) -> (Vec<u32>, Vec<Vec<u32>>) {
+        let mut isolating = Isolating::new(uids);
+        let (mut found, mut calls) = (Vec::new(), Vec::new());
+        while let Some(batch) = isolating.next_batch() {
+            let numbers: Vec<u32> = batch.iter().map(|u| u.get()).collect();
+            calls.push(numbers.clone());
+            let fetched = match numbers.contains(&broken) {
+                true => Err(Error::Protocol("unreadable FETCH".into())),
+                false => Ok(numbers),
+            };
+            found.extend(isolating.found(batch, fetched).unwrap());
         }
+        found.sort_unstable();
+        (found, calls)
     }
 
     #[test]
     fn unreadable_message_is_isolated_by_splitting_its_batch() {
         let uids: Vec<Uid> = (1..=8).map(uid).collect();
-        let mut calls = Vec::new();
-        let mut fetched = ready(isolating(&uids, async |uids| all_but(6, &mut calls, uids))).unwrap();
-        fetched.sort_unstable();
-        assert_eq!(fetched, [1, 2, 3, 4, 5, 7, 8]);
+        assert_eq!(isolate(&uids, 6).0, [1, 2, 3, 4, 5, 7, 8]);
     }
 
     #[test]
     fn splitting_refetches_only_the_halves_that_failed() {
         let uids: Vec<Uid> = (1..=8).map(uid).collect();
-        let mut calls = Vec::new();
-        ready(isolating(&uids, async |uids| all_but(6, &mut calls, uids))).unwrap();
+        let (_, calls) = isolate(&uids, 6);
         let expected: [&[u32]; 7] = [
             &[1, 2, 3, 4, 5, 6, 7, 8],
             &[1, 2, 3, 4],
@@ -747,12 +772,14 @@ mod tests {
     #[test]
     fn lost_connection_is_not_split() {
         let uids: Vec<Uid> = (1..=4).map(uid).collect();
-        let mut calls = 0;
-        let result: Result<Vec<u32>> = ready(isolating(&uids, async |_| {
-            calls += 1;
-            Err(Error::Network("reset".into()))
-        }));
-        assert_eq!((result, calls), (Err(Error::Network("reset".into())), 1));
+        let mut isolating = Isolating::new(&uids);
+        let batch = isolating.next_batch().unwrap();
+        let lost: Result<Vec<u32>> = Err(Error::Network("reset".into()));
+        let result = isolating.found(batch, lost);
+        assert_eq!(
+            (result, isolating.next_batch()),
+            (Err(Error::Network("reset".into())), None)
+        );
     }
 
     #[test]
