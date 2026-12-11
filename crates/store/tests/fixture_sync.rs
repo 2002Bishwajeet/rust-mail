@@ -9,12 +9,12 @@ use std::time::Duration;
 use common::{key, open};
 use engine::{
     AccountId, Action, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxId, MailboxRole,
-    MessageSummary, Messages, ModSeq, Query, Result, StoreMode, SyncEvent, SyncState, Uid, UidRange,
-    UidValidity, fetch_body, sync_account, watch_inbox,
+    MessageSummary, Messages, ModSeq, Query, Result, SERVER_PAGE, ServerSearch, StoreMode, SyncEvent,
+    SyncState, Uid, UidRange, UidValidity, fetch_body, sync_account, watch_inbox,
 };
 use fixture::{ALICE, Account, BOB};
 use imap::Session;
-use mail_store::{Store, StoredMessage};
+use mail_store::{Order, Store, StoredMessage};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -159,6 +159,69 @@ async fn first_sync_stores_the_mailboxes_with_their_roles() {
             ("Junk Mail".into(), Some(MailboxRole::Junk)),
             ("Sent Items".into(), Some(MailboxRole::Sent)),
         ]
+    );
+}
+
+fn server_search(store: &Store, query: &str) -> ServerSearch {
+    let mailboxes: Vec<Mailbox> = store
+        .mailboxes(ACCOUNT)
+        .unwrap()
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect();
+    ServerSearch::new(ACCOUNT, &Query::parse(query), &mailboxes)
+}
+
+#[tokio::test]
+async fn server_search_fetches_25_messages_at_a_time() {
+    if !fresh_fixture() {
+        return;
+    }
+    let mut store = open().store;
+    let mut imap = login(ALICE).await.unwrap();
+    sync(&mut imap, &mut store).await;
+    let local = store
+        .search(&Query::parse("-is:starred"), Order::Newest, 1000)
+        .unwrap()
+        .messages
+        .len();
+    let mut search = server_search(&store, "-is:starred");
+    let mut pages = Vec::new();
+    while !search.is_done() {
+        pages.push(search.next_page(&mut imap).await.unwrap().len());
+    }
+    let mut expected = vec![SERVER_PAGE; local / SERVER_PAGE];
+    expected.extend(Some(local % SERVER_PAGE).filter(|&rest| rest > 0));
+    assert_eq!((local > SERVER_PAGE, pages), (true, expected));
+}
+
+#[tokio::test]
+async fn server_search_widens_local_results_with_body_matches() {
+    if !fresh_fixture() {
+        return;
+    }
+    let mut store = open().store;
+    let mut imap = login(ALICE).await.unwrap();
+    sync(&mut imap, &mut store).await;
+    let mut found = store
+        .search(&Query::parse("body:plain"), Order::Relevance, 50)
+        .unwrap();
+    let local = found.messages.len();
+    let hits = server_search(&store, "body:plain")
+        .next_page(&mut imap)
+        .await
+        .unwrap();
+    let on_server = hits.len();
+    store.widen(&mut found, hits).unwrap();
+    let mut subjects: Vec<String> = found
+        .messages
+        .iter()
+        .filter_map(|m| m.envelope.subject.clone())
+        .collect();
+    subjects.sort();
+    assert_eq!(
+        (local, on_server, found.server.len(), subjects.first().cloned()),
+        (0, found.messages.len(), 0, Some("Plain note 1".to_owned()))
     );
 }
 
