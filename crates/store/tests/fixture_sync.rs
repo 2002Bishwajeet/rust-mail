@@ -9,13 +9,13 @@ use std::time::{Duration, Instant, SystemTime};
 use common::{key, open};
 use engine::{
     AccountId, Action, ByteBudget, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxId,
-    MailboxRole, MessageStructure, MessageSummary, Messages, ModSeq, Pacing, Result, Section, StoreMode,
-    SyncEvent, SyncState, Uid, UidRange, UidValidity, fetch_bodies, fetch_body, fetch_source, sync_account,
-    watch_inbox,
+    MailboxRole, MessageStructure, MessageSummary, Messages, ModSeq, Pacing, Query, Result, SERVER_PAGE,
+    Section, ServerSearch, StoreMode, SyncEvent, SyncState, Uid, UidRange, UidValidity, fetch_bodies,
+    fetch_body, fetch_source, sync_account, watch_inbox,
 };
 use fixture::{ALICE, Account, BOB};
 use imap::Session;
-use mail_store::{Store, StoredMessage};
+use mail_store::{Order, Store, StoredMessage};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -216,6 +216,71 @@ async fn first_sync_stores_the_mailboxes_with_their_roles(server: Server) {
     );
 }
 
+fn server_search(store: &Store, query: &str) -> ServerSearch {
+    let mailboxes: Vec<Mailbox> = store
+        .mailboxes(ACCOUNT)
+        .unwrap()
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect();
+    ServerSearch::new(ACCOUNT, &Query::parse(query), &mailboxes)
+}
+
+#[tokio::test]
+async fn server_search_fetches_25_messages_at_a_time() {
+    if !fresh_fixture() {
+        return;
+    }
+    let mut store = open().store;
+    let mut imap = login(ALICE).await.unwrap();
+    sync(&mut imap, &mut store).await;
+    let local = store
+        .search(&Query::parse("-is:starred"), Order::Newest, 1000)
+        .unwrap()
+        .messages
+        .len();
+    let mut search = server_search(&store, "-is:starred");
+    let mut pages = Vec::new();
+    while !search.is_done() {
+        pages.push(search.next_page(&mut imap).await.unwrap().len());
+    }
+    let mut expected = vec![SERVER_PAGE; local / SERVER_PAGE];
+    expected.extend(Some(local % SERVER_PAGE).filter(|&rest| rest > 0));
+    assert_eq!((local > SERVER_PAGE, pages), (true, expected));
+}
+
+#[tokio::test]
+async fn server_search_widens_local_results_with_body_matches() {
+    if !fresh_fixture() {
+        return;
+    }
+    let mut store = open().store;
+    let mut imap = login(ALICE).await.unwrap();
+    sync(&mut imap, &mut store).await;
+    let mut found = store
+        .search(&Query::parse("body:plain"), Order::Relevance, 50)
+        .unwrap();
+    let local = found.messages.len();
+    let hits = server_search(&store, "body:plain")
+        .next_page(&mut imap)
+        .await
+        .unwrap();
+    let on_server = hits.len();
+    store
+        .widen(&Query::parse("body:plain"), &mut found, hits)
+        .unwrap();
+    let mut subjects: Vec<String> = found
+        .messages
+        .iter()
+        .filter_map(|m| m.envelope.subject.clone())
+        .collect();
+    subjects.sort();
+    assert_eq!(
+        (local, on_server, found.server.len(), subjects.first().cloned()),
+        (0, found.messages.len(), 0, Some("Plain note 1".to_owned()))
+    );
+}
+
 async fn first_sync_stores_every_message_with_progress_events(server: Server) {
     if !fresh_fixture() {
         return;
@@ -330,6 +395,15 @@ impl Imap {
         }
     }
 
+    fn summaries(&self, mut summaries: Vec<MessageSummary>) -> Vec<MessageSummary> {
+        if self.plain() {
+            for summary in &mut summaries {
+                summary.modseq = None;
+            }
+        }
+        summaries
+    }
+
     fn flags(&self, mut updates: Vec<FlagUpdate>) -> Vec<FlagUpdate> {
         if self.plain() {
             for update in &mut updates {
@@ -372,13 +446,17 @@ impl ImapSession for Imap {
     }
 
     async fn fetch_summaries(&mut self, uids: UidRange) -> Result<Vec<MessageSummary>> {
-        let mut summaries = self.session.fetch_summaries(uids).await?;
-        if self.plain() {
-            for summary in &mut summaries {
-                summary.modseq = None;
-            }
-        }
-        Ok(summaries)
+        let summaries = self.session.fetch_summaries(uids).await?;
+        Ok(self.summaries(summaries))
+    }
+
+    async fn fetch_summaries_of(&mut self, uids: &[Uid]) -> Result<Vec<MessageSummary>> {
+        let summaries = self.session.fetch_summaries_of(uids).await?;
+        Ok(self.summaries(summaries))
+    }
+
+    async fn search(&mut self, query: &Query) -> Result<Vec<Uid>> {
+        self.session.search(query).await
     }
 
     async fn fetch_flags(&mut self, uids: UidRange) -> Result<Vec<FlagUpdate>> {

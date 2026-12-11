@@ -64,6 +64,10 @@ struct Fetcher {
     aborted: AbortSignal,
     fetched: Arc<Fetched>,
     image_bytes_left: AtomicU64,
+    /// Held while a handler parses what it fetched and while the document takes it in: both
+    /// borrow the document's Stylo lock, an `AtomicRefCell` that panics on contention
+    /// instead of waiting.
+    styles: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -128,8 +132,14 @@ impl RemoteNet {
                 aborted,
                 fetched,
                 image_bytes_left: AtomicU64::new(MAX_IMAGE_BYTES),
+                styles: Mutex::default(),
             }),
         }
+    }
+
+    /// Keeps the fetch handlers out of the document's styles until dropped.
+    pub(crate) fn styles(&self) -> MutexGuard<'_, ()> {
+        self.fetcher.styles()
     }
 
     pub(crate) fn in_flight(&self) -> usize {
@@ -168,6 +178,10 @@ impl Fetcher {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn styles(&self) -> MutexGuard<'_, ()> {
+        self.styles.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn fail(&self, fetch: Fetch, failure: Failure) {
         fetch.handler.error(fetch.requested, failure.message());
         let mut queue = self.queue();
@@ -188,7 +202,9 @@ impl Fetcher {
             match response {
                 Ok(bytes) if !self.take_image_bytes(&bytes) => self.fail(fetch, Failure::OverLimit),
                 Ok(bytes) => {
+                    let styles = self.styles();
                     fetch.handler.bytes(fetch.requested, bytes);
+                    drop(styles);
                     self.queue().running -= 1;
                 }
                 Err(failure) => self.fail(fetch, failure),

@@ -1,17 +1,18 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::actions::{Confirm, SelectDown, SelectUp};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu};
-use gpui_kit::component::{ActiveTheme as _, IndexPath, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, Styled as _, Subscription, Window, actions, div,
+    ParentElement as _, Render, Styled as _, Subscription, Window, actions, div, prelude::FluentBuilder as _,
 };
 
-use engine::MailKey;
+use engine::{MailKey, Query};
 
-use crate::components::{MailboxRow, MessageRow};
-use crate::messages::{FAKE_INBOX, Message, fake_messages, newsletters};
+use crate::components::{EmptyState, MailboxRow, MessageRow};
+use crate::messages::{FAKE_INBOX, Message, fake_messages, newsletters, search};
 use crate::reader::{
     self, LineDown, LineUp, PageDown, PageUp, Reader, RetryRemoteContent, ToggleRemoteContent,
     ToggleSimplified,
@@ -25,7 +26,7 @@ pub(crate) const WINDOW_KEY_CONTEXT: &str = "Inbox";
 /// "Input" key context.
 const TYPING_FREE_CONTEXT: &str = "Inbox && !Input";
 
-actions!(inbox, [FocusMessageList]);
+actions!(inbox, [FocusSearch, FocusMessageList]);
 
 /// Binds the message list's and the reader's keys.
 pub(crate) fn init(cx: &mut App) {
@@ -35,6 +36,7 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("i", ToggleRemoteContent, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("shift-i", RetryRemoteContent, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("v", ToggleSimplified, Some(TYPING_FREE_CONTEXT)),
+        KeyBinding::new("/", FocusSearch, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("escape", FocusMessageList, Some(WINDOW_KEY_CONTEXT)),
         KeyBinding::new("up", LineUp, Some(reader::KEY_CONTEXT)),
         KeyBinding::new("down", LineDown, Some(reader::KEY_CONTEXT)),
@@ -45,10 +47,24 @@ pub(crate) fn init(cx: &mut App) {
     ]);
 }
 
+/// What the message list shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Listing {
+    Everything,
+    /// The search box's matches; `any_word` when no message had every word.
+    Found {
+        count: usize,
+        any_word: bool,
+    },
+}
+
 /// The main window: mailboxes, the message list and the selected message.
 pub struct Inbox {
     list: Entity<ListState<MessageList>>,
     reader: Entity<Reader>,
+    search: Entity<InputState>,
+    listing: Listing,
+    shown: Option<u64>,
     unread: usize,
     _subscriptions: Vec<Subscription>,
 }
@@ -60,13 +76,22 @@ impl Inbox {
         let unread = messages.iter().filter(|message| message.unread).count();
         crate::desktop::set_unread(unread, cx);
         crate::desktop::set_viewing(Some(FAKE_INBOX), cx);
+        let shown = messages.first().map(|message| message.uid);
         let reader = cx.new(|cx| {
             let mut reader = Reader::new(cx);
             reader.show(messages.first().cloned(), cx);
             reader
         });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search mail"));
         let list = cx.new(|cx| {
-            let mut list = ListState::new(MessageList { messages }, window, cx);
+            let mut list = ListState::new(
+                MessageList {
+                    all: messages,
+                    found: None,
+                },
+                window,
+                cx,
+            );
             list.set_selected_index(Some(IndexPath::new(0)), window, cx);
             list.focus(window, cx);
             list
@@ -76,15 +101,30 @@ impl Inbox {
                 let list = list.read(cx);
                 let selected = list
                     .selected_index()
-                    .and_then(|index| list.delegate().messages.get(index.row))
+                    .and_then(|index| list.delegate().messages().get(index.row))
                     .cloned();
                 this.show(selected, cx);
             }),
+            cx.subscribe_in(
+                &search,
+                window,
+                |this, search, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let text = search.read(cx).value();
+                        this.filter(&text, window, cx);
+                    }
+                    InputEvent::PressEnter { .. } => this.open_first_result(window, cx),
+                    InputEvent::Focus | InputEvent::Blur => {}
+                },
+            ),
             theme::follow_system_appearance(window, cx),
         ];
         Self {
             list,
             reader,
+            search,
+            listing: Listing::Everything,
+            shown,
             unread,
             _subscriptions: subscriptions,
         }
@@ -92,23 +132,81 @@ impl Inbox {
 
     /// Selects and shows the message at `key`, as a click on its notification asks.
     pub fn open_message(&mut self, key: MailKey, window: &mut Window, cx: &mut Context<Self>) {
+        if self.listing != Listing::Everything {
+            self.clear_search(window, cx);
+        }
         let found = self.list.update(cx, |list, cx| {
             let row = list
                 .delegate()
-                .messages
+                .messages()
                 .iter()
                 .position(|message| message.key() == Some(key))?;
             list.set_selected_index(Some(IndexPath::new(row)), window, cx);
             list.scroll_to_selected_item(window, cx);
             list.focus(window, cx);
-            list.delegate().messages.get(row).cloned()
+            list.delegate().messages().get(row).cloned()
         });
         if found.is_some() {
             self.show(found, cx);
         }
     }
 
+    /// Lists the messages `text` finds, or every message when it is blank, keeping the shown
+    /// message selected when it is among them.
+    fn filter(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let query = Query::parse(text);
+        let shown = self.shown;
+        self.listing = self.list.update(cx, |list, cx| {
+            let messages = list.delegate_mut();
+            let listing = if query.is_empty() {
+                messages.found = None;
+                Listing::Everything
+            } else {
+                let (found, any_word) = search(&messages.all, &query);
+                let listing = Listing::Found {
+                    count: found.len(),
+                    any_word,
+                };
+                messages.found = Some(found);
+                listing
+            };
+            let row = messages
+                .messages()
+                .iter()
+                .position(|message| Some(message.uid) == shown);
+            list.set_selected_index(row.map(IndexPath::new), window, cx);
+            if row.is_some() {
+                list.scroll_to_selected_item(window, cx);
+            }
+            listing
+        });
+        cx.notify();
+    }
+
+    fn open_first_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let first = self.list.update(cx, |list, cx| {
+            list.focus(window, cx);
+            let first = list.delegate().messages().first().cloned();
+            if first.is_some() {
+                list.set_selected_index(Some(IndexPath::new(0)), window, cx);
+                list.scroll_to_selected_item(window, cx);
+            }
+            first
+        });
+        if first.is_some() {
+            self.show(first, cx);
+        }
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.set_value("", window, cx));
+        self.filter("", window, cx);
+        self.list.update(cx, |list, cx| list.focus(window, cx));
+    }
+
     fn show(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
+        self.shown = message.as_ref().map(|message| message.uid);
         if let Some(key) = message.as_ref().and_then(Message::key) {
             crate::desktop::read(key, cx);
         }
@@ -146,10 +244,26 @@ impl Inbox {
 
 impl Render for Inbox {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let inbox = cx.entity().downgrade();
         let theme = cx.theme();
         let space = theme.spacing_tokens();
+        let count = match self.listing {
+            Listing::Everything => format!("{} unread", self.unread),
+            Listing::Found { count, .. } => format!("{count} found"),
+        };
+        let messages = match self.listing {
+            Listing::Found { count: 0, .. } => EmptyState::new("No messages match.")
+                .action("clear-search", "Clear search", move |_, window, cx| {
+                    inbox.update(cx, |inbox, cx| inbox.clear_search(window, cx)).ok();
+                })
+                .into_any_element(),
+            _ => List::new(&self.list).flex_1().min_h_0().into_any_element(),
+        };
         h_flex()
             .key_context(WINDOW_KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.search.update(cx, |search, cx| search.focus(window, cx));
+            }))
             .on_action(cx.listener(|this, _: &ToggleRemoteContent, _, cx| {
                 this.reader
                     .update(cx, |reader, cx| reader.toggle_remote_content(cx));
@@ -191,24 +305,57 @@ impl Render for Inbox {
                                 div()
                                     .text_role(TextRole::Chrome)
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("{} unread", self.unread)),
+                                    .child(count),
                             ),
                     )
-                    .child(List::new(&self.list).flex_1().min_h_0()),
+                    .child(
+                        div()
+                            .px(space.md)
+                            .pb(space.sm)
+                            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                                this.clear_search(window, cx);
+                            }))
+                            .child(
+                                Input::new(&self.search)
+                                    .prefix(Icon::new(IconName::Search))
+                                    .aria_label("Search mail"),
+                            ),
+                    )
+                    .when(
+                        matches!(self.listing, Listing::Found { any_word: true, .. }),
+                        |column| {
+                            column.child(
+                                div()
+                                    .px(space.md)
+                                    .pb(space.sm)
+                                    .text_role(TextRole::Chrome)
+                                    .text_color(theme.muted_foreground)
+                                    .child("No message has all of these words. Showing messages with any of them."),
+                            )
+                        },
+                    )
+                    .child(messages),
             )
             .child(self.reader.clone())
     }
 }
 
 struct MessageList {
-    messages: Vec<Message>,
+    all: Vec<Message>,
+    found: Option<Vec<Message>>,
+}
+
+impl MessageList {
+    fn messages(&self) -> &[Message] {
+        self.found.as_deref().unwrap_or(&self.all)
+    }
 }
 
 impl ListDelegate for MessageList {
     type Item = ListItem;
 
     fn items_count(&self, _: usize, _: &App) -> usize {
-        self.messages.len()
+        self.messages().len()
     }
 
     fn render_item(
@@ -217,7 +364,7 @@ impl ListDelegate for MessageList {
         _: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Option<ListItem> {
-        let message = self.messages.get(index.row)?;
+        let message = self.messages().get(index.row)?;
         Some(
             MessageRow::new(
                 message.sender.clone(),

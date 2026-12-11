@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The date type of io-imap's SEARCH keys; io-imap already builds it.
+chrono = { version = "0.4", default-features = false }
 engine = { path = "../engine" }
 io-imap = { version = "0.12", default-features = false, features = ["std"] }
 mail-parser = { version = "1.0", features = ["full_encoding"] }

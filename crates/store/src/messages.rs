@@ -6,6 +6,7 @@ use engine::{
     MailboxId, MailboxRole, MessageId, MessageSummary, ModSeq, StoreMode, SyncState, ThreadId, TlsMode, Uid,
     UidValidity, WantedBody,
 };
+use mail_mime::Attachment;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::outbox::queued_on;
@@ -26,11 +27,11 @@ pub struct StoredMessage {
     pub envelope: Envelope,
 }
 
-const MESSAGE_COLUMNS: &str = "m.id, c.mailbox_id, m.thread_id, m.body_fetched, c.uid, c.modseq, \
+pub(crate) const MESSAGE_COLUMNS: &str = "m.id, c.mailbox_id, m.thread_id, m.body_fetched, c.uid, c.modseq, \
     c.flags, c.keywords, m.sender, m.recipients, m.cc, m.subject, m.date, m.message_id, \
     m.in_reply_to, m.refs";
 
-const FIRST_COPY: &str = "JOIN mailbox_messages c ON c.rowid = \
+pub(crate) const FIRST_COPY: &str = "JOIN mailbox_messages c ON c.rowid = \
     (SELECT min(rowid) FROM mailbox_messages WHERE message_id = m.id)";
 
 const MAILBOX_COLUMNS: &str =
@@ -196,6 +197,17 @@ impl Store {
         ))?;
         let rows = stmt.query_map([account.0], stored_mailbox)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// When `mailbox` was last in step with the server; `None` before its first sync.
+    pub fn synced_at(&self, mailbox: MailboxId) -> Result<Option<SystemTime>> {
+        let seconds: Option<u64> = self
+            .conn
+            .prepare_cached("SELECT synced_at FROM mailboxes WHERE id = ?1")?
+            .query_row([mailbox.0], |row| row.get(0))
+            .optional()?
+            .flatten();
+        Ok(seconds.map(|s| UNIX_EPOCH + Duration::from_secs(s)))
     }
 
     /// The UIDs stored in `mailbox`, ascending.
@@ -372,23 +384,33 @@ impl Store {
         Ok(())
     }
 
-    /// Stores the raw message compressed and indexes `text`, its readable body.
+    /// Stores the raw message compressed and indexes `text`, its readable body, as a message
+    /// without attachments.
     pub fn set_body(&mut self, id: MessageId, raw: &[u8], text: &str) -> Result<()> {
-        self.write_body(id, raw, text, true)
+        self.write_body(id, raw, text, &[], true)
     }
 
-    /// Stores the raw message compressed and indexes its readable text.
+    /// Stores the raw message compressed, indexes its readable text and lists its attachments.
     pub fn save_body(&mut self, id: MessageId, raw: &[u8]) -> Result<()> {
-        self.set_body(id, raw, &mail_mime::parse(raw).plain_text())
+        let parsed = mail_mime::parse(raw);
+        self.write_body(id, raw, &parsed.plain_text(), &parsed.attachments, true)
     }
 
-    /// Stores `readable`, the message without its attachments, and indexes its text, unless the
-    /// raw message is stored already.
+    /// Stores `readable`, the message without its attachments, indexes its text and lists its
+    /// attachments, unless the raw message is stored already.
     pub fn save_text_parts(&mut self, id: MessageId, readable: &[u8]) -> Result<()> {
-        self.write_body(id, readable, &mail_mime::parse(readable).plain_text(), false)
+        let parsed = mail_mime::parse(readable);
+        self.write_body(id, readable, &parsed.plain_text(), &parsed.attachments, false)
     }
 
-    fn write_body(&mut self, id: MessageId, body: &[u8], text: &str, complete: bool) -> Result<()> {
+    fn write_body(
+        &mut self,
+        id: MessageId,
+        body: &[u8],
+        text: &str,
+        attachments: &[Attachment],
+        complete: bool,
+    ) -> Result<()> {
         let tx = self.write()?;
         let message = load(&tx, id)?.ok_or(Error::NoSuchMessage(id.0))?;
         let written = tx.execute(
@@ -403,6 +425,7 @@ impl Store {
                 [id.0],
             )?;
             index(&tx, id.0, &message.envelope, text)?;
+            list_attachments(&tx, id, attachments)?;
         }
         tx.commit()?;
         Ok(())
@@ -461,21 +484,24 @@ impl Store {
         )?;
         Ok(())
     }
+}
 
-    /// Messages whose sender, recipients, subject or body have a word starting with each word
-    /// of `query`, best match first. A one-letter word matches only itself: as a prefix it
-    /// would match nearly every message.
-    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<StoredMessage>> {
-        let Some(expression) = match_expression(query) else {
-            return Ok(Vec::new());
-        };
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {MESSAGE_COLUMNS} FROM search JOIN messages m ON m.id = search.rowid
-             {FIRST_COPY} WHERE search MATCH ?1 ORDER BY search.rank LIMIT ?2"
-        ))?;
-        let rows = stmt.query_map(params![expression, limit], stored_message)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+fn list_attachments(tx: &Transaction, id: MessageId, attachments: &[Attachment]) -> Result<()> {
+    tx.execute("DELETE FROM attachments WHERE message_id = ?1", [id.0])?;
+    for (position, attachment) in (1..).zip(attachments) {
+        tx.execute(
+            "INSERT INTO attachments (message_id, part, filename, mime_type, size)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                id.0,
+                position.to_string(),
+                attachment.name,
+                attachment.content_type,
+                attachment.size
+            ],
+        )?;
     }
+    Ok(())
 }
 
 fn load(conn: &Connection, id: MessageId) -> Result<Option<StoredMessage>> {
@@ -641,20 +667,6 @@ fn index(tx: &Transaction, id: u64, envelope: &Envelope, body: &str) -> Result<(
     Ok(())
 }
 
-/// Every word of `query` as a quoted FTS5 term, so user input never parses as FTS5 syntax.
-/// `None` when there is nothing to search for.
-fn match_expression(query: &str) -> Option<String> {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .filter(|word| word.chars().any(char::is_alphanumeric))
-        .map(|word| {
-            let prefix = if word.chars().nth(1).is_some() { "*" } else { "" };
-            format!("\"{}\"{prefix}", word.replace('"', "\"\""))
-        })
-        .collect();
-    (!terms.is_empty()).then(|| terms.join(" "))
-}
-
 fn stored_mailbox(row: &Row) -> rusqlite::Result<(MailboxId, Mailbox)> {
     let sync = match (row.get(4)?, row.get(5)?) {
         (Some(validity), Some(next)) => Some(SyncState {
@@ -674,7 +686,7 @@ fn stored_mailbox(row: &Row) -> rusqlite::Result<(MailboxId, Mailbox)> {
     Ok((MailboxId(row.get(0)?), mailbox))
 }
 
-fn stored_message(row: &Row) -> rusqlite::Result<StoredMessage> {
+pub(crate) fn stored_message(row: &Row) -> rusqlite::Result<StoredMessage> {
     let refs: String = row.get(15)?;
     Ok(StoredMessage {
         id: MessageId(row.get(0)?),
@@ -702,9 +714,9 @@ fn stored_message(row: &Row) -> rusqlite::Result<StoredMessage> {
     })
 }
 
-const SEEN: u8 = 1;
+pub(crate) const SEEN: u8 = 1;
 const ANSWERED: u8 = 2;
-const FLAGGED: u8 = 4;
+pub(crate) const FLAGGED: u8 = 4;
 const DELETED: u8 = 8;
 const DRAFT: u8 = 16;
 
