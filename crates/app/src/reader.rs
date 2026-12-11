@@ -23,7 +23,7 @@ use image::{Frame, RgbaImage};
 use mail_mime::SanitizedHtml;
 use mail_render::{Link, Remote};
 
-use crate::components::{Density, EmptyState, MessageRow, ReaderHeader};
+use crate::components::{BodyNotice, Density, EmptyState, MessageRow, ReaderHeader};
 use crate::theme::{self, StyledText as _, TextRole};
 
 actions!(reader, [ToggleRemoteContent, ToggleSimplified]);
@@ -69,6 +69,19 @@ impl Body {
             self,
             Body::Fetching | Body::Offline | Body::Failed(_) | Body::Preparing
         )
+    }
+
+    /// The sentence shown in place of a body that isn't here yet, or has no text.
+    pub fn notice(&self) -> Option<SharedString> {
+        let notice = match self {
+            Body::Fetching => "Downloading the message…".into(),
+            Body::Offline => "Not downloaded – you're offline.".into(),
+            Body::Failed(error) => format!("The message didn't download: {error}").into(),
+            Body::Empty => "This message has no text.".into(),
+            Body::Preparing => "Rendering the message…".into(),
+            Body::Html(_) | Body::Text(_) => return None,
+        };
+        Some(notice)
     }
 }
 
@@ -299,20 +312,14 @@ impl Reader {
         let Some(message) = &self.message else {
             return Some(self.placeholder.clone());
         };
-        let notice = match &message.body {
-            Body::Fetching => "Downloading the message…".into(),
-            Body::Offline => "Not downloaded – you're offline.".into(),
-            Body::Failed(error) => format!("The message didn't download: {error}").into(),
-            Body::Empty => "This message has no text.".into(),
-            Body::Preparing => "Rendering the message…".into(),
+        match &message.body {
             Body::Html(_)
                 if self.page.is_none() && self.view == BodyView::Original && self.failure.is_none() =>
             {
-                "Rendering the message…".into()
+                Body::Preparing.notice()
             }
-            Body::Html(_) | Body::Text(_) => return None,
-        };
-        Some(notice)
+            body => body.notice(),
+        }
     }
 
     fn html(&self) -> Option<Arc<SanitizedHtml>> {
@@ -523,29 +530,16 @@ impl Reader {
         let space = cx.theme().spacing_tokens();
         let id = message.message.0;
         if let Some(notice) = self.notice() {
+            let notice = BodyNotice::new(("body-notice", id), notice);
+            if !matches!(message.body, Body::Failed(_)) {
+                return notice.into_any_element();
+            }
             let retry = ReaderEvent::Retry {
                 account: message.key.account,
                 message: message.message,
             };
-            return v_flex()
-                .items_start()
-                .gap(space.md)
-                .child(
-                    div()
-                        .id(("body-notice", id))
-                        .text_role(TextRole::Chrome)
-                        .text_color(muted)
-                        .child(notice)
-                        .test_support(),
-                )
-                .when(matches!(message.body, Body::Failed(_)), |body| {
-                    body.child(
-                        Button::new("retry-download")
-                            .small()
-                            .label("Retry")
-                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(retry))),
-                    )
-                })
+            return notice
+                .on_retry(cx.listener(move |_, _, _, cx| cx.emit(retry)))
                 .into_any_element();
         }
         if let Body::Text(text) = &message.body {

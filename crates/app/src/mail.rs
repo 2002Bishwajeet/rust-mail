@@ -264,25 +264,20 @@ impl Mail {
             if self.accounts.iter().any(|state| state.account.id == account.id) {
                 continue;
             }
+            let password = self.profile.passwords.get(&account.host, &account.username);
             self.accounts.push(AccountState {
                 account,
                 status: Status::NoPassword,
                 worker: None,
             });
-            self.start(self.accounts.len() - 1);
+            if let Some(password) = password {
+                self.start(self.accounts.len() - 1, password);
+            }
         }
     }
 
-    fn start(&mut self, index: usize) {
+    fn start(&mut self, index: usize, password: String) {
         let state = &mut self.accounts[index];
-        let Some(password) = self
-            .profile
-            .passwords
-            .get(&state.account.host, &state.account.username)
-        else {
-            state.status = Status::NoPassword;
-            return;
-        };
         let login = Login::new(&state.account, password, self.profile.tls.clone());
         let wake = Arc::new(Notify::new());
         let (bodies, requests) = unbounded_channel();
@@ -362,8 +357,9 @@ impl Mail {
             .as_ref()
     }
 
-    /// Logs in to check the account, then saves it with its password and starts syncing it. An
-    /// account with the same login is updated in place, so adding it again fixes its password.
+    /// Logs in to check the account and keeps its password in the keyring, both off the UI
+    /// thread, then saves the account and starts syncing it. An account with the same login is
+    /// updated in place, so adding it again fixes its password.
     pub fn add_account(&mut self, new: NewAccount, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         let account = Account {
             id: self.next_account_id(),
@@ -379,14 +375,18 @@ impl Mail {
             }),
         };
         let login = Login::new(&account, new.password.clone(), self.profile.tls.clone());
-        let check = self
-            .runtime
-            .get_or_insert_with(runtime)
-            .spawn(async move { login.connect().await.map(drop) });
+        let passwords = self.profile.passwords.clone();
+        let checked = account.clone();
+        let check = self.runtime.get_or_insert_with(runtime).spawn(async move {
+            login.connect().await.map_err(|error| explain(&error, &checked))?;
+            let keep = move || passwords.set(&login.host, &login.username, &login.password);
+            tokio::task::spawn_blocking(keep)
+                .await
+                .map_err(|error| error.to_string())?
+        });
         cx.spawn(async move |this, cx| {
-            let checked = check.await.map_err(|error| error.to_string())?;
-            checked.map_err(|error| explain(&error, &account))?;
-            this.update(cx, |mail, cx| mail.save_account(account, &new.password, cx))
+            check.await.map_err(|error| error.to_string())??;
+            this.update(cx, |mail, cx| mail.save_account(account, new.password, cx))
                 .map_err(|_| "The window closed.".to_owned())?
         })
     }
@@ -399,7 +399,7 @@ impl Mail {
     fn save_account(
         &mut self,
         mut account: Account,
-        password: &str,
+        password: String,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let existing = self
@@ -409,21 +409,26 @@ impl Mail {
         if let Some(index) = existing {
             account.id = self.accounts[index].account.id;
         }
-        self.profile
-            .passwords
-            .set(&account.host, &account.username, password)?;
         self.store
             .save_account(&account)
             .map_err(|error| error.to_string())?;
-        match existing {
+        let index = match existing {
             Some(index) => {
                 self.accounts[index].account = account;
                 self.accounts[index].worker = None;
                 self.fetches.retain(|_, fetch| !matches!(fetch, Fetch::Pending));
-                self.start(index);
+                index
             }
-            None => self.load_accounts(),
-        }
+            None => {
+                self.accounts.push(AccountState {
+                    account,
+                    status: Status::NoPassword,
+                    worker: None,
+                });
+                self.accounts.len() - 1
+            }
+        };
+        self.start(index, password);
         cx.emit(MailEvent::Changed);
         cx.notify();
         Ok(())
@@ -755,24 +760,36 @@ mod tests {
             id: AccountId(8),
             ..account.clone()
         };
-        let (ids, password, restarted) = mail.update(cx, |mail, cx| {
-            mail.save_account(account.clone(), "old", cx).unwrap();
+        let (ids, restarted) = mail.update(cx, |mail, cx| {
+            mail.save_account(account.clone(), "old".into(), cx).unwrap();
             mail.set_status(account.id, Status::LoginRefused);
-            mail.save_account(again, "new", cx).unwrap();
+            mail.save_account(again, "new".into(), cx).unwrap();
             let ids: Vec<_> = mail.store.accounts().unwrap().iter().map(|a| a.id).collect();
-            let password = mail.profile.passwords.get(&account.host, &account.username);
             let state = &mail.accounts()[0];
-            (ids, password, (state.status.clone(), state.worker.is_some()))
+            (ids, (state.status.clone(), state.worker.is_some()))
         });
         assert_eq!(
-            (
-                ids,
-                password.as_deref(),
-                restarted,
-                cx.update(|cx| mail.read(cx).accounts().len())
-            ),
-            (vec![AccountId(7)], Some("new"), (Status::Syncing, true), 1)
+            (ids, restarted, cx.update(|cx| mail.read(cx).accounts().len())),
+            (vec![AccountId(7)], (Status::Syncing, true), 1)
         );
+        mail.update(cx, |mail, _| mail.runtime = None);
+        drop(server);
+    }
+
+    #[gpui_kit::test]
+    async fn saving_an_account_syncs_it_with_its_password_and_leaves_the_keyring_alone(
+        cx: &mut TestAppContext,
+    ) {
+        let (_directory, mail) = open(cx);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let account = silent_account(&server);
+        let (started, kept) = mail.update(cx, |mail, cx| {
+            mail.save_account(account.clone(), "secret".into(), cx).unwrap();
+            let state = &mail.accounts()[0];
+            let kept = mail.profile.passwords.get(&account.host, &account.username);
+            ((state.status.clone(), state.worker.is_some()), kept)
+        });
+        assert_eq!((started, kept), ((Status::Syncing, true), None));
         mail.update(cx, |mail, _| mail.runtime = None);
         drop(server);
     }

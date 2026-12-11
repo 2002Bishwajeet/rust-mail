@@ -11,7 +11,6 @@ graphics='/(libLLVM|libgallium|libvulkan_|libnvidia-|lib(EGL|GLX)_(mesa|nvidia)|
 sleep "$settle"
 kill -0 $pid 2>/dev/null || { echo "rss: process exited early"; exit 2; }
 rss_kb() { awk '$1 == "Rss:" {print $2}' "/proc/$1/smaps_rollup" 2>/dev/null || echo 0; }
-# kB of the graphics driver's files resident in process $1, leaving out the pages it wrote.
 driver_kb() {
   awk -v graphics="$graphics" '
     /^[0-9a-f]+-[0-9a-f]+ / { driver = $6 ~ graphics }

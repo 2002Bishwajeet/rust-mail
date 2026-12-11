@@ -22,7 +22,6 @@ use jiff::tz::TimeZone;
 use mail_store::{StoredMessage, ThreadRow};
 
 use crate::components::{MailboxRow, ToolbarButton};
-use crate::dates;
 use crate::mail::{BodyState, Mail, MailEvent};
 use crate::palette::{self, Entry, Run};
 use crate::reader::{
@@ -31,6 +30,7 @@ use crate::reader::{
 use crate::setup::{AccountSetup, SetupEvent};
 use crate::theme::{self, StyledText as _, TextRole};
 use crate::thread_list::{self, Rows, ThreadList};
+use crate::{dates, labels};
 
 actions!(
     inbox,
@@ -104,7 +104,6 @@ impl MailboxEntry {
         }
     }
 
-    /// The sidebar's order: the Inbox, then the other special mailboxes, then the rest by name.
     fn order(&self) -> (usize, String) {
         let rank = match self.role {
             Some(MailboxRole::Inbox) => 0,
@@ -315,7 +314,7 @@ impl Inbox {
         let mut message = OpenMessage {
             key,
             message: shown.message,
-            subject: thread_list::subject(&shown).into(),
+            subject: labels::subject(shown.subject.as_deref()).into(),
             sender: shown
                 .from
                 .first()
@@ -357,7 +356,7 @@ impl Inbox {
                 let envelope = &message.envelope;
                 ThreadEntry {
                     message: message.id,
-                    sender: thread_list::name(&envelope.from).into(),
+                    sender: labels::sender(envelope.from.first()).into(),
                     subject: envelope.subject.clone().unwrap_or_default().into(),
                     date: envelope
                         .date

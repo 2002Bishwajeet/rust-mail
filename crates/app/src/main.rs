@@ -3,7 +3,6 @@ use app::components::EmptyState;
 use gpui_kit::component::Theme;
 use gpui_kit::{AppContext as _, Context, IntoElement, Render, SharedString, TaskExt as _, Window};
 
-/// Shown instead of the inbox when the profile can't be opened.
 struct StartupError(SharedString);
 
 impl Render for StartupError {

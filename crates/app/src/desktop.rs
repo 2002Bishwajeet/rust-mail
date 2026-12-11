@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use engine::{Alert, AlertId, AlertKind, InboxChange, MailKey, MailboxId, Notifier};
 use gpui_kit::{App, AppContext as _, Global};
 
+use crate::labels;
+
 /// More notifications than this on screen close the oldest: each one holds a D-Bus connection.
 const MAX_SHOWN: usize = 5;
 const STATE_FILE: &str = "rust-mail/notifications";
@@ -316,21 +318,12 @@ fn text(alert: &Alert) -> (String, String) {
             encrypted,
             ..
         } => {
-            let sender = from
-                .as_ref()
-                .map(|from| {
-                    from.name
-                        .clone()
-                        .filter(|name| !name.trim().is_empty())
-                        .unwrap_or_else(|| from.email.clone())
-                })
-                .unwrap_or_else(|| "Unknown sender".into());
-            let body = match (encrypted, subject) {
-                (true, _) => "Encrypted message".into(),
-                (false, Some(subject)) if !subject.trim().is_empty() => subject.clone(),
-                (false, _) => "(no subject)".into(),
+            let body = if *encrypted {
+                "Encrypted message".into()
+            } else {
+                labels::subject(subject.as_deref())
             };
-            (sender, body)
+            (labels::sender(from.as_ref()), body)
         }
         AlertKind::Summary { count, .. } => (format!("{count} new messages"), "rust-mail".into()),
     }

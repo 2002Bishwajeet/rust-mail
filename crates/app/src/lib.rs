@@ -10,6 +10,7 @@ pub mod driver;
 #[cfg(any(debug_assertions, feature = "driver"))]
 pub mod gallery;
 mod inbox;
+mod labels;
 pub mod mail;
 mod palette;
 pub mod profile;

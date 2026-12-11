@@ -3,7 +3,7 @@
 
 use std::time::SystemTime;
 
-use engine::{Address, MailboxId, ThreadId};
+use engine::{MailboxId, ThreadId};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::list::{ListDelegate, ListItem, ListState};
 use gpui_kit::{App, Context, Entity, IntoElement, Window};
@@ -11,8 +11,8 @@ use jiff::tz::TimeZone;
 use mail_store::{StoredMessage, ThreadRow};
 
 use crate::components::{EmptyState, MessageRow};
-use crate::dates;
 use crate::mail::Mail;
+use crate::{dates, labels};
 
 const PAGE: usize = 50;
 /// A screen holds less than a page of rows, so this covers scrolling back and forth.
@@ -97,7 +97,6 @@ impl ThreadList {
     }
 }
 
-/// A search result as a row of its own.
 pub(crate) fn found(message: StoredMessage) -> ThreadRow {
     ThreadRow {
         thread: message.thread,
@@ -113,28 +112,12 @@ pub(crate) fn found(message: StoredMessage) -> ThreadRow {
     }
 }
 
-/// The first sender's name, or address.
-pub(crate) fn name(from: &[Address]) -> String {
-    from.first().map_or_else(
-        || "(no sender)".to_owned(),
-        |from| from.name.clone().unwrap_or_else(|| from.email.clone()),
-    )
-}
-
-/// The sender's name, or address, with the number of messages in a thread of several.
-pub(crate) fn sender(row: &ThreadRow) -> String {
-    let name = name(&row.from);
+fn sender(row: &ThreadRow) -> String {
+    let name = labels::sender(row.from.first());
     match row.count {
         0 | 1 => name,
         count => format!("{name} ({count})"),
     }
-}
-
-pub(crate) fn subject(row: &ThreadRow) -> String {
-    row.subject
-        .clone()
-        .filter(|subject| !subject.trim().is_empty())
-        .unwrap_or_else(|| "(no subject)".to_owned())
 }
 
 impl ListDelegate for ThreadList {
@@ -157,7 +140,7 @@ impl ListDelegate for ThreadList {
             .map(|date| dates::short(date, now, &zone))
             .unwrap_or_default();
         let id = row.message.0;
-        let message = MessageRow::new(sender(row), subject(row), date)
+        let message = MessageRow::new(sender(row), labels::subject(row.subject.as_deref()), date)
             .unread(row.unread)
             .flagged(row.flagged);
         Some(message.list_item(("message", id), cx))
@@ -178,7 +161,7 @@ impl ListDelegate for ThreadList {
 
 #[cfg(test)]
 mod tests {
-    use engine::MessageId;
+    use engine::{Address, MessageId};
 
     use super::*;
 
@@ -210,16 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sender_without_a_name_is_their_address() {
-        assert_eq!(sender(&row(1, ada(None))), "ada@example.org");
-    }
-
-    #[test]
-    fn missing_senders_and_subjects_say_so() {
-        let row = row(1, Vec::new());
-        assert_eq!(
-            (sender(&row), subject(&row)),
-            ("(no sender)".into(), "(no subject)".into())
-        );
+    fn a_sender_with_a_blank_name_is_their_address() {
+        assert_eq!(sender(&row(1, ada(Some("  ")))), "ada@example.org");
     }
 }

@@ -8,7 +8,7 @@
 # synced and in IDLE, since driver builds know the fixture's passwords. Renders with Mesa lavapipe
 # when it is installed, so local and CI numbers compare. The budget is about 15% over the baseline
 # in docs/spikes/gpui-kit.md, so it catches regressions; it is not the SPEC's 100 MB, which the app
-# doesn't meet yet. Exits non-zero on any failure.
+# doesn't meet yet (#107). Exits non-zero on any failure.
 #   scripts/ui-check.sh
 #   EVIDENCE_DIR=evidence/13 RSS_BUDGET_MB=320 scripts/ui-check.sh
 set -uo pipefail
