@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use engine::{AccountId, MailKey, MailboxId, Uid};
+use std::time::{Duration, UNIX_EPOCH};
+
+use engine::{AccountId, MailKey, MailboxId, Query, Searchable, Uid};
 use gpui_kit::SharedString;
 use mail_mime::SanitizedHtml;
 
@@ -52,6 +54,7 @@ const MINUTES_BETWEEN_MESSAGES: u32 = 37;
 /// The fake inbox's "now": 9 December 2026, 18:00.
 const ANCHOR_DAY_OF_YEAR: u32 = 343;
 const ANCHOR_MINUTE_OF_DAY: u32 = 18 * 60;
+const ANCHOR_UNIX_SECONDS: u64 = 1_796_839_200;
 const MONTHS: [(&str, u32); 12] = [
     ("Jan", 31),
     ("Feb", 28),
@@ -106,6 +109,18 @@ impl Message {
         fake_key(self.uid)
     }
 
+    fn searchable(&self) -> Searchable<'_> {
+        let sent = ANCHOR_UNIX_SECONDS - u64::from(self.minutes_ago) * 60;
+        Searchable {
+            from: &self.sender,
+            subject: &self.subject,
+            body: self.snippet,
+            unread: self.unread,
+            date: Some(UNIX_EPOCH + Duration::from_secs(sent)),
+            ..Searchable::default()
+        }
+    }
+
     /// "18:00" for today, "Dec 8" for earlier days.
     pub(crate) fn date_label(&self) -> SharedString {
         let minutes_since_new_year =
@@ -123,6 +138,28 @@ impl Message {
             day -= length;
         }
         unreachable!("the fake inbox stays within one year")
+    }
+}
+
+/// The `messages` that `query` matches, in order, and whether they are those with any of its
+/// words because none had every word. The store's search (#13) ranks that fallback; this fake
+/// Inbox keeps it newest first.
+pub(crate) fn search(messages: &[Message], query: &Query) -> (Vec<Message>, bool) {
+    let matching = |query: &Query| -> Vec<Message> {
+        messages
+            .iter()
+            .filter(|message| query.matches(&message.searchable()))
+            .cloned()
+            .collect()
+    };
+    let found = matching(query);
+    match query.any_word() {
+        Some(any_word) if found.is_empty() => {
+            let found = matching(&any_word);
+            let any_word = !found.is_empty();
+            (found, any_word)
+        }
+        _ => (found, false),
     }
 }
 
@@ -251,6 +288,36 @@ mod tests {
     fn newsletters_number_their_uids_on() {
         let uids: Vec<_> = newsletters(10_001).iter().map(|message| message.uid).collect();
         assert_eq!(uids, [10_001, 10_002, 10_003, 10_004, 10_005]);
+    }
+
+    fn found(query: &str) -> (usize, bool) {
+        let (messages, any_word) = search(&fake_messages(100), &Query::parse(query));
+        (messages.len(), any_word)
+    }
+
+    #[test]
+    fn search_matches_words_in_the_subject() {
+        assert_eq!(found("invoice"), (9, false));
+    }
+
+    #[test]
+    fn search_with_no_message_having_every_word_shows_those_with_any() {
+        assert_eq!(found("invoice shipped"), (18, true));
+    }
+
+    #[test]
+    fn search_that_finds_nothing_does_not_claim_a_fallback() {
+        assert_eq!(found("quarterly zebra"), (0, false));
+    }
+
+    #[test]
+    fn search_applies_operators() {
+        assert_eq!(found("from:ada is:unread"), (3, false));
+    }
+
+    #[test]
+    fn search_bounds_dates() {
+        assert_eq!(found("before:2026-12-09"), (70, false));
     }
 
     #[test]

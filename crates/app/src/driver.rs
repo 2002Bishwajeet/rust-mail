@@ -8,6 +8,7 @@
 //! ```text
 //! open gallery        open the component gallery (or `open inbox`) and drive that window
 //! key j 10            press a key, optionally repeated before the next frame
+//! type from:ada       type text into whatever has focus
 //! hover archive       move the pointer over the element with that id
 //! wait 500            advance the clock 500 ms, so animations and timers run
 //! appearance dark     switch the theme to light or dark
@@ -48,6 +49,7 @@ enum View {
 enum Command {
     Open(View),
     Key { key: String, count: usize },
+    Type(String),
     Hover(String),
     Wait(Duration),
     Appearance(ThemeMode),
@@ -78,6 +80,8 @@ fn parse(line: &str) -> Result<Option<Command>, String> {
                 count,
             }
         }
+        "type" if !argument.is_empty() => Command::Type(argument.into()),
+        "type" => return Err("type: missing text".into()),
         "hover" if !argument.is_empty() => Command::Hover(argument.into()),
         "hover" => return Err("hover: missing element id".into()),
         "open" => match argument {
@@ -217,6 +221,12 @@ fn execute(
             cx.run_until_parked();
             Ok(format!(",\"key\":{key:?},\"count\":{count}"))
         }
+        Command::Type(text) => {
+            cx.update_window(*window, |_, window, cx| window.input(&text, cx))
+                .map_err(|error| error.to_string())?;
+            cx.run_until_parked();
+            Ok(format!(",\"type\":{text:?}"))
+        }
         Command::Hover(id) => {
             cx.update_window(*window, |_, window, cx| {
                 window.render_frame(cx);
@@ -308,6 +318,15 @@ mod tests {
                 count: 4999
             }))
         );
+    }
+
+    #[test]
+    fn type_keeps_the_text_after_the_command() {
+        assert_eq!(
+            parse("type from:ada  invoice"),
+            Ok(Some(Command::Type("from:ada  invoice".into())))
+        );
+        assert!(parse("type").is_err());
     }
 
     #[test]
