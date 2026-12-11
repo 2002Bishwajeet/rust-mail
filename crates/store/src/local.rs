@@ -9,7 +9,10 @@ use crate::{Error, Store};
 
 impl From<Error> for engine::Error {
     fn from(error: Error) -> Self {
-        engine::Error::Store(error.to_string())
+        match error {
+            Error::NoSuchMessage(_) => engine::Error::NotFound(error.to_string()),
+            _ => engine::Error::Store(error.to_string()),
+        }
     }
 }
 

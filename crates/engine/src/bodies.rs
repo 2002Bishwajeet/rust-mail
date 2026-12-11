@@ -14,6 +14,8 @@ use crate::{
 const WHOLE_UP_TO: u64 = 2 * 1024 * 1024;
 /// Estimated bytes of planned messages that share one FETCH.
 const BATCH_BYTES: u64 = 8 * 1024 * 1024;
+/// OpenPGP messages over this are left for [`fetch_body`], which reads them in chunks.
+const PGP_IN_BACKGROUND_UP_TO: u64 = BATCH_BYTES;
 /// Messages planned at once; bounds what a page of structures holds in memory.
 const PAGE: usize = 200;
 /// Estimate for a header section, whose size BODYSTRUCTURE doesn't give.
@@ -26,6 +28,7 @@ const MIME_FIELDS: [&str; 4] = [
     "MIME-Version",
 ];
 const MINUTE: Duration = Duration::from_secs(60);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Bytes that background body downloads may hold at once. Share one budget between the
 /// [`fetch_bodies`] of every account, e.g. in a `static`.
@@ -98,7 +101,9 @@ impl Drop for Reservation<'_> {
 /// OpenPGP (RFC 3156), which needs every byte, is fetched whole; a larger one only its header and
 /// text parts, its attachments left for [`fetch_source`] and stored as their MIME header with the
 /// size the RFC 2183 `size` parameter of their Content-Disposition gives. Messages with the same plan share a
-/// FETCH of up to 8 MiB, which first waits for its bytes in `budget`.
+/// FETCH of up to 8 MiB, which first waits for its bytes in `budget`. An OpenPGP message over
+/// 8 MiB is left for [`fetch_body`] and looked at again a day later. A message removed from the
+/// store meanwhile, as sync on another connection does, is skipped.
 ///
 /// A FETCH whose answer can't be read is split in halves until the messages that break it are
 /// alone. Those keep their headers only and are tried again after a minute for the first 3
@@ -150,7 +155,14 @@ async fn mailbox_bodies(
             structures.extend(isolating.found(part, fetched)?);
         }
         structures.sort_by_key(|s| Reverse(s.uid));
-        let mut stored = Vec::new();
+        let mut settled = Vec::new();
+        for left in structures.iter().filter(|s| left_for_open(s)) {
+            if let Some(w) = wanted.iter().find(|w| w.uid == left.uid) {
+                store.body_failed(w.message, w.failures, now + DAY)?;
+                settled.push(left.uid);
+            }
+        }
+        structures.retain(|s| !left_for_open(s));
         for batch in batches(&structures) {
             let _held = budget.reserve(batch.bytes).await;
             let uids: Vec<Uid> = batch.messages.iter().map(|s| s.uid).collect();
@@ -164,14 +176,17 @@ async fn mailbox_bodies(
                 for (uid, sections) in found {
                     let message = wanted.iter().find(|w| w.uid == uid).map(|w| w.message);
                     let structure = batch.messages.iter().find(|s| s.uid == uid);
-                    if let (Some(message), Some(structure)) = (message, structure) {
-                        save(store, message, structure, &batch.plan, &sections)?;
-                        stored.push(uid);
+                    let (Some(message), Some(structure)) = (message, structure) else {
+                        continue;
+                    };
+                    match save(store, message, structure, &batch.plan, &sections) {
+                        Ok(()) | Err(Error::NotFound(_)) => settled.push(uid),
+                        Err(error) => return Err(error),
                     }
                 }
             }
         }
-        for failed in wanted.iter().filter(|w| !stored.contains(&w.uid)) {
+        for failed in wanted.iter().filter(|w| !settled.contains(&w.uid)) {
             let failures = failed.failures + 1;
             store.body_failed(failed.message, failures, now + retry_after(failures))?;
         }
@@ -342,11 +357,7 @@ fn retry_after(failures: u32) -> Duration {
 /// content of its text parts.
 fn plan(structure: &MessageStructure) -> Vec<Section> {
     let body = &structure.body;
-    let pgp = matches!(
-        body.content_type.as_str(),
-        "multipart/signed" | "multipart/encrypted"
-    );
-    if structure.size <= WHOLE_UP_TO || pgp {
+    if structure.size <= WHOLE_UP_TO || is_pgp(body) {
         return vec![Section::Full];
     }
     let mut plan = vec![Section::Header];
@@ -355,6 +366,20 @@ fn plan(structure: &MessageStructure) -> Vec<Section> {
     }
     part_sections(body, &mut Vec::new(), &mut plan);
     plan
+}
+
+/// Signed or encrypted with OpenPGP (RFC 3156), so it needs every byte.
+fn is_pgp(body: &BodyPart) -> bool {
+    matches!(
+        body.content_type.as_str(),
+        "multipart/signed" | "multipart/encrypted"
+    )
+}
+
+/// Whether the background leaves the message for [`fetch_body`]: whole and too large for one
+/// FETCH.
+fn left_for_open(structure: &MessageStructure) -> bool {
+    is_pgp(&structure.body) && structure.size > PGP_IN_BACKGROUND_UP_TO
 }
 
 fn part_sections(part: &BodyPart, path: &mut Vec<u32>, plan: &mut Vec<Section>) {

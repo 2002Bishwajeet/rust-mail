@@ -36,8 +36,12 @@ fn small(n: u32) -> Vec<u8> {
 /// A line of base64 that occurs only in the attachments.
 const ATTACHED: &str = "QVRUQUNIRURBVFRBQ0hFREFUVEFDSEVEQVRUQUNIRURBVFRBQ0hFREFUVEFDSEVEQVRUQUNIRUQK";
 
+fn base64_of(mib: usize) -> String {
+    format!("{ATTACHED}\r\n").repeat(mib * 1024 * 1024 / (ATTACHED.len() + 2))
+}
+
 fn three_mib_of_base64() -> String {
-    format!("{ATTACHED}\r\n").repeat(3 * 1024 * 1024 / (ATTACHED.len() + 2))
+    base64_of(3)
 }
 
 /// Over 2 MiB: a short text and a 3 MiB PDF.
@@ -57,6 +61,11 @@ fn report(n: u32) -> Vec<u8> {
 
 /// Over 2 MiB, PGP/MIME encrypted (RFC 3156 §4).
 fn encrypted(n: u32) -> Vec<u8> {
+    encrypted_of(n, 3)
+}
+
+/// About `mib` MiB, PGP/MIME encrypted (RFC 3156 §4).
+fn encrypted_of(n: u32, mib: usize) -> Vec<u8> {
     format!(
         "From: Bob <bob@example.org>\r\nTo: ada@example.org\r\nSubject: Secret {n}\r\n\
          Message-ID: <secret-{n}@example.org>\r\nMIME-Version: 1.0\r\n\
@@ -64,7 +73,7 @@ fn encrypted(n: u32) -> Vec<u8> {
          --p\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\
          --p\r\nContent-Type: application/octet-stream\r\n\r\n\
          -----BEGIN PGP MESSAGE-----\r\n{}-----END PGP MESSAGE-----\r\n--p--\r\n",
-        three_mib_of_base64()
+        base64_of(mib)
     )
     .into_bytes()
 }
@@ -251,6 +260,42 @@ async fn large_pgp_message_is_stored_whole() {
 }
 
 #[tokio::test]
+async fn pgp_message_over_a_batch_is_left_for_opening() {
+    let (server, mut store) = synced(&[encrypted_of(1, 9)]).await;
+    let events = fetch_all(&server, &mut store, SystemTime::now()).await;
+    assert_eq!(
+        (
+            events,
+            server.take_section_fetches(),
+            failures(&store, 1),
+            body_of(&store, 1)
+        ),
+        (Vec::new(), Vec::<Vec<Uid>>::new(), Some(0), None)
+    );
+}
+
+#[tokio::test]
+async fn pgp_message_left_for_opening_is_not_looked_at_again_for_a_day() {
+    let (server, mut store) = synced(&[encrypted_of(1, 9)]).await;
+    let start = SystemTime::now();
+    fetch_all(&server, &mut store, start).await;
+    let wanted = |now| store.bodies_wanted(inbox(&store), now, 10).unwrap().len();
+    let later = Duration::from_secs(24 * 60 * 60) + MINUTE;
+    assert_eq!((wanted(start + 23 * 60 * MINUTE), wanted(start + later)), (0, 1));
+}
+
+#[tokio::test]
+async fn opening_a_pgp_message_left_by_the_background_fetches_it_whole() {
+    let (server, mut store) = synced(&[encrypted_of(1, 9)]).await;
+    fetch_all(&server, &mut store, SystemTime::now()).await;
+    let message = id(&store, 1);
+    let body = fetch_body(&mut session(&server).await, &mut store, message)
+        .await
+        .unwrap();
+    assert!(body == encrypted_of(1, 9));
+}
+
+#[tokio::test]
 async fn opening_a_large_message_leaves_its_attachment_on_the_server() {
     let (server, mut store) = synced(&[report(1)]).await;
     let message = id(&store, 1);
@@ -411,6 +456,31 @@ async fn renumbering(count: u32) -> (TempDir, FakeServer, Store, impl FnOnce() +
         .unwrap();
     };
     (dir, server, store, renumber)
+}
+
+#[tokio::test]
+async fn message_removed_during_a_fetch_does_not_stop_the_others() {
+    let server = FakeServer::new("ada", "secret");
+    for n in 1..=3 {
+        server.deliver("INBOX", &small(n)).unwrap();
+    }
+    let Fixture {
+        dir: _dir,
+        path,
+        mut store,
+        ..
+    } = open();
+    sync_account(&mut session(&server).await, &mut store, ACCOUNT, |_| {})
+        .await
+        .unwrap();
+    let removed = id(&store, 2);
+    let mut live_sync = Store::open(&path, &key()).unwrap();
+    server.after_next("fetch_sections", move || {
+        live_sync.remove_message(removed).unwrap();
+    });
+    let events = fetch_all(&server, &mut store, SystemTime::now()).await;
+    let stored = [1, 3].map(|n| body_of(&store, n).is_some());
+    assert_eq!((events, stored), (Vec::new(), [true, true]));
 }
 
 #[tokio::test]

@@ -59,11 +59,13 @@ pub trait LocalStore {
     /// A mailbox holding `message`, and its UID there.
     fn copy_of(&self, message: MessageId) -> Result<Option<(Mailbox, Uid)>>;
 
-    /// Stores the raw message and makes its text searchable.
+    /// Stores the raw message and makes its text searchable; [`Error::NotFound`] when `message`
+    /// is no longer stored.
     fn save_body(&mut self, message: MessageId, raw: &[u8]) -> Result<()>;
 
     /// Stores `readable`, the message with its attachments left out, and makes its text
-    /// searchable, unless the raw message is stored already.
+    /// searchable, unless the raw message is stored already; [`Error::NotFound`] when `message`
+    /// is no longer stored.
     fn save_text_parts(&mut self, message: MessageId, readable: &[u8]) -> Result<()>;
 
     /// Up to `limit` messages of `mailbox` stored without a body whose next background attempt
