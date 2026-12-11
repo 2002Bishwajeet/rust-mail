@@ -8,7 +8,6 @@ mod markdown;
 mod net;
 
 use std::any::Any;
-use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -37,6 +36,10 @@ const VIEWPORT_HEIGHT: f32 = 800.;
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Email is written for a white page; dark themes show it on white too.
 const PAPER: Color = Color::WHITE;
+/// Blitz recurses per element level. The sanitiser caps nesting, but at that cap a debug
+/// build overflows a 2 MiB thread stack, so pages lay out on their own thread. Untouched
+/// pages of the stack are never committed, so this costs address space, not memory.
+const RENDER_STACK_BYTES: usize = 64 << 20;
 /// Defaults for email on top of the browser's, from Aviary's `MAIL_UA_CSS`: the sanitiser drops
 /// `<body>` and its style, the reader pane has its own margin, and 600 px newsletters must fit
 /// a narrower pane. Blitz lays tables out as grids, where a cell's minimum width would be its
@@ -135,11 +138,19 @@ impl std::error::Error for Error {}
 /// logical one. Blocking and CPU-bound, and with [`Remote::Allowed`] it waits on the network:
 /// call it off the UI thread.
 pub fn render(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> Result<Page, Error> {
-    catch(|| render_page(html, width, scale, remote))
+    on_render_thread(|| render_page(html, width, scale, remote))
 }
 
-fn catch<T>(f: impl FnOnce() -> T) -> Result<T, Error> {
-    std::panic::catch_unwind(AssertUnwindSafe(f)).map_err(|panic| Error(panic_message(panic.as_ref())))
+fn on_render_thread<T: Send>(f: impl FnOnce() -> T + Send) -> Result<T, Error> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("mail-render".into())
+            .stack_size(RENDER_STACK_BYTES)
+            .spawn_scoped(scope, f)
+            .map_err(|error| Error(error.to_string()))?
+            .join()
+            .map_err(|panic| Error(panic_message(panic.as_ref())))
+    })
 }
 
 fn render_page(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> Page {
@@ -528,6 +539,9 @@ mod tests {
 
     #[test]
     fn panics_become_errors() {
-        assert_eq!(catch::<()>(|| panic!("boom")), Err(Error("boom".to_owned())));
+        assert_eq!(
+            on_render_thread::<()>(|| panic!("boom")),
+            Err(Error("boom".to_owned()))
+        );
     }
 }
