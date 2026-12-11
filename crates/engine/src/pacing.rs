@@ -17,7 +17,8 @@ const LONGEST_NAMED_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 /// - network failures and unexplained errors: 1 s to 5 min;
 /// - a busy server that names no wait, and too many connections: 1 min to 1 h;
 /// - a refused password: 5 min to 5 h, and [`Pacing::needs_password`] turns on;
-/// - a wait the server names: that wait, plus up to a tenth.
+/// - a wait the server names: that wait, plus up to a tenth, but never less than a network
+///   failure's pause, so a server naming no wait at all is not hammered.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Pacing {
     failures: [u32; 3],
@@ -80,7 +81,9 @@ impl Pacing {
         let failures = self.failures[class as usize];
         self.failures[class as usize] += 1;
         let pause = match error {
-            Error::Busy { wait: Some(wait), .. } => spread((*wait).min(LONGEST_NAMED_WAIT), 0.1),
+            Error::Busy { wait: Some(wait), .. } => {
+                spread((*wait).min(LONGEST_NAMED_WAIT).max(NETWORK.after(failures)), 0.1)
+            }
             _ => spread(backoff.after(failures), 0.25),
         };
         self.needs_password |= class == Class::Auth;
@@ -266,6 +269,13 @@ mod tests {
     fn a_named_wait_stops_at_a_day() {
         let pauses = pauses(&busy(Some(1000 * HOUR)), 1);
         assert!(within(&pauses, &[24 * HOUR], 0.1), "{pauses:?}");
+    }
+
+    #[test]
+    fn a_named_wait_too_short_to_matter_still_backs_off() {
+        let bases = [1, 2, 4, 8].map(|s| s * SECOND);
+        let pauses = pauses(&busy(Some(Duration::ZERO)), bases.len());
+        assert!(within(&pauses, &bases, 0.1), "{pauses:?}");
     }
 
     #[test]
