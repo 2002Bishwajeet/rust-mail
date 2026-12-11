@@ -466,6 +466,29 @@ mod tests {
         assert!(desktop.take_on_screen().is_empty());
     }
 
+    #[gpui_kit::test]
+    async fn the_tray_count_follows_the_unread_inbox_mail_in_the_store(cx: &mut gpui_kit::TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::scratch(directory.path());
+        let mail = cx.update(|cx| {
+            cx.set_global(desktop());
+            let mail = crate::Mail::open(profile, cx).unwrap();
+            crate::keep_mail(mail.clone(), cx);
+            mail
+        });
+        let unread = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| cx.global::<Desktop>().unread);
+        let mut counts = vec![unread(cx)];
+        for _ in 0..2 {
+            mail.update(cx, |mail, cx| {
+                crate::demo::seed(mail.store_mut(), 0).unwrap();
+                mail.reload(cx);
+            });
+            counts.push(unread(cx));
+        }
+        let newsletters = crate::demo::NEWSLETTERS.len();
+        assert_eq!(counts, [0, newsletters, 2 * newsletters]);
+    }
+
     #[test]
     fn a_summary_counts_the_messages() {
         let alert = Alert {
