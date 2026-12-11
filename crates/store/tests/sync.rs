@@ -133,8 +133,12 @@ fn archive(uids: &[u32]) -> Action {
 }
 
 fn draft_save(n: u32) -> Action {
+    draft_save_of(1, n)
+}
+
+fn draft_save_of(draft: u64, n: u32) -> Action {
     Action::AppendDraft {
-        draft: 1,
+        draft,
         message: raw(n),
         replaces: Vec::new(),
     }
@@ -624,6 +628,7 @@ async fn refusal_before_a_lost_connection_is_still_reported() {
     let expected = Replay {
         refused: vec![(draft, over_quota)],
         moved_to: Vec::new(),
+        undeleted: Vec::new(),
         stopped: Some(reset),
     };
     let queued = store.next_action(ACCOUNT).unwrap().map(|(_, action)| action);
@@ -1400,8 +1405,9 @@ async fn restart_does_not_make_a_reused_draft_id_replace_another_drafts_copy() {
     replay(&mut session(&server).await, &mut store, ACCOUNT).await;
     drop(store);
     let mut store = Store::open(&path, &mail_store::Key::from_bytes([0x11; 32])).unwrap();
-    store.detach_drafts().unwrap();
-    store.queue(ACCOUNT, &draft_save(2)).unwrap();
+    let next = store.next_draft_id();
+    assert_ne!(next, 1);
+    store.queue(ACCOUNT, &draft_save_of(next, 2)).unwrap();
     replay(&mut session(&server).await, &mut store, ACCOUNT).await;
     assert_eq!(drafts_on_server(&server).await, [raw(1), raw(2)]);
 }
@@ -1416,8 +1422,9 @@ async fn restart_keeps_a_queued_save_apart_from_a_reused_draft_id() {
     store.queue(ACCOUNT, &draft_save(1)).unwrap();
     drop(store);
     let mut store = Store::open(&path, &mail_store::Key::from_bytes([0x11; 32])).unwrap();
-    store.detach_drafts().unwrap();
-    store.queue(ACCOUNT, &draft_save(2)).unwrap();
+    let next = store.next_draft_id();
+    assert_ne!(next, 1);
+    store.queue(ACCOUNT, &draft_save_of(next, 2)).unwrap();
     replay(&mut session(&server).await, &mut store, ACCOUNT).await;
     assert_eq!(drafts_on_server(&server).await, [raw(1), raw(2)]);
 }
@@ -1434,9 +1441,10 @@ async fn restart_keeps_the_versions_of_a_queued_save_and_apart_from_a_reused_dra
     store.queue(ACCOUNT, &draft_save(2)).unwrap();
     drop(store);
     let mut store = Store::open(&path, &mail_store::Key::from_bytes([0x11; 32])).unwrap();
-    store.detach_drafts().unwrap();
+    let next = store.next_draft_id();
+    store.queue(ACCOUNT, &draft_save_of(next, 3)).unwrap();
     replay(&mut session(&server).await, &mut store, ACCOUNT).await;
-    assert_eq!(drafts_on_server(&server).await, [raw(2)]);
+    assert_eq!(drafts_on_server(&server).await, [raw(2), raw(3)]);
 }
 
 #[tokio::test]
@@ -1453,6 +1461,17 @@ async fn a_second_handle_does_not_detach_the_queued_saves_of_the_running_app() {
     store.queue(ACCOUNT, &draft_save(3)).unwrap();
     replay(&mut session(&server).await, &mut store, ACCOUNT).await;
     assert_eq!(drafts_on_server(&server).await, [raw(3)]);
+}
+
+#[test]
+fn draft_ids_are_not_handed_out_twice() {
+    let mut store = open().store;
+    store.queue(ACCOUNT, &draft_save_of(5, 1)).unwrap();
+    drop(store);
+    let fixture = open();
+    let mut fresh = fixture.store;
+    let first = fresh.next_draft_id();
+    assert_eq!(fresh.next_draft_id(), first + 1);
 }
 
 #[tokio::test]
@@ -1544,5 +1563,30 @@ async fn replay_deletes_the_version_a_save_appended_while_its_draft_was_cancelle
     });
     let done = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
     assert_eq!(done.stopped, None);
+    assert_eq!(drafts_on_server(&server).await, Vec::<Vec<u8>>::new());
+}
+
+#[tokio::test]
+async fn replay_reports_the_cancelled_draft_whose_copy_it_could_not_delete() {
+    let server = server();
+    let fixture = open();
+    let path = fixture.path.clone();
+    let mut store = fixture.store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    server.after_next("append", move || {
+        let mut app = Store::open(&path, &key()).unwrap();
+        app.cancel_draft(ACCOUNT, 1).unwrap();
+    });
+    server.fail_next(
+        "expunge",
+        Error::Protocol("EXPUNGE: NO [CANNOT] not allowed".into()),
+    );
+    let done = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    assert_eq!(done.undeleted, [1]);
+    assert_eq!(done.stopped, None);
+    cancel_draft(&mut session(&server).await, &mut store, ACCOUNT, 1)
+        .await
+        .unwrap();
     assert_eq!(drafts_on_server(&server).await, Vec::<Vec<u8>>::new());
 }

@@ -13,8 +13,6 @@ const MODES: [(StoreMode, &str); 3] = [
     (StoreMode::Replace, "replace"),
 ];
 
-const DETACHED_DRAFTS: u64 = 1 << 62;
-
 const ACTION_COLUMNS: &str = "o.id, o.action, o.mailbox, o.uid_validity, o.uids, o.mode, o.flags, o.keywords, o.target, o.draft, o.message";
 
 impl Store {
@@ -85,26 +83,14 @@ impl Store {
         Ok(())
     }
 
-    /// Detaches the saves of an earlier run from the draft ids handed out afresh. The app calls it
-    /// once at start, on its one handle: a second handle calling it would detach the running
-    /// app's own saves. Versions with no save queued stop being tracked and stay in Drafts as
-    /// ordinary drafts.
-    pub fn detach_drafts(&mut self) -> Result<()> {
-        let tx = self.write()?;
-        tx.execute(
-            "UPDATE draft_versions SET draft = (SELECT ?1 + o.id FROM outbox o WHERE o.account_id = draft_versions.account_id
-             AND o.action = 'draft' AND o.draft = draft_versions.draft)
-             WHERE draft < ?1 AND EXISTS (SELECT 1 FROM outbox o WHERE o.account_id = draft_versions.account_id
-             AND o.action = 'draft' AND o.draft = draft_versions.draft)",
-            [DETACHED_DRAFTS],
-        )?;
-        tx.execute("DELETE FROM draft_versions WHERE draft < ?1", [DETACHED_DRAFTS])?;
-        tx.execute(
-            "UPDATE outbox SET draft = ?1 + id WHERE action = 'draft' AND draft < ?1",
-            [DETACHED_DRAFTS],
-        )?;
-        tx.commit()?;
-        Ok(())
+    /// A draft id above every one this store still tracks, never handed out before by this
+    /// handle. Use it for [`Action::AppendDraft`] ids instead of numbering from 1 on each run, so
+    /// a draft never takes over the saves or Drafts copies an earlier run left. Only the app's
+    /// one handle should allocate.
+    pub fn next_draft_id(&mut self) -> u64 {
+        let id = self.next_draft;
+        self.next_draft += 1;
+        id
     }
 
     /// The oldest action queued for `account`, with its queue id. A draft save replaces every
@@ -181,6 +167,15 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+pub(crate) fn first_free_draft_id(conn: &Connection) -> Result<u64> {
+    Ok(conn.query_row(
+        "SELECT 1 + MAX(0, COALESCE((SELECT MAX(draft) FROM outbox WHERE action = 'draft'), 0),
+                          COALESCE((SELECT MAX(draft) FROM draft_versions), 0))",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn queued_on(conn: &Connection, mailbox: MailboxId) -> Result<Vec<Action>> {

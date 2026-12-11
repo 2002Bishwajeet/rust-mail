@@ -67,6 +67,9 @@ pub struct Replay {
     /// [`sync_mailbox`](crate::sync_mailbox), they hold those messages without a UID, so a body
     /// not yet stored can't be fetched.
     pub moved_to: Vec<String>,
+    /// Cancelled drafts whose saved versions could not be deleted from Drafts, still recorded:
+    /// call [`cancel_draft`] with each to retry.
+    pub undeleted: Vec<u64>,
     /// The error that stopped the replay, leaving the action it hit and the later ones queued.
     pub stopped: Option<Error>,
 }
@@ -109,7 +112,12 @@ async fn replay_into(
         match (action, saved) {
             (Action::AppendDraft { draft, .. }, Some(saved)) => {
                 let orphans = store.draft_saved(account, id, draft, &saved.versions())?;
-                delete_all(imap, store, account, draft, orphans).await?;
+                if let Err(error) = delete_all(imap, store, account, draft, orphans).await {
+                    done.undeleted.push(draft);
+                    if matches!(error, Error::Network(_) | Error::Auth(_)) {
+                        return Err(error);
+                    }
+                }
             }
             (Action::Move { to, .. }, _) => {
                 store.dequeue(id)?;

@@ -55,6 +55,7 @@ const MIGRATIONS: &[&str] = &[
 /// One profile's database. Not `Sync`: give each thread its own `Store`.
 pub struct Store {
     conn: Connection,
+    next_draft: u64,
 }
 
 /// Page cache per connection, in KiB. SQLite's default (about 2 MB) is smaller than the
@@ -80,8 +81,9 @@ impl Store {
         conn.execute_batch(&format!(
             "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -{PAGE_CACHE_KIB};"
         ))?;
-        let mut store = Store { conn };
+        let mut store = Store { conn, next_draft: 1 };
         store.migrate()?;
+        store.next_draft = outbox::first_free_draft_id(&store.conn)?;
         Ok(store)
     }
 
