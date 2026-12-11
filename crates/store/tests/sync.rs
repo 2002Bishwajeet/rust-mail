@@ -719,12 +719,10 @@ fn unavailable() -> Error {
 }
 
 #[tokio::test]
-async fn watcher_turned_away_for_too_many_connections_waits_and_opens_fewer() {
+async fn watcher_turned_away_for_too_many_connections_waits() {
     let failures = [too_many_connections(), too_many_connections()];
-    let mut pacing = Pacing::default();
-    let (_, pauses) = watch_refused(&failures, &mut pacing).await;
+    let (_, pauses) = watch_refused(&failures, &mut Pacing::default()).await;
     assert!(within_jitter(&pauses, &[MINUTE, 2 * MINUTE]), "{pauses:?}");
-    assert_eq!(pacing.connections(3), 1);
 }
 
 #[tokio::test]

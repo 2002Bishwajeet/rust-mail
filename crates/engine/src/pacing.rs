@@ -16,7 +16,7 @@ const LONGEST_NAMED_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 /// every pause gets up to a quarter more at random so accounts on one server don't align:
 /// - network failures and unexplained errors: 1 s to 5 min;
 /// - a busy server that names no wait: 1 min to 1 h;
-/// - too many connections: 1 min to 1 h, and [`Pacing::connections`] allows one fewer;
+/// - too many connections: 1 min to 1 h;
 /// - a refused password: 5 min to 5 h, and [`Pacing::needs_password`] turns on;
 /// - a wait the server names: that wait, plus up to a tenth, but never less than a network
 ///   failure's pause, so a server naming no wait at all is not hammered.
@@ -27,7 +27,6 @@ pub struct Pacing {
     failures: [u32; 4],
     hold: Option<Hold>,
     needs_password: bool,
-    connections_refused: u32,
 }
 
 /// Who wants to talk to the server.
@@ -93,7 +92,6 @@ impl Pacing {
             _ => spread(backoff.after(failures), 0.25),
         };
         self.needs_password |= class == Class::Auth;
-        self.connections_refused += u32::from(class == Class::Connections);
         let hold = match self.hold {
             Some(held) if held.class != Class::Network && held.until > now + pause => held,
             _ => Hold {
@@ -114,13 +112,12 @@ impl Pacing {
     }
 
     /// Records that the server was reached and served a request: pauses start over, but a wait
-    /// the server asked for still runs out and the connection limit stays.
+    /// the server asked for still runs out.
     pub fn succeeded(&mut self) {
         *self = Self {
             hold: self
                 .hold
                 .filter(|hold| matches!(hold.class, Class::Busy | Class::Connections)),
-            connections_refused: self.connections_refused,
             ..Self::default()
         };
     }
@@ -139,12 +136,6 @@ impl Pacing {
         hold.until
             .checked_duration_since(now)
             .filter(|left| !left.is_zero())
-    }
-
-    /// How many of the `wanted` connections the account may open at once: one fewer for each
-    /// connection the server refused as one too many, but always one.
-    pub fn connections(&self, wanted: u32) -> u32 {
-        wanted.saturating_sub(self.connections_refused).max(1)
     }
 
     /// The server refused the password: ask the user to enter it again.
@@ -323,39 +314,12 @@ mod tests {
     }
 
     #[test]
-    fn each_connection_refused_as_too_many_allows_one_fewer() {
-        let mut pacing = Pacing::default();
-        let now = Instant::now();
-        let allowed: Vec<u32> = (0..4)
-            .map(|_| {
-                let allowed = pacing.connections(3);
-                pacing.failed(&too_many(), now);
-                allowed
-            })
-            .collect();
-        assert_eq!(allowed, [3, 2, 1, 1]);
-    }
-
-    #[test]
-    fn other_failures_leave_the_connection_count_alone() {
-        let mut pacing = Pacing::default();
-        let now = Instant::now();
-        for error in [network(), busy(None), auth()] {
-            pacing.failed(&error, now);
-        }
-        assert_eq!(pacing.connections(3), 3);
-    }
-
-    #[test]
-    fn success_keeps_the_connection_limit_and_its_pause() {
+    fn success_keeps_the_pause_after_too_many_connections() {
         let mut pacing = Pacing::default();
         let now = Instant::now();
         let pause = pacing.failed(&too_many(), now);
         pacing.succeeded();
-        assert_eq!(
-            (pacing.connections(3), pacing.wait(now, Check::Manual)),
-            (2, Some(pause))
-        );
+        assert_eq!(pacing.wait(now, Check::Manual), Some(pause));
     }
 
     #[test]
