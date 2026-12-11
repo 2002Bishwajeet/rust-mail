@@ -61,6 +61,14 @@ impl ThreadList {
         matches!(self.rows, Rows::Found(_))
     }
 
+    /// The search results listed, or none while it lists a mailbox.
+    pub(crate) fn found_rows(&self) -> &[ThreadRow] {
+        match &self.rows {
+            Rows::Found(rows) => rows,
+            Rows::Nothing | Rows::Mailbox(..) => &[],
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         match &self.rows {
             Rows::Nothing => 0,

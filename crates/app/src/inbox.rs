@@ -19,7 +19,7 @@ use gpui_kit::{
     actions, div, prelude::FluentBuilder as _,
 };
 use jiff::tz::TimeZone;
-use mail_store::{Order, StoredMessage, ThreadRow};
+use mail_store::{Order, Store, StoredMessage, ThreadRow};
 
 use crate::components::{MailboxRow, ToolbarButton};
 use crate::mail::{BodyState, Mail, MailEvent};
@@ -278,6 +278,8 @@ impl Inbox {
             Listing::Search(_) | Listing::Nothing => None,
         };
         crate::desktop::set_viewing(viewing, cx);
+        let unchanged = self.listing == listing;
+        let new_search = !unchanged && matches!(listing, Listing::Search(_));
         let store = self.mail.read(cx).store();
         let mut any_word = false;
         let rows = match listing {
@@ -286,14 +288,16 @@ impl Inbox {
                     .search(&query, Order::Relevance, SEARCH_RESULTS)
                     .unwrap_or_default();
                 any_word = found.any_word;
-                Rows::Found(found.messages.into_iter().map(thread_list::found).collect())
+                let mut rows = found.messages.into_iter().map(thread_list::found).collect();
+                if unchanged {
+                    keep_listed(store, &mut rows, self.list.read(cx).delegate().found_rows());
+                }
+                Rows::Found(rows)
             }
             Listing::Mailbox(mailbox) => Rows::Mailbox(mailbox, store.threads(mailbox).unwrap_or_default()),
             Listing::Nothing => Rows::Nothing,
         };
         self.any_word = any_word;
-        let unchanged = self.listing == listing;
-        let new_search = !unchanged && matches!(listing, Listing::Search(_));
         self.listing = listing;
         self.list.update(cx, |list, cx| {
             let before = list.selected_index().map(|index| index.row);
@@ -1070,6 +1074,20 @@ fn mailboxes(mail: &Mail) -> Vec<MailboxEntry> {
         entries.extend(mailboxes);
     }
     entries
+}
+
+/// Puts the messages a search listed but no longer finds back where they were, as they are now,
+/// so acting on one (opening it in an `is:unread` search marks it read) neither swaps the message
+/// on screen for another nor shifts the rows under the user until the search changes.
+fn keep_listed(store: &Store, rows: &mut Vec<ThreadRow>, listed: &[ThreadRow]) {
+    for (index, row) in listed.iter().enumerate() {
+        if rows.iter().any(|found| found.message == row.message) {
+            continue;
+        }
+        if let Some(message) = store.message(row.message).ok().flatten() {
+            rows.insert(index.min(rows.len()), thread_list::found(message));
+        }
+    }
 }
 
 #[cfg(test)]

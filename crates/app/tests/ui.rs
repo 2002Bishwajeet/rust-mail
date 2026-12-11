@@ -2,7 +2,8 @@ use std::time::{Duration, SystemTime};
 
 use app::{BodyView, Inbox, Mail, MailEvent, Profile, Reader, Remote};
 use engine::{
-    AccountId, Address, Envelope, Flags, MailKey, MailboxId, MailboxRole, MessageId, MessageSummary, Uid,
+    AccountId, Address, Envelope, Flags, MailKey, MailboxId, MailboxRole, MessageId, MessageSummary, Query,
+    Uid,
 };
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
@@ -10,7 +11,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, Role, ScrollDelta, TestAppContext, Window,
     WindowBounds, WindowOptions, point, px, size,
 };
-use mail_store::{Store, ThreadRow};
+use mail_store::{Order, Store, ThreadRow};
 use tempfile::TempDir;
 
 /// Generated messages under the five newsletters.
@@ -736,6 +737,72 @@ async fn enter_in_the_search_box_opens_the_first_result_and_marks_it_read(cx: &m
     assert_eq!(
         (before, seen(cx, inbox, dentist), selected_row(cx, inbox)),
         (false, true, Some(0))
+    );
+}
+
+/// What an `is:unread` search finds, in its order: each message's id and UID.
+fn unread_messages(cx: &mut TestAppContext, inbox: &Entity<Inbox>) -> Vec<(MessageId, Option<u32>)> {
+    cx.update(|cx| {
+        let store = inbox.read(cx).mail().read(cx).store();
+        let found = store
+            .search(&Query::parse("is:unread"), Order::Relevance, 200)
+            .unwrap();
+        found
+            .messages
+            .into_iter()
+            .map(|message| (message.id, message.uid.map(Uid::get)))
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+async fn the_first_result_an_unread_search_opens_stays_listed_and_shown_once_read(cx: &mut TestAppContext) {
+    let Opened { window, inbox, .. } = &open_inbox(cx).await;
+    let unread = unread_messages(cx, inbox);
+    press(cx, *window, "/");
+    type_text(cx, *window, "is:unread");
+    press(cx, *window, "enter");
+    settle(cx, *window);
+    assert_eq!(
+        (
+            shown_uid(cx, inbox),
+            selected_row(cx, inbox),
+            seen(cx, inbox, unread[0].0),
+            row_count(cx, inbox)
+        ),
+        (unread[0].1, Some(0), true, unread.len())
+    );
+}
+
+#[gpui_kit::test]
+async fn stepping_down_an_unread_search_keeps_each_message_read_in_its_place(cx: &mut TestAppContext) {
+    let Opened { window, inbox, .. } = &open_inbox(cx).await;
+    let unread = unread_messages(cx, inbox);
+    press(cx, *window, "/");
+    type_text(cx, *window, "is:unread");
+    press(cx, *window, "enter");
+    settle(cx, *window);
+    press(cx, *window, "j");
+    cx.executor().advance_clock(Duration::from_millis(500));
+    settle(cx, *window);
+    let second = (
+        shown_uid(cx, inbox),
+        selected_row(cx, inbox),
+        seen(cx, inbox, unread[1].0),
+    );
+    press(cx, *window, "j");
+    let third = (
+        shown_uid(cx, inbox),
+        selected_row(cx, inbox),
+        seen(cx, inbox, unread[2].0),
+    );
+    assert_eq!(
+        (second, third, row_count(cx, inbox)),
+        (
+            (unread[1].1, Some(1), true),
+            (unread[2].1, Some(2), false),
+            unread.len()
+        )
     );
 }
 
