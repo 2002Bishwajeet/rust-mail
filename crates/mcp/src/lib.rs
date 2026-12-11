@@ -2,10 +2,12 @@
 //! save drafts, with email content fenced as untrusted and every call logged.
 
 mod fence;
+mod run;
 mod server;
 
 use rmcp::ServiceExt;
 
+pub use run::run_default;
 pub use server::{Connect, MailServer};
 
 /// Serves `server` over stdin and stdout (`rust-mail mcp`) until the client disconnects.

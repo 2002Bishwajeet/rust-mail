@@ -7,6 +7,7 @@ mod local;
 mod messages;
 mod outbox;
 mod search;
+mod settings;
 mod thread;
 
 use std::fs::File;
@@ -18,7 +19,7 @@ use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 pub use agent_log::AgentCall;
 #[cfg(any(test, feature = "testing"))]
 pub use key::TestKey;
-pub use key::{Key, KeySource, KeyringKey};
+pub use key::{Key, KeySource, KeyringKey, account_password};
 pub use messages::StoredMessage;
 pub use search::{Found, Order};
 
@@ -55,6 +56,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0005_draft_cancelled.sql"),
     include_str!("../migrations/0006_history_below.sql"),
     include_str!("../migrations/0007_synced_at.sql"),
+    include_str!("../migrations/0008_settings_secret_keys.sql"),
 ];
 
 /// One profile's database. Not `Sync`: give each thread its own `Store`.
@@ -294,6 +296,8 @@ mod tests {
             "messages",
             "outbox",
             "search",
+            "secret_keys",
+            "settings",
         ];
         assert!(
             expected.iter().all(|t| tables.iter().any(|n| n == t)),

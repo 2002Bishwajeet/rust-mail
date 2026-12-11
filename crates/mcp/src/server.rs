@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -32,6 +33,8 @@ const RECIPIENTS_MAX: usize = 50;
 /// RFC 5322 §2.1.1 line length limit.
 const SUBJECT_MAX_CHARS: usize = 998;
 const DRAFT_BODY_MAX_CHARS: usize = 500_000;
+/// The largest message `read_message` downloads on demand.
+const FETCH_MAX_BYTES: u32 = 5 * 1024 * 1024;
 const IMAP_SESSIONS: usize = 2;
 const IMAP_WAIT: Duration = Duration::from_secs(30);
 const IMAP_WORK: Duration = Duration::from_secs(60);
@@ -173,7 +176,8 @@ impl<C: Connect> MailServer<C> {
         })))
     }
 
-    fn read_one(&self, id: u64) -> Reply {
+    async fn read_one(&self, id: u64) -> Reply {
+        self.fetch_missing(&[id]).await?;
         let store = self.store();
         let places = places(&store).map_err(store_failed)?;
         let message = stored(&store, id)?;
@@ -185,7 +189,15 @@ impl<C: Connect> MailServer<C> {
         )?))
     }
 
-    fn read_conversation(&self, id: u64) -> Reply {
+    async fn read_conversation(&self, id: u64) -> Reply {
+        let thread = {
+            let store = self.store();
+            store.thread(stored(&store, id)?.thread).map_err(store_failed)?
+        };
+        let shown = thread.len().saturating_sub(THREAD_MAX_MESSAGES);
+        let wanted: Vec<u64> = thread[shown..].iter().map(|m| m.id.0).collect();
+        // One unreachable server must not hide the messages already stored.
+        let _ = self.fetch_missing(&wanted).await;
         let store = self.store();
         let places = places(&store).map_err(store_failed)?;
         let thread = store.thread(stored(&store, id)?.thread).map_err(store_failed)?;
@@ -318,13 +330,74 @@ impl<C: Connect> MailServer<C> {
         Ok((account, build_message(&draft)))
     }
 
-    async fn save(&self, args: &DraftArgs) -> Reply {
-        let (account, raw) = self.compose(args)?;
-        let _slot = tokio::time::timeout(IMAP_WAIT, self.imap_sessions.acquire())
+    /// Downloads the messages `ids` that have no stored body, each at most [`FETCH_MAX_BYTES`]
+    /// long. A message over the cap is left undownloaded.
+    async fn fetch_missing(&self, ids: &[u64]) -> Result<(), String> {
+        let missing = {
+            let store = self.store();
+            let mut missing = Vec::new();
+            for id in ids {
+                let message = stored(&store, *id)?;
+                if store.body(message.id).map_err(store_failed)?.is_some() {
+                    continue;
+                }
+                let places = places(&store).map_err(store_failed)?;
+                if let (Some(account), Some((mailbox, uid))) = (
+                    account_of(&message, &places),
+                    store.copy_of(message.id).map_err(store_failed)?,
+                ) {
+                    missing.push((message.id, account, mailbox, uid));
+                }
+            }
+            missing
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let accounts = self.store().accounts().map_err(store_failed)?;
+        let _slot = self.imap_slot().await?;
+        tokio::time::timeout(IMAP_WORK, async {
+            let mut sessions: HashMap<AccountId, C::Session> = HashMap::new();
+            for (id, account, mailbox, uid) in missing {
+                let Some(account) = accounts.iter().find(|a| a.id == account) else {
+                    continue;
+                };
+                let session = match sessions.entry(account.id) {
+                    Entry::Occupied(open) => open.into_mut(),
+                    Entry::Vacant(slot) => slot.insert(self.connect.connect(account).await?),
+                };
+                let state = session.select(&mailbox.name).await?;
+                if mailbox.sync.is_some_and(|s| s.uid_validity != state.uid_validity) {
+                    continue;
+                }
+                let raw = session.fetch_body_chunk(uid, 0, FETCH_MAX_BYTES + 1).await?;
+                if raw.len() as u64 <= u64::from(FETCH_MAX_BYTES) {
+                    self.store().save_body(id, &raw)?;
+                }
+            }
+            Ok::<(), engine::Error>(())
+        })
+        .await
+        .map_err(|_| IMAP_TIMED_OUT.to_string())?
+        .map_err(|error| match error {
+            engine::Error::Store(_) => STORE_FAILED.into(),
+            other => imap_failed(other),
+        })
+    }
+
+    async fn imap_slot(&self) -> Result<tokio::sync::SemaphorePermit<'_>, String> {
+        tokio::time::timeout(IMAP_WAIT, self.imap_sessions.acquire())
             .await
             .ok()
             .and_then(Result::ok)
-            .ok_or("Mail is already running as many requests as it can. Wait for them, then try again.")?;
+            .ok_or_else(|| {
+                "Mail is already running as many requests as it can. Wait for them, then try again.".into()
+            })
+    }
+
+    async fn save(&self, args: &DraftArgs) -> Reply {
+        let (account, raw) = self.compose(args)?;
+        let _slot = self.imap_slot().await?;
         let saved = tokio::time::timeout(IMAP_WORK, async {
             let mut session = self.connect.connect(&account).await?;
             save_draft(&mut session, &raw, &[]).await
@@ -350,7 +423,9 @@ impl<C: Connect> MailServer<C> {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_mailboxes(&self) -> Reply {
-        list_mailboxes(&self.store()).map_err(store_failed)
+        list_mailboxes(&self.store())
+            .map(|listed| fenced(&listed))
+            .map_err(store_failed)
     }
 
     #[tool(
@@ -366,7 +441,7 @@ impl<C: Connect> MailServer<C> {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn read_message(&self, Parameters(args): Parameters<MessageArgs>) -> Reply {
-        self.read_one(args.id)
+        self.read_one(args.id).await
     }
 
     #[tool(
@@ -374,7 +449,7 @@ impl<C: Connect> MailServer<C> {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn read_thread(&self, Parameters(args): Parameters<MessageArgs>) -> Reply {
-        self.read_conversation(args.id)
+        self.read_conversation(args.id).await
     }
 
     #[tool(
@@ -476,7 +551,7 @@ fn stored(store: &Store, id: u64) -> Result<StoredMessage, String> {
         .ok_or_else(|| format!("There is no message {id}. search shows the ids."))
 }
 
-fn list_mailboxes(store: &Store) -> mail_store::Result<String> {
+fn list_mailboxes(store: &Store) -> mail_store::Result<Value> {
     let mut accounts = Vec::new();
     for account in store.accounts()? {
         let mailboxes: Vec<Value> = store
@@ -497,7 +572,7 @@ fn list_mailboxes(store: &Store) -> mail_store::Result<String> {
             "mailboxes": mailboxes,
         }));
     }
-    Ok(serde_json::to_string_pretty(&json!({ "accounts": accounts })).unwrap_or_default())
+    Ok(json!({ "accounts": accounts }))
 }
 
 fn summary(message: &StoredMessage, places: &Places) -> Value {

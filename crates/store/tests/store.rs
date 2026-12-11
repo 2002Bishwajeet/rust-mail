@@ -474,3 +474,23 @@ fn agent_call_records_when_it_happened() {
     fixture.store.log_agent_call("search", "{}", "ok").unwrap();
     assert!(fixture.store.agent_log(1).unwrap()[0].at >= before);
 }
+
+#[test]
+fn a_setting_is_absent_until_set_and_then_replaced() {
+    let mut fixture = open();
+    let absent = fixture.store.setting("mcp_decrypt_accounts").unwrap();
+    fixture.store.set_setting("mcp_decrypt_accounts", "1").unwrap();
+    fixture.store.set_setting("mcp_decrypt_accounts", "1,2").unwrap();
+    assert_eq!(
+        (absent, fixture.store.setting("mcp_decrypt_accounts").unwrap()),
+        (None, Some("1,2".into()))
+    );
+}
+
+#[test]
+fn a_secret_key_saved_twice_is_kept_once() {
+    let mut fixture = open();
+    fixture.store.save_secret_key("AB12", b"first").unwrap();
+    fixture.store.save_secret_key("AB12", b"second").unwrap();
+    assert_eq!(fixture.store.secret_keys().unwrap(), [b"second".to_vec()]);
+}

@@ -4,7 +4,10 @@ use gpui_kit::TaskExt as _;
 #[cfg(any(debug_assertions, feature = "driver"))]
 use gpui_kit::component::Theme;
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        return mail_mcp::run_default();
+    }
     #[cfg(feature = "driver")]
     if std::env::var_os(app::driver::MODE_VARIABLE).is_some() {
         std::process::exit(app::driver::run());
@@ -41,4 +44,5 @@ fn main() {
             }
             app::open_inbox(None, cx);
         });
+    std::process::ExitCode::SUCCESS
 }

@@ -5,30 +5,41 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# `RUST_MAIL_TEST_KEY` opens the store with the fixed test key, so tests need no OS keyring.
+testing = ["mail-store/testing"]
+
+[[bin]]
+name = "rust-mail-mcp"
+path = "src/main.rs"
+
 [dependencies]
 engine = { path = "../engine" }
 getrandom = "0.4"
+imap = { path = "../imap" }
 jiff = { version = "1", default-features = false, features = ["std"] }
 mail-mime = { path = "../mime" }
 mail-pgp = { path = "../pgp" }
 mail-store = { path = "../store" }
 rmcp = { version = "3.13", default-features = false, features = ["server", "macros", "transport-io"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 unicode-normalization = "0.1"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 engine = { path = "../engine", features = ["testing"] }
 fixture = { path = "../fixture" }
-imap = { path = "../imap" }
+mail-mcp = { path = ".", features = ["testing"] }
 mail-store = { path = "../store", features = ["testing"] }
 rmcp = { version = "3.13", default-features = false, features = ["client", "server", "macros", "transport-io"] }
 tempfile = "3"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"] }
-tokio = { version = "1", features = ["macros", "rt", "io-util", "test-util"] }
+tokio = { version = "1", features = ["macros", "rt", "io-util", "process", "test-util"] }
 
 [lints]
 workspace = true

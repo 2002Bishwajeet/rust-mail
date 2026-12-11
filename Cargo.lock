@@ -390,6 +390,7 @@ dependencies = [
  "image",
  "ksni",
  "log",
+ "mail-mcp",
  "mail-mime",
  "mail-render",
  "notify-rust",
@@ -5653,11 +5654,13 @@ dependencies = [
  "getrandom 0.4.4",
  "imap",
  "jiff 1.1.1",
+ "mail-mcp",
  "mail-mime",
  "mail-pgp",
  "mail-store",
  "rmcp",
  "rusqlite",
+ "rustls",
  "schemars",
  "serde",
  "serde_json",
@@ -5665,6 +5668,7 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "unicode-properties",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -9702,6 +9706,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

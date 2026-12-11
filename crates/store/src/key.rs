@@ -58,6 +58,20 @@ impl KeySource for KeyringKey {
     }
 }
 
+/// The IMAP password of `account` in the OS keyring, where the app saves it at sign-in.
+pub fn account_password(account: engine::AccountId) -> Result<String> {
+    let entry =
+        keyring::Entry::new(KEYRING_SERVICE, &format!("account-{}", account.0)).map_err(keyring_error)?;
+    password_in(&entry, account)
+}
+
+fn password_in(entry: &keyring::Entry, account: engine::AccountId) -> Result<String> {
+    entry.get_password().map_err(|error| match error {
+        keyring::Error::NoEntry => Error::Key(format!("no password saved for account {}", account.0)),
+        other => keyring_error(other),
+    })
+}
+
 fn key_in(entry: &keyring::Entry) -> Result<Key> {
     match entry.get_secret() {
         Ok(secret) => <[u8; KEY_LEN]>::try_from(secret)
@@ -104,6 +118,19 @@ mod tests {
         keyring::Entry {
             inner: keyring_core::Entry::new_in_store(&store, KEYRING_SERVICE, "profile").unwrap(),
         }
+    }
+
+    #[test]
+    fn a_missing_account_password_says_which_account() {
+        let error = password_in(&mock_entry(), engine::AccountId(7)).unwrap_err();
+        assert_eq!(error, Error::Key("no password saved for account 7".into()));
+    }
+
+    #[test]
+    fn a_saved_account_password_is_returned() {
+        let entry = mock_entry();
+        entry.set_password("hunter2").unwrap();
+        assert_eq!(password_in(&entry, engine::AccountId(1)).unwrap(), "hunter2");
     }
 
     #[test]
