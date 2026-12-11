@@ -13,6 +13,8 @@ use crate::{
 
 const DELIMITER: char = '/';
 
+type Hook = Box<dyn FnOnce() + Send>;
+
 /// Shared mailbox state; every [`FakeSession`] from one server sees the same mail. It offers
 /// CONDSTORE, QRESYNC and IDLE until told otherwise.
 ///
@@ -34,7 +36,7 @@ struct State {
     unreadable: Vec<(String, Uid)>,
     fetched: Vec<UidRange>,
     section_fetches: Vec<Vec<Uid>>,
-    after_section_fetch: Option<Box<dyn FnOnce() + Send>>,
+    after: Vec<(&'static str, Hook)>,
     condstore: bool,
     qresync: bool,
     idle: bool,
@@ -71,7 +73,7 @@ impl FakeServer {
                 unreadable: Vec::new(),
                 fetched: Vec::new(),
                 section_fetches: Vec::new(),
-                after_section_fetch: None,
+                after: Vec::new(),
                 condstore: true,
                 qresync: true,
                 idle: true,
@@ -126,10 +128,22 @@ impl FakeServer {
         std::mem::take(&mut self.lock().section_fetches)
     }
 
-    /// Runs `hook` once, as soon as the next `fetch_sections` of any session has answered, as
-    /// another connection would between two fetches.
-    pub fn after_next_section_fetch(&self, hook: impl FnOnce() + Send + 'static) {
-        self.lock().after_section_fetch = Some(Box::new(hook));
+    /// Runs `hook` once, as soon as the next `command` (`"fetch_structures"` or
+    /// `"fetch_sections"`) of any session has answered, as another connection would between two
+    /// fetches.
+    pub fn after_next(&self, command: &'static str, hook: impl FnOnce() + Send + 'static) {
+        self.lock().after.push((command, Box::new(hook)));
+    }
+
+    fn run_hook(&self, command: &str) {
+        let hook = {
+            let mut state = self.lock();
+            let at = state.after.iter().position(|(c, _)| *c == command);
+            at.map(|i| state.after.remove(i).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// The ranges `fetch_summaries` was asked for since the last call.
@@ -431,17 +445,20 @@ impl ImapSession for FakeSession {
 
     async fn fetch_structures(&mut self, uids: &[Uid]) -> Result<Vec<MessageStructure>> {
         self.server.injected_failure("fetch_structures")?;
-        Ok(self
-            .raw_messages(uids)?
-            .into_iter()
-            .map(|(uid, raw)| MessageStructure {
-                uid,
-                size: raw.len() as u64,
-                body: MessageParser::new()
-                    .parse(&raw)
-                    .map_or_else(|| text_part(raw.len()), |m| body_part(m.root_part())),
-            })
-            .collect())
+        let fetched = self.raw_messages(uids).map(|messages| {
+            messages
+                .into_iter()
+                .map(|(uid, raw)| MessageStructure {
+                    uid,
+                    size: raw.len() as u64,
+                    body: MessageParser::new()
+                        .parse(&raw)
+                        .map_or_else(|| text_part(raw.len()), |m| body_part(m.root_part())),
+                })
+                .collect()
+        });
+        self.server.run_hook("fetch_structures");
+        fetched
     }
 
     async fn fetch_sections(
@@ -451,21 +468,19 @@ impl ImapSession for FakeSession {
     ) -> Result<Vec<(Uid, Vec<Vec<u8>>)>> {
         self.server.injected_failure("fetch_sections")?;
         self.server.lock().section_fetches.push(uids.to_vec());
-        let fetched = self
-            .raw_messages(uids)?
-            .into_iter()
-            .map(|(uid, raw)| {
-                let parts = sections.iter().map(|s| section(&raw, s)).collect::<Option<_>>();
-                Ok((
-                    uid,
-                    parts.ok_or_else(|| Error::Protocol("no such section".into()))?,
-                ))
-            })
-            .collect();
-        let hook = self.server.lock().after_section_fetch.take();
-        if let Some(hook) = hook {
-            hook();
-        }
+        let fetched = self.raw_messages(uids).and_then(|messages| {
+            messages
+                .into_iter()
+                .map(|(uid, raw)| {
+                    let parts = sections.iter().map(|s| section(&raw, s)).collect::<Option<_>>();
+                    Ok((
+                        uid,
+                        parts.ok_or_else(|| Error::Protocol("no such section".into()))?,
+                    ))
+                })
+                .collect()
+        });
+        self.server.run_hook("fetch_sections");
         fetched
     }
 

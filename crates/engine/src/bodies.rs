@@ -103,8 +103,9 @@ impl Drop for Reservation<'_> {
 /// A FETCH whose answer can't be read is split in halves until the messages that break it are
 /// alone. Those keep their headers only and are tried again after a minute for the first 3
 /// failures, 15 minutes up to 20, then daily; [`fetch_body`] doesn't wait. A mailbox renumbered
-/// with a new UIDVALIDITY meanwhile is left for the next fetch. A mailbox that fails
-/// is reported as [`SyncEvent::Failed`] and skipped; only a lost connection or a refused login
+/// with a new UIDVALIDITY meanwhile is left for the next fetch. A mailbox that fails, or whose
+/// FETCH the server refuses ([`Error::Deferred`]), is reported as [`SyncEvent::Failed`] and
+/// skipped without counting against its messages; only a lost connection or a refused login
 /// stops the fetch.
 pub async fn fetch_bodies(
     imap: &mut impl ImapSession,
@@ -313,7 +314,7 @@ impl<'a> Isolating<'a> {
     }
 
     /// What the fetch of `batch` found: nothing when its answer couldn't be read, so the halves
-    /// are tried next; only a lost connection or another error than a protocol one stops.
+    /// are tried next. Any other error, a refused FETCH included, stops.
     fn found<T>(&mut self, batch: &'a [Uid], fetched: Result<Vec<T>>) -> Result<Vec<T>> {
         match fetched {
             Err(Error::Protocol(_)) => {

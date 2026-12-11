@@ -15,6 +15,7 @@ use engine::{
     fetch_body, fetch_source, sync_account,
 };
 use mail_store::Store;
+use tempfile::TempDir;
 
 const ACCOUNT: AccountId = AccountId(1);
 const BUDGET: u64 = 16 * 1024 * 1024;
@@ -387,33 +388,72 @@ fn now_or_never<T>(future: impl Future<Output = T>) -> T {
     }
 }
 
-#[tokio::test]
-async fn mailbox_renumbered_between_pages_gets_no_bodies() {
+/// A store synced with the Inbox of a server holding `count` small messages, and a hook that
+/// renumbers that Inbox and syncs it on another connection. The store lives in the `TempDir`.
+async fn renumbering(count: u32) -> (TempDir, FakeServer, Store, impl FnOnce() + Send + 'static) {
     let server = FakeServer::new("ada", "secret");
-    for n in 1..=201 {
+    for n in 1..=count {
         server.deliver("INBOX", &small(n)).unwrap();
     }
     let Fixture {
-        dir: _dir,
-        path,
-        mut store,
-        ..
+        dir, path, mut store, ..
     } = open();
     sync_account(&mut session(&server).await, &mut store, ACCOUNT, |_| {})
         .await
         .unwrap();
     let mut live_sync = Store::open(&path, &key()).unwrap();
     let live = server.clone();
-    server.after_next_section_fetch(move || {
+    let renumber = move || {
         live.change_uid_validity("INBOX").unwrap();
         now_or_never(async {
             sync_account(&mut session(&live).await, &mut live_sync, ACCOUNT, |_| {}).await
         })
         .unwrap();
-    });
+    };
+    (dir, server, store, renumber)
+}
+
+#[tokio::test]
+async fn mailbox_renumbered_during_a_fetch_gets_no_bodies() {
+    let (_dir, server, mut store, renumber) = renumbering(3).await;
+    server.after_next("fetch_sections", renumber);
     fetch_all(&server, &mut store, SystemTime::now()).await;
-    let with_body = (1..=201).filter(|&n| body_of(&store, n).is_some()).count();
+    let with_body = (1..=3).filter(|&n| body_of(&store, n).is_some()).count();
     assert_eq!(with_body, 0);
+}
+
+#[tokio::test]
+async fn mailbox_renumbered_between_pages_is_fetched_no_further() {
+    let (_dir, server, mut store, renumber) = renumbering(201).await;
+    for n in 2..=201 {
+        server.break_message("INBOX", uid(n));
+    }
+    server.after_next("fetch_structures", renumber);
+    fetch_all(&server, &mut store, SystemTime::now()).await;
+    assert_eq!(
+        (server.take_section_fetches(), body_of(&store, 1)),
+        (Vec::<Vec<Uid>>::new(), None)
+    );
+}
+
+#[tokio::test]
+async fn refused_fetch_is_neither_split_nor_counted_against_its_messages() {
+    let (server, mut store) = synced(&[small(1), small(2), small(3)]).await;
+    let throttled = Error::Deferred("NO [THROTTLED] try later".into());
+    server.fail_next("fetch_sections", throttled.clone());
+    let events = fetch_all(&server, &mut store, SystemTime::now()).await;
+    let failures: Vec<Option<u32>> = (1..=3).map(|n| failures(&store, n)).collect();
+    assert_eq!(
+        (events, server.take_section_fetches(), failures),
+        (
+            vec![SyncEvent::Failed {
+                mailbox: "INBOX".into(),
+                error: throttled
+            }],
+            Vec::<Vec<Uid>>::new(),
+            vec![Some(0); 3]
+        )
+    );
 }
 
 #[tokio::test]

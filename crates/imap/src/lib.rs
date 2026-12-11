@@ -129,7 +129,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         self.conn.fetching = true;
         let out = self.conn.fetch(set, items, opts).await;
         self.conn.fetching = false;
-        let out = out.map_err(error)?;
+        let out = out.map_err(fetch_error)?;
         if !out.skipped.is_empty() || !out.partial.is_empty() {
             return Err(Error::Protocol(undecoded(out.skipped.len(), &out.partial)));
         }
@@ -606,6 +606,15 @@ fn select_error(err: ImapClientError, mailbox: &str) -> Error {
     }
 }
 
+/// A tagged NO to a FETCH is the server turning it away for now, as Gmail's `[THROTTLED]` does,
+/// not an answer that can't be read (RFC 9051 §6.4.5).
+fn fetch_error(err: ImapClientError) -> Error {
+    match refused(&err) {
+        true => Error::Deferred(err.to_string()),
+        false => error(err),
+    }
+}
+
 fn error(err: ImapClientError) -> Error {
     match err.is_connection_lost() {
         true => Error::Network(err.to_string()),
@@ -696,6 +705,15 @@ mod tests {
         session.select("INBOX").await.unwrap();
         let result = session.fetch_body_chunk(uid(1), 0, 3).await;
         assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn refused_fetch_is_deferred() {
+        let reply = "TAG NO [THROTTLED] try again later\r\n";
+        let mut session = scripted(&[SELECTED, reply]).await;
+        session.select("INBOX").await.unwrap();
+        let result = session.fetch_sections(&[uid(1)], &[Section::Full]).await;
+        assert!(matches!(result, Err(Error::Deferred(_))), "{result:?}");
     }
 
     #[tokio::test(start_paused = true)]
