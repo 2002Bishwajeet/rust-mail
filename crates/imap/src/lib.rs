@@ -953,7 +953,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn select_refused_as_unavailable_skips_only_that_mailbox() {
+    async fn select_refused_as_unavailable_is_deferred_for_that_mailbox_only() {
         let replies = ["TAG NO [UNAVAILABLE] Mailbox store offline\r\n", SELECTED];
         let mut session = scripted(&replies).await;
         let offline = session.select("Shared/Team").await;

@@ -59,7 +59,7 @@ impl ServerSearch {
     }
 
     /// Up to [`SERVER_PAGE`] more messages, newest first; none once it is done. A mailbox that
-    /// can't be selected is skipped, as are its unfetched messages once its UIDVALIDITY changes.
+    /// can't be selected, for good or for now, is skipped, as are its unfetched messages once its UIDVALIDITY changes.
     /// A command that fails leaves the search where it was: the messages found before it are
     /// returned, and the next call tries it again, failing with its error if it fails again.
     pub async fn next_page(&mut self, imap: &mut impl ImapSession) -> Result<Vec<ServerHit>> {
@@ -128,11 +128,11 @@ impl ServerSearch {
     }
 }
 
-/// The mailbox's UIDVALIDITY, or `None` when it can't be selected.
+/// The mailbox's UIDVALIDITY, or `None` when it can't be selected, for good or for now.
 async fn select(imap: &mut impl ImapSession, mailbox: &str) -> Result<Option<UidValidity>> {
     match imap.select(mailbox).await {
         Ok(state) => Ok(Some(state.uid_validity)),
-        Err(Error::NotFound(_)) => Ok(None),
+        Err(Error::NotFound(_) | Error::Deferred(_)) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -258,6 +258,20 @@ mod tests {
         server.break_mailbox("INBOX", Error::NotFound("INBOX".into()));
         let hits = search("invoice").next_page(&mut imap).await.unwrap();
         assert_eq!(subjects(&hits), ["Archive kept"]);
+    }
+
+    #[tokio::test]
+    async fn a_mailbox_unavailable_for_now_is_skipped() {
+        let (server, mut imap) = session().await;
+        server.deliver("Archive", &invoice("kept")).unwrap();
+        let offline = Error::Deferred("[UNAVAILABLE] IMAP SELECT failed: NO store offline".into());
+        server.break_mailbox("INBOX", offline);
+        let mut search = search("invoice");
+        let hits = search.next_page(&mut imap).await.unwrap();
+        assert_eq!(
+            (subjects(&hits), search.is_done()),
+            (vec!["Archive kept".to_owned()], true)
+        );
     }
 
     #[tokio::test]

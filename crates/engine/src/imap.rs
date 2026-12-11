@@ -25,7 +25,7 @@ pub trait ImapSession: Send {
 
     /// The state of `mailbox` without selecting it (STATUS, RFC 9051 §6.3.11), with
     /// HIGHESTMODSEQ when the server has CONDSTORE. A mailbox that can't be selected is
-    /// `NotFound`.
+    /// `NotFound`, or `Deferred` when it is in use or unavailable for now.
     fn status(&mut self, mailbox: &str) -> impl Future<Output = Result<SyncState>> + Send;
 
     /// SELECT that also reports the UID ranges expunged since `modseq` under `uid_validity`

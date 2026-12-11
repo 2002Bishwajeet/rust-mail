@@ -642,9 +642,8 @@ async fn refusal_before_a_lost_connection_is_still_reported() {
     let replayed = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
     let expected = Replay {
         refused: vec![(draft, no_permission)],
-        moved_to: Vec::new(),
-        undeleted: Vec::new(),
         stopped: Some(reset),
+        ..Replay::default()
     };
     let queued = store.next_action(ACCOUNT).unwrap().map(|queued| queued.action);
     assert_eq!((replayed, queued), (expected, Some(flag)));
@@ -727,16 +726,26 @@ async fn deferred_action_stays_queued_and_holds_back_the_later_ones_until_its_re
     server.fail_next("move_messages", in_use());
     let first = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
     let again = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    let held = |replayed: Replay| {
+        let retry_at = replayed.retry_at.is_some();
+        (
+            retry_at,
+            Replay {
+                retry_at: None,
+                ..replayed
+            },
+        )
+    };
     assert_eq!(
         (
-            first,
-            again,
+            held(first),
+            held(again),
             queued_actions(&store),
             on_server(&server, "INBOX").await
         ),
         (
-            Replay::default(),
-            Replay::default(),
+            (true, Replay::default()),
+            (true, Replay::default()),
             Some(archive(&[1])),
             vec![(1, Flags::default()), (2, Flags::default())]
         )
@@ -779,6 +788,79 @@ async fn deferred_action_is_made_once_its_retry_is_due() {
     assert_eq!(
         (queued_actions(&store), on_server(&server, "Archive").await.len()),
         (None, 1)
+    );
+}
+
+#[tokio::test]
+async fn watcher_idles_only_until_a_deferred_action_is_due() {
+    let server = server();
+    deliver(&server, "INBOX", [1]);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
+    server.fail_next("move_messages", in_use());
+    let mut attempts = 0;
+    let connect = || {
+        attempts += 1;
+        connection(server.clone(), attempts, 1)
+    };
+    let on_event = |event: SyncEvent| {
+        if event == SyncEvent::Watching {
+            server.fail_next("idle", Error::Network("connection reset".into()));
+        }
+    };
+    watch_inbox(
+        connect,
+        |_| ready(()),
+        pending,
+        &mut Pacing::default(),
+        &mut store,
+        ACCOUNT,
+        on_event,
+    )
+    .await;
+    let timeouts = server.take_idle_timeouts();
+    assert!(
+        matches!(timeouts[..], [timeout] if timeout > 50 * SECOND && timeout <= MINUTE),
+        "{timeouts:?}"
+    );
+}
+
+#[tokio::test]
+async fn watcher_polls_again_when_a_deferred_action_is_due() {
+    let server = server();
+    server.without_idle();
+    deliver(&server, "INBOX", [1]);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
+    server.fail_next("move_messages", in_use());
+    let mut attempts = 0;
+    let connect = || {
+        attempts += 1;
+        connection(server.clone(), attempts, 1)
+    };
+    let mut pauses = Vec::new();
+    let sleep = |pause| {
+        pauses.push(pause);
+        server.fail_next("select", Error::Network("connection reset".into()));
+        ready(())
+    };
+    watch_inbox(
+        connect,
+        sleep,
+        pending,
+        &mut Pacing::default(),
+        &mut store,
+        ACCOUNT,
+        drop,
+    )
+    .await;
+    assert!(
+        pauses
+            .first()
+            .is_some_and(|&poll| poll > 50 * SECOND && poll <= MINUTE),
+        "{pauses:?}"
     );
 }
 

@@ -144,6 +144,8 @@ pub struct Replay {
     pub undeleted: Vec<u64>,
     /// The error that stopped the replay, leaving the action it hit and the later ones queued.
     pub stopped: Option<Error>,
+    /// When the action holding back the queue, turned away for now, is due to be tried again.
+    pub retry_at: Option<SystemTime>,
 }
 
 /// Makes the actions queued for `account` on the server, oldest first, dequeuing each once
@@ -151,7 +153,8 @@ pub struct Replay {
 /// error.
 ///
 /// An action the server turns away for now ([`Error::Deferred`]) stays queued, and holds back
-/// the later ones, until a replay after its retry time, which doubles from one minute. The
+/// the later ones, until a replay after its retry time ([`Replay::retry_at`]), which doubles
+/// from one minute. The
 /// sixth time it is turned away, it counts as refused. A refused action is reported and given up
 /// ([`LocalStore::give_up`]): a draft save is kept as failed, and a move's messages return to
 /// their mailbox. The store still shows the effect a refused action had there, so the mailbox
@@ -176,7 +179,8 @@ async fn replay_into(
 ) -> Result<()> {
     let now = SystemTime::now();
     while let Some(queued) = store.next_action(account)? {
-        if queued.retry_at.is_some_and(|at| at > now) {
+        if let Some(at) = queued.retry_at.filter(|&at| at > now) {
+            done.retry_at = Some(at);
             return Ok(());
         }
         let Queued {
@@ -189,8 +193,9 @@ async fn replay_into(
             Ok(saved) => saved,
             Err(error) if error.ends_session() => return Err(error),
             Err(Error::Deferred(_)) if deferrals + 1 < MAX_DEFERRALS => {
-                let wait = FIRST_RETRY.saturating_mul(1 << deferrals);
-                return store.defer(id, deferrals + 1, now + wait);
+                let retry_at = now + FIRST_RETRY.saturating_mul(1 << deferrals);
+                done.retry_at = Some(retry_at);
+                return store.defer(id, deferrals + 1, retry_at);
             }
             Err(error) => {
                 if let Some(messages) = action.messages() {
