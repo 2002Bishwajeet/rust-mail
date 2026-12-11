@@ -321,6 +321,31 @@ const REFILL_SCHEMA = {
   },
   required: ['ready', 'ciFailed'],
 }
+// A PR the lander flagged mid-wave comes back as a CI-fix row, at most twice per wave (the lander blocks it after its own cap).
+function ciRows(list) {
+  const rows = []
+  for (const i of list || []) {
+    if (!i?.pr || busyPrs.has(i.pr) || (ciTries.get(i.pr) || 0) >= 2) continue
+    ciTries.set(i.pr, (ciTries.get(i.pr) || 0) + 1); busyPrs.add(i.pr); rows.push({ ...i, dependsOn: [] })
+  }
+  return rows
+}
+// refill() only runs once `pending` is empty, which in a long wave can be hours. So after each issue a lane
+// also asks for ci-failed PRs and puts their fix rows at the front of the queue.
+const CI_SCHEMA = { type: 'object', properties: { ciFailed: REFILL_SCHEMA.properties.ciFailed }, required: ['ciFailed'] }
+let ciChecking = null
+function ciCheck() {
+  if (!ciChecking) {
+    ciChecking = agent(`Run \`gh pr list -R ${REPO} --state open --label agent-harness --label ci-failed --json number,url,headRefName\` and return each as { number: <the issue number in the branch name agent/<n>-…>, pr: <url>, branch: <headRefName> } in "ciFailed". Do nothing else.`, {
+      label: 'ci-failed check', phase: 'Implement', schema: CI_SCHEMA, model: 'haiku', effort: 'low',
+    }).then((r) => {
+      const rows = ciRows(r?.ciFailed)
+      pending.unshift(...rows)
+      if (rows.length) log(`ci-failed first: ${rows.map((i) => `#${i.number}`).join(', ')}`)
+    }, () => {}).finally(() => { ciChecking = null })
+  }
+  return ciChecking
+}
 let refilling = null
 const busyPrs = new Set()
 const ciTries = new Map()
@@ -342,11 +367,7 @@ async function refill() {
     }).then((r) => {
       const fresh = (r?.ready || []).filter((i) => i?.number && !inRun.has(i.number))
       for (const i of fresh) inRun.add(i.number)
-      // A PR the lander flagged mid-wave comes back as a CI-fix row, at most twice per wave (the lander blocks it after its own cap).
-      for (const i of r?.ciFailed || []) {
-        if (!i?.pr || busyPrs.has(i.pr) || (ciTries.get(i.pr) || 0) >= 2) continue
-        ciTries.set(i.pr, (ciTries.get(i.pr) || 0) + 1); busyPrs.add(i.pr); fresh.push({ ...i, dependsOn: [] })
-      }
+      fresh.push(...ciRows(r?.ciFailed))
       pending.push(...fresh)
       if (fresh.length) log(`refill: ${fresh.map((i) => `#${i.number}`).join(', ')}`)
       return fresh.length
@@ -378,6 +399,7 @@ await parallel(Array.from({ length: LANES }, () => async () => {
     report.push(row)
     log(`#${row.issue}: ${row.result}`)
     if (row.deadline) halted = 'deadline reached'
+    if (!halted && pending.length) await ciCheck()
     failsInARow = row.merged || row.published || /needs-fix/.test(row.result) ? 0 : failsInARow + 1
     if (failsInARow >= MAX_FAILS_IN_A_ROW) halted = `${failsInARow} issues in a row did not merge`
     signal()
