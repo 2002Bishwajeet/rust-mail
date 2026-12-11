@@ -1294,3 +1294,44 @@ async fn sync_without_condstore_does_not_fetch_again_what_a_queued_move_or_delet
         (vec![3, 4], vec![four])
     );
 }
+
+fn flag_oldest_of_inbox() -> Action {
+    Action::Flag {
+        messages: inbox_messages(&[1]),
+        mode: StoreMode::Add,
+        flags: flagged(),
+    }
+}
+
+#[tokio::test]
+async fn mailbox_sync_with_condstore_after_a_refused_action_compares_every_flag() {
+    let server = server();
+    deliver(&server, "INBOX", 1..=1001);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &flag_oldest_of_inbox()).unwrap();
+    server.fail_next("store_flags", refusal());
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    sync_mailbox(&mut session(&server).await, &mut store, ACCOUNT, "INBOX", drop)
+        .await
+        .unwrap();
+    assert_eq!(flagged_in_inbox(&store, &[1]), [false]);
+}
+
+#[tokio::test]
+async fn watcher_with_condstore_compares_every_flag_after_a_refused_actions_sync_failed() {
+    let server = server();
+    deliver(&server, "INBOX", 1..=1001);
+    let fixture = open();
+    let mut app = Store::open(&fixture.path, &key()).unwrap();
+    let mut store = fixture.store;
+    opened_per_pass(&server, &mut store, 3, |pass| {
+        if pass == 1 {
+            app.queue(ACCOUNT, &flag_oldest_of_inbox()).unwrap();
+            server.fail_next("store_flags", refusal());
+            server.fail_next("list_uids", Error::Protocol("list_uids failed".into()));
+        }
+    })
+    .await;
+    assert_eq!(flagged_in_inbox(&store, &[1]), [false]);
+}

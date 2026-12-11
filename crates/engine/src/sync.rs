@@ -247,9 +247,9 @@ async fn update(
     store.remove_messages(id, &gone)?;
     local.retain(|uid| gone.binary_search(uid).is_err());
 
-    let compared = match compare {
-        Compare::All => &local[..],
-        Compare::IfChanged | Compare::Recent => &local[local.len().saturating_sub(FLAG_WINDOW)..],
+    let compared = match compare == Compare::All || state.highest_modseq.is_some() {
+        true => &local[..],
+        false => &local[local.len().saturating_sub(FLAG_WINDOW)..],
     };
     let updates = match (since, compared.first(), compared.last()) {
         (Some((_, modseq)), _, _) => imap.fetch_flags_changed_since(modseq).await?,
