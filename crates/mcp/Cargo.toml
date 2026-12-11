@@ -27,7 +27,8 @@ imap = { path = "../imap" }
 mail-store = { path = "../store", features = ["testing"] }
 rmcp = { version = "3.13", default-features = false, features = ["client", "server", "macros", "transport-io"] }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt", "io-util"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"] }
+tokio = { version = "1", features = ["macros", "rt", "io-util", "test-util"] }
 
 [lints]
 workspace = true

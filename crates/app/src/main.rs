@@ -1,6 +1,8 @@
-use app::Inbox;
+#[cfg(any(debug_assertions, feature = "driver"))]
+use gpui_kit::AppContext as _;
+use gpui_kit::TaskExt as _;
+#[cfg(any(debug_assertions, feature = "driver"))]
 use gpui_kit::component::Theme;
-use gpui_kit::{AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions};
 
 fn main() {
     #[cfg(feature = "driver")]
@@ -9,38 +11,34 @@ fn main() {
     }
     #[cfg(any(debug_assertions, feature = "driver"))]
     let gallery = std::env::args().any(|argument| argument == "--gallery");
+    #[cfg(debug_assertions)]
+    let demo_mail = std::env::args().any(|argument| argument == "--demo-mail");
 
     gpui_kit::application()
         .with_assets(app::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             app::init(cx);
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    app::theme::window_size(),
-                    cx,
-                ))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("rust-mail".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            cx.on_window_closed(|cx, _| {
+                if !app::desktop::keeps_running(cx) {
+                    cx.quit();
+                }
+            })
+            .detach();
             #[cfg(any(debug_assertions, feature = "driver"))]
             if gallery {
-                gpui_kit::open_window(options, cx, |window, cx| {
+                gpui_kit::open_window(app::window_options(cx), cx, |window, cx| {
                     Theme::sync_system_appearance(Some(window), cx);
                     cx.new(|cx| app::gallery::Gallery::new(window, cx))
                 })
                 .detach_and_log_err(cx);
                 return;
             }
-            gpui_kit::open_window(options, cx, |window, cx| {
-                Theme::sync_system_appearance(Some(window), cx);
-                cx.new(|cx| Inbox::new(window, cx))
-            })
-            .detach_and_log_err(cx);
+            app::desktop::start(cx);
+            #[cfg(debug_assertions)]
+            if demo_mail {
+                app::desktop::demo(std::time::Duration::from_secs(5), cx);
+            }
+            app::open_inbox(None, cx);
         });
 }

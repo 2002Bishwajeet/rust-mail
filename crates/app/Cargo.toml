@@ -10,12 +10,24 @@ publish.workspace = true
 driver = ["gpui-kit/test-support"]
 
 [dependencies]
+# Tray and notification threads hand their events to the UI thread.
+async-channel = "2"
+engine = { path = "../engine" }
 # Default features: GPUI (gpui-pre), components, icons, X11; Wayland is always on for Linux.
 gpui-kit = "=0.13.0"
 # GPUI's `RenderImage` is built from `image` frames; GPUI itself already depends on it.
 image = { version = "0.25", default-features = false }
+log = "0.4"
 mail-mime = { path = "../mime" }
 mail-render = { path = "../render" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# `async-io`, not ksni's default `tokio`: that would switch zbus to tokio for GPUI's accesskit and
+# notify-rust too, which then panic on threads without a tokio runtime (Aviary, Cargo.toml).
+ksni = { version = "0.3", default-features = false, features = ["async-io"] }
+# The version GPUI already builds; its zbus 6 also closes a notification by id.
+notify-rust = "4.19"
+zbus = { version = "6", default-features = false, features = ["default-rt"] }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", features = ["test-support"] }

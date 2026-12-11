@@ -85,6 +85,25 @@ pub struct Page {
     pub truncated: bool,
     /// Links to web pages and mail addresses, in document order.
     pub links: Vec<Link>,
+    /// Remote resources that did not load.
+    pub failed_remote: FailedRemote,
+}
+
+/// Remote resources a page could not load, by why.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FailedRemote {
+    /// The network failed or was still unfinished at the timeout: often the user is offline.
+    pub unreachable: usize,
+    /// The server answered with an error status.
+    pub refused: usize,
+    /// Over the message's caps on requests, bytes or decoded image size; retrying won't help.
+    pub over_limit: usize,
+}
+
+impl FailedRemote {
+    pub fn total(&self) -> usize {
+        self.unreachable + self.refused + self.over_limit
+    }
 }
 
 /// A horizontal strip of the page in physical pixels: opaque RGBA, 4 bytes per pixel.
@@ -189,7 +208,7 @@ fn render_page(
         ))
     });
     let mut doc = document(&html.html, width_px, scale, net.clone());
-    if let Some(net) = net {
+    if let Some(net) = &net {
         let started = Instant::now();
         while (net.in_flight() > 0 || doc.has_pending_critical_resources())
             && started.elapsed() < REMOTE_TIMEOUT
@@ -215,6 +234,7 @@ fn render_page(
     let height = full_height.min(max_rows as f32 / scale);
     let height_px = ((height * scale).ceil() as u32).min(max_rows);
     let links = links(&doc);
+    let failed_remote = net.as_ref().map(|net| net.failed()).unwrap_or_default();
     let bands = paint_bands(&mut doc, scale, width_px, height_px, || session.cancelled())?;
     Some(Page {
         width,
@@ -222,6 +242,7 @@ fn render_page(
         bands,
         truncated,
         links,
+        failed_remote,
     })
 }
 

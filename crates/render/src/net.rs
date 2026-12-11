@@ -7,9 +7,12 @@ use std::time::Duration;
 use blitz_traits::net::{AbortSignal, Bytes, NetHandler, NetProvider, Request, Url};
 use image::{ColorType, ImageDecoder as _, ImageReader};
 
+use crate::FailedRemote;
+
 const MAX_RESOURCE_BYTES: u64 = 10 * 1024 * 1024;
-/// Distinct URLs a message may request across all its renders. A stylesheet's `@import`s and
-/// fonts count too, so chains of them can't grow the queue without bound.
+/// Requests a page may make, repeats of a URL included, and distinct URLs a message may request
+/// across all its renders. A stylesheet's `@import`s and fonts count too, so chains of them,
+/// even of one cached stylesheet importing itself, can't grow the queue without bound.
 const MAX_REQUESTS: usize = 64;
 /// Bytes a message may fetch across all its renders; they stay cached while it is shown.
 const MAX_FETCHED_BYTES: u64 = 16 << 20;
@@ -35,7 +38,25 @@ pub(crate) struct Fetched {
     bytes_left: AtomicU64,
 }
 
-type Response = Result<Bytes, String>;
+type Response = Result<Bytes, Failure>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    Unreachable,
+    Refused,
+    OverLimit,
+}
+
+impl Failure {
+    fn message(self) -> String {
+        match self {
+            Self::Unreachable => "the server could not be reached",
+            Self::Refused => "the server refused the request",
+            Self::OverLimit => "over the message's limits on remote content",
+        }
+        .to_owned()
+    }
+}
 
 struct Fetcher {
     agent: ureq::Agent,
@@ -49,6 +70,9 @@ struct Fetcher {
 struct Queue {
     waiting: VecDeque<Fetch>,
     workers: usize,
+    running: usize,
+    requests: usize,
+    failed: FailedRemote,
 }
 
 struct Fetch {
@@ -80,6 +104,16 @@ impl Fetched {
     }
 }
 
+impl FailedRemote {
+    fn count(&mut self, failure: Failure) {
+        match failure {
+            Failure::Unreachable => self.unreachable += 1,
+            Failure::Refused => self.refused += 1,
+            Failure::OverLimit => self.over_limit += 1,
+        }
+    }
+}
+
 impl RemoteNet {
     pub(crate) fn new(urls: &[String], fetched: Arc<Fetched>, aborted: AbortSignal) -> Self {
         let agent = ureq::Agent::config_builder()
@@ -100,7 +134,16 @@ impl RemoteNet {
 
     pub(crate) fn in_flight(&self) -> usize {
         let queue = self.fetcher.queue();
-        queue.waiting.len() + queue.workers
+        queue.waiting.len() + queue.running
+    }
+
+    /// Fetches that failed, with the ones still unfinished counted as unreachable.
+    pub(crate) fn failed(&self) -> FailedRemote {
+        let queue = self.fetcher.queue();
+        FailedRemote {
+            unreachable: queue.failed.unreachable + queue.waiting.len() + queue.running,
+            ..queue.failed
+        }
     }
 
     fn resolve(&self, url: &Url) -> Option<String> {
@@ -125,20 +168,30 @@ impl Fetcher {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn fail(&self, fetch: Fetch, failure: Failure) {
+        fetch.handler.error(fetch.requested, failure.message());
+        let mut queue = self.queue();
+        queue.running -= 1;
+        queue.failed.count(failure);
+    }
+
     fn work(&self) {
         while let Some(fetch) = self.next_fetch() {
             let cached = self.fetched.responses().get(&fetch.url).cloned();
             let response = cached.unwrap_or_else(|| {
                 let response = self.download(&fetch.url);
-                self.fetched.responses().insert(fetch.url, response.clone());
+                self.fetched
+                    .responses()
+                    .insert(fetch.url.clone(), response.clone());
                 response
             });
             match response {
-                Ok(bytes) if !self.take_image_bytes(&bytes) => fetch
-                    .handler
-                    .error(fetch.requested, "the image is too large".to_owned()),
-                Ok(bytes) => fetch.handler.bytes(fetch.requested, bytes),
-                Err(error) => fetch.handler.error(fetch.requested, error),
+                Ok(bytes) if !self.take_image_bytes(&bytes) => self.fail(fetch, Failure::OverLimit),
+                Ok(bytes) => {
+                    fetch.handler.bytes(fetch.requested, bytes);
+                    self.queue().running -= 1;
+                }
+                Err(failure) => self.fail(fetch, failure),
             }
         }
     }
@@ -157,10 +210,14 @@ impl Fetcher {
                     .limit(MAX_RESOURCE_BYTES.min(left.load(Ordering::SeqCst)))
                     .read_to_vec()
             })
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| match error {
+                ureq::Error::StatusCode(_) => Failure::Refused,
+                ureq::Error::BodyExceedsLimit(_) => Failure::OverLimit,
+                _ => Failure::Unreachable,
+            })?;
         let size = bytes.len() as u64;
         left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(size))
-            .map_err(|_| "the message's remote content is too large".to_owned())?;
+            .map_err(|_| Failure::OverLimit)?;
         Ok(bytes.into())
     }
 
@@ -184,7 +241,9 @@ impl Fetcher {
             queue.waiting.clear();
         }
         let fetch = queue.waiting.pop_front();
-        if fetch.is_none() {
+        if fetch.is_some() {
+            queue.running += 1;
+        } else {
             queue.workers -= 1;
         }
         fetch
@@ -219,11 +278,14 @@ impl NetProvider for RemoteNet {
             handler.error(requested, "not remote content".to_owned());
             return;
         };
-        if !self.fetcher.fetched.take_request(&url) {
-            handler.error(requested, "the message makes too many requests".to_owned());
+        let mut queue = self.fetcher.queue();
+        queue.requests += 1;
+        if queue.requests > MAX_REQUESTS || !self.fetcher.fetched.take_request(&url) {
+            queue.failed.count(Failure::OverLimit);
+            drop(queue);
+            handler.error(requested, Failure::OverLimit.message());
             return;
         }
-        let mut queue = self.fetcher.queue();
         queue.waiting.push_back(Fetch {
             requested,
             url,
@@ -251,7 +313,7 @@ mod tests {
 
     use super::*;
     use crate::tests::pixel;
-    use crate::{Page, Remote, Session, render};
+    use crate::{FailedRemote, Page, REMOTE_TIMEOUT, Remote, Session, render};
 
     const GREEN_PNG: [u8; 69] = [
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00,
@@ -430,9 +492,88 @@ mod tests {
             &Session::default(),
         );
         assert_eq!(
-            (requests.served.load(Ordering::SeqCst), pixel(&page, 20, 20)),
-            (1, [0, 128, 0])
+            (
+                requests.served.load(Ordering::SeqCst),
+                pixel(&page, 20, 20),
+                page.failed_remote
+            ),
+            (1, [0, 128, 0], FailedRemote::default())
         );
+    }
+
+    #[test]
+    fn a_page_counts_remote_images_over_the_limits() {
+        let (url, _) = image_server(&png_declaring(20_000, 20_000, 8, 6), Duration::ZERO);
+        let page = paint(
+            &remote_images(2, &url),
+            100.,
+            Remote::Allowed,
+            &Session::default(),
+        );
+        assert_eq!(
+            page.failed_remote,
+            FailedRemote {
+                over_limit: 2,
+                ..FailedRemote::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_page_counts_remote_images_the_server_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.png", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut String::new());
+                let _ = stream
+                    .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+        });
+        let page = paint(
+            &remote_images(1, &url),
+            100.,
+            Remote::Allowed,
+            &Session::default(),
+        );
+        assert_eq!(
+            page.failed_remote,
+            FailedRemote {
+                refused: 1,
+                ..FailedRemote::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_page_counts_an_unreachable_remote_image() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.png", closed.local_addr().unwrap());
+        drop(closed);
+        let page = paint(
+            &remote_images(1, &url),
+            100.,
+            Remote::Allowed,
+            &Session::default(),
+        );
+        assert_eq!(
+            page.failed_remote,
+            FailedRemote {
+                unreachable: 1,
+                ..FailedRemote::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_blocked_page_has_no_failed_remote_content() {
+        let page = paint(
+            &remote_images(1, "http://127.0.0.1:1/a.png"),
+            100.,
+            Remote::Blocked,
+            &Session::default(),
+        );
+        assert_eq!(page.failed_remote, FailedRemote::default());
     }
 
     #[test]
@@ -450,6 +591,23 @@ mod tests {
             (12, true),
             "{peak}"
         );
+    }
+
+    #[test]
+    fn a_failed_fetch_is_never_counted_twice() {
+        let (url, _) = image_server(&png_declaring(20_000, 20_000, 8, 6), Duration::ZERO);
+        let count = 6;
+        let net = RemoteNet::new(
+            &remote_images(count, &url).remote_resources,
+            Arc::default(),
+            AbortSignal::default(),
+        );
+        fetch_all(&net, count, || Box::new(Answers(Arc::default())));
+        let mut most = 0;
+        while net.in_flight() > 0 {
+            most = most.max(net.failed().total());
+        }
+        assert_eq!((most <= count, net.failed().total()), (true, count), "{most}");
     }
 
     #[test]
@@ -530,6 +688,32 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         let served = requests.served.load(Ordering::SeqCst);
         assert_eq!((served > 2, served <= MAX_REQUESTS), (true, true), "{served}");
+    }
+
+    #[test]
+    fn a_stylesheet_importing_itself_ten_times_stops_at_the_request_cap() {
+        let (origin, requests) = server(Duration::ZERO, |origin, _| {
+            format!(r#"@import url("{origin}/a.css");"#)
+                .repeat(10)
+                .into_bytes()
+        });
+        let html = SanitizedHtml {
+            html: r#"<html><head><link rel="stylesheet" href="remote:0"></head><body></body></html>"#
+                .to_owned(),
+            remote_resources: vec![format!("{origin}/a.css")],
+        };
+        let started = Instant::now();
+        let page = paint(&html, 100., Remote::Allowed, &Session::default());
+        let refused = page.failed_remote.over_limit;
+        assert_eq!(
+            (
+                requests.served.load(Ordering::SeqCst),
+                refused > 0 && refused <= 10 * MAX_REQUESTS,
+                started.elapsed() < REMOTE_TIMEOUT / 2
+            ),
+            (1, true, true),
+            "{refused}"
+        );
     }
 
     #[test]

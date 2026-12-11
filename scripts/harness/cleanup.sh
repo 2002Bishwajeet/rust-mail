@@ -4,6 +4,7 @@
 #   - worktrees under .claude/worktrees: removed when their branch has no open PR, nothing unpushed and no
 #     change in 2 hours; a worktree kept alive still loses its own target/ after 60 idle minutes
 #   - merged agent/* branches and stale worktree records
+#   - per-worktree cargo target dirs (~/.cache/rust-mail-target-wt/<worktree>) whose worktree is gone or idle
 #   - the shared cargo target dir, once it passes $TARGET_MAX_GB (default 30) or the disk has less than
 #     $MIN_FREE_GB (default 40) free: waits up to 15 minutes for a gap between builds (the heavy lock), drops
 #     artifacts untouched for 2 days, and empties it if it is still over the limit
@@ -31,6 +32,13 @@ for wt in .claude/worktrees/*/; do
   fi
 done
 git worktree prune
+# Per-worktree target dirs (scripts/harness/serial.sh): dropped with their worktree or after 60 idle minutes.
+for t in ~/.cache/rust-mail-target-wt/*/; do
+  [ -d "$t" ] || continue
+  t=${t%/}
+  wt=$(git worktree list --porcelain | sed -n 's/^worktree //p' | grep -m1 "/$(basename "$t")$")
+  { [ -z "$wt" ] || idle "$wt" 60; } && rm -rf "$t" && echo "removed $t"
+done
 for br in $(git branch --format='%(if)%(worktreepath)%(then)%(else)%(refname:short)%(end)' --list 'agent/*' --merged origin/main); do
   git branch -D "$br" >/dev/null && echo "deleted merged branch $br"
 done

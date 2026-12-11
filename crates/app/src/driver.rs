@@ -12,6 +12,7 @@
 //! wait 500            advance the clock 500 ms, so animations and timers run
 //! appearance dark     switch the theme to light or dark
 //! screenshot out.png  save the window as a PNG
+//! notification-click 1  open Inbox message UID 1, as a click on its notification does
 //! ```
 //!
 //! `GPUI_KIT_DRIVER_SIZE=1280x800` sets the window size (the default) at scale factor 1.
@@ -31,6 +32,7 @@ use gpui_kit::{
 
 use crate::Inbox;
 use crate::gallery::Gallery;
+use crate::messages::fake_key;
 
 /// Set to `stdin` to run the driver instead of the app.
 pub const MODE_VARIABLE: &str = "GPUI_KIT_DRIVER";
@@ -50,6 +52,7 @@ enum Command {
     Wait(Duration),
     Appearance(ThemeMode),
     Screenshot(PathBuf),
+    NotificationClick(u64),
 }
 
 /// `None` for blank lines and `#` comments.
@@ -94,6 +97,11 @@ fn parse(line: &str) -> Result<Option<Command>, String> {
         },
         "screenshot" if !argument.is_empty() => Command::Screenshot(argument.into()),
         "screenshot" => return Err("screenshot: missing path".into()),
+        "notification-click" => Command::NotificationClick(
+            argument
+                .parse()
+                .map_err(|_| format!("notification-click: expected a UID, got {argument:?}"))?,
+        ),
         _ => return Err(format!("unknown command {name:?}")),
     };
     Ok(Some(command))
@@ -233,6 +241,21 @@ fn execute(
             cx.run_until_parked();
             Ok(String::new())
         }
+        Command::NotificationClick(uid) => {
+            let key = fake_key(uid).ok_or_else(|| format!("notification-click: bad UID {uid}"))?;
+            cx.update_window(*window, |root, window, cx| {
+                let inbox = root
+                    .downcast::<Root>()
+                    .ok()
+                    .and_then(|root| root.read(cx).view().clone().downcast::<Inbox>().ok())
+                    .ok_or("notification-click: the window shows no Inbox")?;
+                inbox.update(cx, |inbox, cx| inbox.open_message(key, window, cx));
+                Ok::<_, String>(())
+            })
+            .map_err(|error| error.to_string())??;
+            cx.run_until_parked();
+            Ok(format!(",\"uid\":{uid}"))
+        }
         Command::Screenshot(path) => {
             cx.update_window(*window, |_, window, cx| window.render_frame(cx))
                 .map_err(|error| error.to_string())?;
@@ -324,6 +347,15 @@ mod tests {
             Ok(Some(Command::Wait(Duration::from_millis(500))))
         );
         assert!(parse("wait soon").is_err());
+    }
+
+    #[test]
+    fn notification_click_takes_a_uid() {
+        assert_eq!(
+            parse("notification-click 7"),
+            Ok(Some(Command::NotificationClick(7)))
+        );
+        assert!(parse("notification-click latest").is_err());
     }
 
     #[test]
