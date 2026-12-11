@@ -5,6 +5,7 @@ mod common;
 
 use std::future::{pending, ready};
 use std::pin::pin;
+use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -12,8 +13,8 @@ use common::{key, open, search};
 use engine::testing::{FakeServer, FakeSession};
 use engine::{
     AccountId, Action, Check, Error, Flags, ImapSession, MailboxId, MailboxRole, MessageId, Messages, Pacing,
-    Replay, SavedDraft, StoreMode, SyncEvent, Uid, UidRange, UidValidity, cancel_draft, fetch_body, replay,
-    save_draft, sync_account, sync_mailbox, watch_inbox,
+    Replay, SavedDraft, StoreMode, SyncEvent, Uid, UidRange, UidValidity, Wake, cancel_draft, fetch_body,
+    fetch_source, replay, save_draft, sync_account, sync_mailbox, watch_inbox,
 };
 use mail_store::{Store, StoredMessage};
 use tokio::sync::Notify;
@@ -461,6 +462,49 @@ async fn body_of_a_renumbered_mailbox_is_refused() {
 }
 
 #[tokio::test]
+async fn opening_a_message_deleted_on_the_server_removes_it() {
+    let server = server();
+    deliver(&server, "INBOX", [1]);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    let id = at(&store, "INBOX", 1).id;
+    server.expunge("INBOX", uid(1)).unwrap();
+    let result = fetch_body(&mut session(&server).await, &mut store, id).await;
+    assert_eq!(
+        (result, store.message(id).unwrap().is_none()),
+        (Err(Error::Gone), true)
+    );
+}
+
+#[tokio::test]
+async fn opening_a_message_moved_on_the_server_reads_its_other_copy() {
+    let server = server();
+    deliver(&server, "INBOX", [1]);
+    deliver(&server, "Archive", [1]);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    let id = at(&store, "INBOX", 1).id;
+    server.expunge("INBOX", uid(1)).unwrap();
+    let body = fetch_body(&mut session(&server).await, &mut store, id).await;
+    assert_eq!(
+        (body, uids(&store, "INBOX"), at(&store, "Archive", 1).id),
+        (Ok(raw(1)), vec![], id)
+    );
+}
+
+#[tokio::test]
+async fn source_of_a_message_deleted_on_the_server_is_gone() {
+    let server = server();
+    deliver(&server, "INBOX", [1]);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    let id = at(&store, "INBOX", 1).id;
+    server.expunge("INBOX", uid(1)).unwrap();
+    let result = fetch_source(&mut session(&server).await, &mut store, id).await;
+    assert_eq!(result, Err(Error::Gone));
+}
+
+#[tokio::test]
 async fn queued_flag_shows_at_once() {
     let server = server();
     deliver(&server, "INBOX", 1..=2);
@@ -821,7 +865,16 @@ async fn woken_during_the_first_pause(failures: &[Error], pacing: &mut Pacing) -
             }
         }
     };
-    watch_inbox(connect, sleep, || ready(()), pacing, &mut store, ACCOUNT, drop).await;
+    watch_inbox(
+        connect,
+        sleep,
+        || ready(Wake::Replay),
+        pacing,
+        &mut store,
+        ACCOUNT,
+        drop,
+    )
+    .await;
     pauses
 }
 
@@ -1463,7 +1516,10 @@ async fn woken_watcher_replays_without_waiting_for_the_next_poll() {
     watch_inbox(
         connect,
         sleep,
-        || queued.notified(),
+        || async {
+            queued.notified().await;
+            Wake::Replay
+        },
         &mut Pacing::default(),
         &mut store,
         ACCOUNT,
@@ -1471,6 +1527,145 @@ async fn woken_watcher_replays_without_waiting_for_the_next_poll() {
     )
     .await;
     assert_eq!(on_server(&server, "Archive").await.len(), 1);
+}
+
+/// Runs the watcher on `server`, made a server without IDLE, waking it after each pass with
+/// what `asked` returns for the number of that pass, until it returns `None`.
+async fn woken_after_each_pass(
+    server: &FakeServer,
+    store: &mut Store,
+    mut asked: impl FnMut(usize) -> Option<Wake>,
+) {
+    server.without_idle();
+    let mut attempts = 0;
+    let connect = || {
+        attempts += 1;
+        connection(server.clone(), attempts, 1)
+    };
+    let next = Mutex::new(None);
+    let mut watching = 0;
+    let on_event = |event: SyncEvent| {
+        if event == SyncEvent::Watching {
+            watching += 1;
+            let wake = asked(watching).unwrap_or_else(|| {
+                server.fail_next("select", Error::Network("connection reset".into()));
+                Wake::Replay
+            });
+            *next.lock().unwrap() = Some(wake);
+        }
+    };
+    let poll = Duration::from_secs(5 * 60);
+    let sleep = |pause: Duration| async move {
+        if pause == poll {
+            pending::<()>().await;
+        }
+    };
+    let wake = || {
+        let asked = next.lock().unwrap().take();
+        async move {
+            match asked {
+                Some(wake) => wake,
+                None => pending().await,
+            }
+        }
+    };
+    watch_inbox(
+        connect,
+        sleep,
+        wake,
+        &mut Pacing::default(),
+        store,
+        ACCOUNT,
+        on_event,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn watcher_asked_for_a_mailbox_compares_it_at_once() {
+    let server = server();
+    server.without_condstore();
+    deliver(&server, "Archive", [1]);
+    let mut store = open().store;
+    woken_after_each_pass(&server, &mut store, |pass| {
+        (pass == 1).then(|| {
+            flag_on_server(&server, "Archive", &[1]);
+            Wake::Mailbox("Archive".into())
+        })
+    })
+    .await;
+    assert_eq!(at(&store, "Archive", 1).flags, flagged());
+}
+
+#[tokio::test]
+async fn watcher_asked_for_everything_finds_a_mailbox_created_on_the_server() {
+    let server = server();
+    let mut store = open().store;
+    woken_after_each_pass(&server, &mut store, |pass| {
+        (pass == 1).then(|| {
+            server.add_mailbox("Receipts", None);
+            deliver(&server, "Receipts", [1]);
+            Wake::Everything
+        })
+    })
+    .await;
+    assert_eq!(uids(&store, "Receipts"), [1]);
+}
+
+#[tokio::test]
+async fn watcher_asked_for_a_mailbox_during_the_history_fetches_its_history_next() {
+    let server = server();
+    deliver(&server, "INBOX", 1..=450);
+    deliver(&server, "Archive", 451..=452);
+    let mut store = open().store;
+    let mut attempts = 0;
+    let connect = || {
+        attempts += 1;
+        connection(server.clone(), attempts, 1)
+    };
+    let mut asked = Some(Wake::Mailbox("Archive".into()));
+    let wake = || {
+        let asked = asked.take();
+        async move {
+            match asked {
+                Some(wake) => wake,
+                None => pending().await,
+            }
+        }
+    };
+    let on_event = |event: SyncEvent| {
+        if event == SyncEvent::Watching {
+            server.fail_next("idle", Error::Network("connection reset".into()));
+        }
+    };
+    watch_inbox(
+        connect,
+        |_| ready(()),
+        wake,
+        &mut Pacing::default(),
+        &mut store,
+        ACCOUNT,
+        on_event,
+    )
+    .await;
+    let range = |first, last| UidRange::new(uid(first), uid(last)).unwrap();
+    assert_eq!(
+        server.take_fetched(),
+        [range(251, 450), range(1, 2), range(51, 250), range(1, 50)]
+    );
+}
+
+#[tokio::test]
+async fn watcher_idles_at_most_15_minutes_between_syncs_of_every_mailbox() {
+    let server = server();
+    let mut store = open().store;
+    opened_per_pass(&server, &mut store, 1, drop).await;
+    let timeouts = server.take_idle_timeouts();
+    let fifteen_minutes = 15 * MINUTE;
+    assert!(
+        timeouts.len() == 1 && (fifteen_minutes - SECOND..=fifteen_minutes).contains(&timeouts[0]),
+        "{timeouts:?}"
+    );
 }
 
 #[tokio::test]

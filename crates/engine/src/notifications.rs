@@ -488,7 +488,7 @@ impl<S: LocalStore, F: FnMut(InboxChange)> LocalStore for InboxChanges<S, F> {
         self.store.body(message)
     }
 
-    fn copy_of(&self, message: MessageId) -> Result<Option<(Mailbox, Uid)>> {
+    fn copy_of(&self, message: MessageId) -> Result<Option<(MailboxId, Mailbox, Uid)>> {
         self.store.copy_of(message)
     }
 
@@ -877,7 +877,7 @@ mod tests {
         fn body(&self, _: MessageId) -> Result<Option<Vec<u8>>> {
             Ok(None)
         }
-        fn copy_of(&self, _: MessageId) -> Result<Option<(Mailbox, Uid)>> {
+        fn copy_of(&self, _: MessageId) -> Result<Option<(MailboxId, Mailbox, Uid)>> {
             Ok(None)
         }
         fn save_body(&mut self, _: MessageId, _: &[u8]) -> Result<()> {

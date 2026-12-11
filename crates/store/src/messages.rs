@@ -286,14 +286,15 @@ impl Store {
     }
 
     /// The mailbox of the first stored copy of `message` that has a UID, and that UID.
-    pub fn copy_of(&self, message: MessageId) -> Result<Option<(Mailbox, Uid)>> {
+    pub fn copy_of(&self, message: MessageId) -> Result<Option<(MailboxId, Mailbox, Uid)>> {
         let sql = format!(
             "SELECT {MAILBOX_COLUMNS}, c.uid FROM mailbox_messages c
              JOIN mailboxes b ON b.id = c.mailbox_id WHERE c.message_id = ?1 AND c.uid IS NOT NULL
              ORDER BY c.rowid LIMIT 1"
         );
         let copy = self.conn.query_row(&sql, [message.0], |row| {
-            Ok((stored_mailbox(row)?.1, non_zero(Uid::new(row.get(8)?))?))
+            let (id, mailbox) = stored_mailbox(row)?;
+            Ok((id, mailbox, non_zero(Uid::new(row.get(8)?))?))
         });
         Ok(copy.optional()?)
     }

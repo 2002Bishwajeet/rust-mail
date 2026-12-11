@@ -41,6 +41,7 @@ struct State {
     section_fetches: Vec<Vec<Uid>>,
     after: Vec<(&'static str, Hook)>,
     opened: Vec<String>,
+    idle_timeouts: Vec<Duration>,
     condstore: bool,
     qresync: bool,
     idle: bool,
@@ -80,6 +81,7 @@ impl FakeServer {
                 section_fetches: Vec::new(),
                 after: Vec::new(),
                 opened: Vec::new(),
+                idle_timeouts: Vec::new(),
                 condstore: true,
                 qresync: true,
                 idle: true,
@@ -165,6 +167,11 @@ impl FakeServer {
     /// The mailboxes sessions selected since the last call, in order.
     pub fn take_opened(&self) -> Vec<String> {
         std::mem::take(&mut self.lock().opened)
+    }
+
+    /// The timeouts sessions asked `idle` for since the last call.
+    pub fn take_idle_timeouts(&self) -> Vec<Duration> {
+        std::mem::take(&mut self.lock().idle_timeouts)
     }
 
     /// Delivers `raw` to `mailbox` as new mail, without a session.
@@ -601,11 +608,8 @@ impl ImapSession for FakeSession {
         self.server.lock().idle
     }
 
-    async fn idle(
-        &mut self,
-        _timeout: Duration,
-        _wake: impl Future<Output = ()> + Send,
-    ) -> Result<IdleEvent> {
+    async fn idle(&mut self, timeout: Duration, _wake: impl Future<Output = ()> + Send) -> Result<IdleEvent> {
+        self.server.lock().idle_timeouts.push(timeout);
         self.server.injected_failure("idle")?;
         if !self.can_idle() {
             return Err(Error::Protocol("IDLE: unknown command".into()));

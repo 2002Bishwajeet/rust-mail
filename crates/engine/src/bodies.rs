@@ -232,6 +232,9 @@ fn save(
 /// with its text parts only, its attachments left on the server for [`fetch_source`] and listed
 /// as in [`fetch_bodies`], unless it is signed or encrypted with OpenPGP. Unlike [`fetch_bodies`] it tries at once, however often
 /// the message failed before, and fetches the whole message when its structure can't be read.
+///
+/// A copy the server no longer has is removed from the store and the next copy is read;
+/// [`Error::Gone`] once no copy is left.
 pub async fn fetch_body(
     imap: &mut impl ImapSession,
     store: &mut impl LocalStore,
@@ -240,23 +243,25 @@ pub async fn fetch_body(
     if let Some(body) = store.body(message)? {
         return Ok(body);
     }
-    let uid = select_copy(imap, store, message).await?;
-    match text_parts(imap, uid).await {
-        Ok(Some(readable)) => {
-            store.save_text_parts(message, &readable)?;
-            return Ok(readable);
+    from_server(imap, store, message, async |imap, store, uid| {
+        match text_parts(imap, uid).await {
+            Ok(Some(readable)) => {
+                store.save_text_parts(message, &readable)?;
+                return Ok(readable);
+            }
+            Ok(None) | Err(Error::Protocol(_)) => {}
+            Err(error) => return Err(error),
         }
-        Ok(None) | Err(Error::Protocol(_)) => {}
-        Err(error) => return Err(error),
-    }
-    let raw = fetch_whole(imap, uid).await?;
-    store.save_body(message, &raw)?;
-    Ok(raw)
+        let raw = fetch_whole(imap, uid).await?;
+        store.save_body(message, &raw)?;
+        Ok(raw)
+    })
+    .await
 }
 
 /// The whole raw message, for View source, saving attachments and verifying a signature again:
 /// from the store, or else fetched and stored in place of the text parts [`fetch_body`] or
-/// [`fetch_bodies`] stored.
+/// [`fetch_bodies`] stored. Copies the server no longer has go as in [`fetch_body`].
 pub async fn fetch_source(
     imap: &mut impl ImapSession,
     store: &mut impl LocalStore,
@@ -265,27 +270,47 @@ pub async fn fetch_source(
     if let Some(raw) = store.source(message)? {
         return Ok(raw);
     }
-    let uid = select_copy(imap, store, message).await?;
-    let raw = fetch_whole(imap, uid).await?;
-    store.save_body(message, &raw)?;
-    Ok(raw)
+    from_server(imap, store, message, async |imap, store, uid| {
+        let raw = fetch_whole(imap, uid).await?;
+        store.save_body(message, &raw)?;
+        Ok(raw)
+    })
+    .await
 }
 
-async fn select_copy(
-    imap: &mut impl ImapSession,
-    store: &impl LocalStore,
+/// Runs `fetch` on a stored copy of `message`, with its mailbox selected. A copy the server no
+/// longer has is removed from the store and the next one tried, until [`Error::Gone`].
+async fn from_server<I: ImapSession, S: LocalStore, T>(
+    imap: &mut I,
+    store: &mut S,
     message: MessageId,
-) -> Result<Uid> {
-    let (mailbox, uid) = store
+    mut fetch: impl AsyncFnMut(&mut I, &mut S, Uid) -> Result<T>,
+) -> Result<T> {
+    let mut copy = store
         .copy_of(message)?
         .ok_or_else(|| Error::NotFound(format!("message {}", message.0)))?;
+    loop {
+        let (mailbox, stored, uid) = copy;
+        let fetched = match select(imap, &stored).await {
+            Ok(()) => fetch(imap, store, uid).await,
+            Err(error) => Err(error),
+        };
+        let Err(Error::NotFound(_)) = fetched else {
+            return fetched;
+        };
+        store.remove_messages(mailbox, &[uid])?;
+        copy = store.copy_of(message)?.ok_or(Error::Gone)?;
+    }
+}
+
+async fn select(imap: &mut impl ImapSession, mailbox: &Mailbox) -> Result<()> {
     let state = imap.select(&mailbox.name).await?;
     if mailbox.sync.map(|s| s.uid_validity) != Some(state.uid_validity) {
         return Err(Error::UidValidityChanged {
-            mailbox: mailbox.name,
+            mailbox: mailbox.name.clone(),
         });
     }
-    Ok(uid)
+    Ok(())
 }
 
 /// The readable message when its plan leaves attachments out; `None` when it is fetched whole.

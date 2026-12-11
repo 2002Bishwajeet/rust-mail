@@ -10,14 +10,14 @@ use common::{key, open};
 use engine::{
     AccountId, Action, ByteBudget, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxId,
     MailboxRole, MessageStructure, MessageSummary, Messages, ModSeq, Pacing, Query, Result, SERVER_PAGE,
-    Section, ServerSearch, StoreMode, SyncEvent, SyncState, Uid, UidRange, UidValidity, fetch_bodies,
+    Section, ServerSearch, StoreMode, SyncEvent, SyncState, Uid, UidRange, UidValidity, Wake, fetch_bodies,
     fetch_body, fetch_source, sync_account, watch_inbox,
 };
 use fixture::{ALICE, Account, BOB};
 use imap::Session;
 use mail_store::{Order, Store, StoredMessage};
-use tokio::sync::Notify;
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::Mutex;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 const ACCOUNT: AccountId = AccountId(1);
 
@@ -50,6 +50,7 @@ with_and_without_condstore!(
     idle_on_the_inbox_triggers_an_incremental_sync,
     idle_on_the_inbox_brings_a_flag_change,
     watcher_syncs_another_mailbox_once_its_status_changed,
+    watcher_asked_for_a_mailbox_brings_mail_another_session_appended_there,
     watcher_reconnects_with_backoff_when_the_server_comes_back,
     offline_actions_replay_in_order_once_the_server_is_back,
     action_queued_while_the_watcher_idles_reaches_the_server_once_woken,
@@ -171,15 +172,23 @@ async fn watching(
     account: Account,
     server: Server,
     store: &mut Store,
-    test: impl AsyncFnOnce(&mut UnboundedReceiver<SyncEvent>, &Notify),
+    test: impl AsyncFnOnce(&mut UnboundedReceiver<SyncEvent>, &UnboundedSender<Wake>),
 ) {
     let (sender, mut events) = unbounded_channel();
-    let wake = Notify::new();
+    let (wake, asked) = unbounded_channel();
+    let asked = Mutex::new(asked);
     let mut pacing = Pacing::default();
     let watcher = watch_inbox(
         || connect(account, server),
         tokio::time::sleep,
-        || wake.notified(),
+        || async {
+            asked
+                .lock()
+                .await
+                .recv()
+                .await
+                .expect("the test holds the sender")
+        },
         &mut pacing,
         store,
         ACCOUNT,
@@ -652,7 +661,7 @@ async fn watcher_syncs_another_mailbox_once_its_status_changed(server: Server) {
             .append("Drafts", &message(1), &Flags::default())
             .await
             .unwrap();
-        wake.notify_one();
+        wake.send(Wake::Replay).unwrap();
         wait_for(
             events,
             |e| matches!(e, SyncEvent::Progress { mailbox, .. } if mailbox == "Drafts"),
@@ -661,6 +670,31 @@ async fn watcher_syncs_another_mailbox_once_its_status_changed(server: Server) {
     })
     .await;
     assert_eq!(uids(&store, "Drafts"), [1]);
+}
+
+async fn watcher_asked_for_a_mailbox_brings_mail_another_session_appended_there(server: Server) {
+    if !fresh_fixture() {
+        return;
+    }
+    let mut store = open().store;
+    let mut appended = None;
+    watching(ALICE, server, &mut store, async |events, wake| {
+        wait_for(events, |e| *e == SyncEvent::Watching).await;
+        let mut writer = login(ALICE).await.unwrap();
+        appended = writer
+            .append("Archive", &message(1), &Flags::default())
+            .await
+            .unwrap();
+        wake.send(Wake::Mailbox("Archive".into())).unwrap();
+        wait_for(
+            events,
+            |e| matches!(e, SyncEvent::Progress { mailbox, .. } if mailbox == "Archive"),
+        )
+        .await;
+    })
+    .await;
+    let subject = at(&store, "Archive", appended.unwrap().get()).envelope.subject;
+    assert_eq!(subject.as_deref(), Some("Load 1"));
 }
 
 async fn watcher_reconnects_with_backoff_when_the_server_comes_back(server: Server) {
@@ -815,7 +849,7 @@ async fn action_queued_while_the_watcher_idles_reaches_the_server_once_woken(ser
             flags: flagged(),
         };
         app.queue(ACCOUNT, &flag).unwrap();
-        wake.notify_one();
+        wake.send(Wake::Replay).unwrap();
         wait_for(events, |e| *e == SyncEvent::Watching).await;
     })
     .await;

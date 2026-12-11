@@ -17,6 +17,9 @@ pub enum Error {
     Protocol(String),
     #[error("not found: {0}")]
     NotFound(String),
+    /// The message was deleted on the server, and is now removed from the store too.
+    #[error("the message was deleted on the server")]
+    Gone,
     /// The server is up but turned this away for now (an RFC 5321 4yz reply, or a tagged NO to an
     /// IMAP FETCH); a later attempt may succeed.
     #[error("deferred: {0}")]

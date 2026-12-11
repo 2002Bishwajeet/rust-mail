@@ -58,7 +58,7 @@ impl LocalStore for Store {
         Ok(Store::body(self, message)?)
     }
 
-    fn copy_of(&self, message: MessageId) -> engine::Result<Option<(Mailbox, Uid)>> {
+    fn copy_of(&self, message: MessageId) -> engine::Result<Option<(MailboxId, Mailbox, Uid)>> {
         Ok(Store::copy_of(self, message)?)
     }
 
