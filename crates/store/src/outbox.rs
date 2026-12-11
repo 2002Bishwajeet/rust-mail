@@ -1,11 +1,12 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use engine::{AccountId, Action, MailboxId, Messages, SavedDraft, StoreMode, Uid, UidValidity};
+use engine::{AccountId, Action, MailboxId, MailboxRole, Messages, SavedDraft, StoreMode, Uid, UidValidity};
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::messages::{
-    flag_bits, flags_from, flags_of, move_copies, non_zero, remove_copies, remove_orphan, set_flags,
+    flag_bits, flags_from, flags_of, move_copies, non_zero, parse_role, remove_copies, remove_orphan,
+    role_name, set_flags,
 };
 use crate::{Error, Result, Store};
 
@@ -23,6 +24,7 @@ impl Store {
     /// takes the place of a save of the same draft still queued.
     pub fn queue(&mut self, account: AccountId, action: &Action) -> Result<()> {
         let tx = self.write()?;
+        let mut filed_under = None;
         match action {
             Action::Flag {
                 messages,
@@ -47,6 +49,12 @@ impl Store {
                 let mailbox = current_mailbox(&tx, account, messages)?;
                 remove_copies(&tx, mailbox, &messages.uids)?;
             }
+            Action::Trash { messages } => {
+                filed_under = file_locally(&tx, account, messages, MailboxRole::Trash)?;
+            }
+            Action::Archive { messages } => {
+                filed_under = file_locally(&tx, account, messages, MailboxRole::Archive)?;
+            }
             Action::AppendDraft { draft, replaces, .. } => {
                 tx.execute(
                     "DELETE FROM outbox WHERE account_id = ?1 AND action = 'draft' AND draft = ?2",
@@ -59,7 +67,7 @@ impl Store {
                 add_draft_versions(&tx, account, *draft, replaces)?;
             }
         }
-        insert(&tx, account, action)?;
+        insert(&tx, account, action, filed_under.as_deref())?;
         tx.commit()?;
         Ok(())
     }
@@ -266,15 +274,56 @@ fn mailbox_id(tx: &Transaction, account: AccountId, name: &str) -> Result<Mailbo
     .ok_or_else(|| Error::NoSuchMailbox(name.to_owned()))
 }
 
-fn insert(tx: &Transaction, account: AccountId, action: &Action) -> Result<()> {
+/// Shows `messages` as the server will file them: moved to the mailbox with `role`, or gone when
+/// they are deleted from Trash, or when there is no such mailbox here yet. Returns the mailbox
+/// moved to.
+fn file_locally(
+    tx: &Transaction,
+    account: AccountId,
+    messages: &Messages,
+    role: MailboxRole,
+) -> Result<Option<String>> {
+    let from = current_mailbox(tx, account, messages)?;
+    let from_role: Option<String> =
+        tx.query_row("SELECT role FROM mailboxes WHERE id = ?1", [from.0], |row| {
+            row.get(0)
+        })?;
+    if from_role.as_deref().and_then(parse_role) == Some(role) {
+        if role == MailboxRole::Trash {
+            remove_copies(tx, from, &messages.uids)?;
+        }
+        return Ok(None);
+    }
+    let target: Option<(MailboxId, String)> = tx
+        .query_row(
+            "SELECT id, name FROM mailboxes WHERE account_id = ?1 AND role = ?2",
+            params![account.0, role_name(role)],
+            |row| Ok((MailboxId(row.get(0)?), row.get(1)?)),
+        )
+        .optional()?;
+    match target {
+        Some((to, name)) => {
+            move_copies(tx, from, to, &messages.uids)?;
+            Ok(Some(name))
+        }
+        None => {
+            remove_copies(tx, from, &messages.uids)?;
+            Ok(None)
+        }
+    }
+}
+
+fn insert(tx: &Transaction, account: AccountId, action: &Action, filed_under: Option<&str>) -> Result<()> {
     let (kind, messages, mode, flags, target, draft, message) = match action {
         Action::Flag {
             messages,
             mode,
             flags,
         } => ("flag", Some(messages), Some(*mode), Some(flags), None, None, None),
-        Action::Move { messages, to } => ("move", Some(messages), None, None, Some(to), None, None),
+        Action::Move { messages, to } => ("move", Some(messages), None, None, Some(to.as_str()), None, None),
         Action::Delete { messages } => ("delete", Some(messages), None, None, None, None, None),
+        Action::Trash { messages } => ("trash", Some(messages), None, None, filed_under, None, None),
+        Action::Archive { messages } => ("archive", Some(messages), None, None, filed_under, None, None),
         Action::AppendDraft { draft, message, .. } => {
             ("draft", None, None, None, None, Some(draft), Some(message))
         }
@@ -339,6 +388,8 @@ fn queued(row: &Row) -> rusqlite::Result<Action> {
             to: row.get(8)?,
         }),
         "delete" => Ok(Action::Delete { messages }),
+        "trash" => Ok(Action::Trash { messages }),
+        "archive" => Ok(Action::Archive { messages }),
         _ => Err(unknown(1, &kind)),
     }
 }

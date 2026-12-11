@@ -546,3 +546,15 @@ async fn fetching_1000_envelopes_grows_peak_rss_by_less_than_20_mb() {
     eprintln!("1000 envelopes: peak RSS grew {growth_kib} KiB");
     assert!(growth_kib < 20 * 1024, "peak RSS grew {growth_kib} KiB");
 }
+
+#[tokio::test]
+async fn created_mailbox_receives_moved_messages() {
+    if !fresh_fixture() {
+        return;
+    }
+    let (mut session, _) = inbox(fixture::ALICE).await;
+    session.create_mailbox("Receipts").await.unwrap();
+    session.move_messages(&[uid(1)], "Receipts").await.unwrap();
+    let receipts = session.select("Receipts").await.unwrap();
+    assert_eq!(receipts.message_count, 1);
+}

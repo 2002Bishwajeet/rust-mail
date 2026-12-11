@@ -23,6 +23,7 @@ use io_imap::codec::fragmentizer::Fragmentizer;
 use io_imap::coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield};
 use io_imap::rfc2177::idle::{ImapIdle, ImapIdleError, ImapIdleOptions, ImapIdleYield};
 use io_imap::rfc3501::append::ImapMessageAppendOptions;
+use io_imap::rfc3501::copy::ImapMessageCopyOptions;
 use io_imap::rfc3501::fetch::ImapMessageFetchOptions;
 use io_imap::rfc3501::login::ImapLoginOptions;
 use io_imap::rfc3501::search::ImapMessageSearchOptions;
@@ -111,6 +112,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             conn,
             capabilities: greeting.capability,
         })
+    }
+
+    fn offers(&self, capability: &Capability<'static>) -> bool {
+        self.capabilities.contains(capability)
     }
 
     fn condstore(&self) -> bool {
@@ -422,15 +427,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
         let Some(set) = convert::uid_set(uids) else {
             return Ok(());
         };
-        let opts = ImapMessageMoveOptions { uid: true };
-        self.conn
-            .r#move(set, mailbox_arg(to)?, opts)
-            .await
-            .map_err(error)?;
+        if self.offers(&Capability::Move) {
+            let opts = ImapMessageMoveOptions { uid: true };
+            self.conn
+                .r#move(set, mailbox_arg(to)?, opts)
+                .await
+                .map_err(error)?;
+            return Ok(());
+        }
+        let opts = ImapMessageCopyOptions { uid: true };
+        self.conn.copy(set, mailbox_arg(to)?, opts).await.map_err(error)?;
+        let deleted = Flags {
+            deleted: true,
+            ..Flags::default()
+        };
+        self.store_flags(uids, StoreMode::Add, &deleted).await?;
+        if self.offers(&Capability::UidPlus) {
+            self.expunge(uids).await?;
+        }
         Ok(())
     }
 
+    async fn create_mailbox(&mut self, name: &str) -> Result<()> {
+        self.conn.create(mailbox_arg(name)?).await.map_err(error)
+    }
+
     async fn expunge(&mut self, uids: &[Uid]) -> Result<()> {
+        if !self.offers(&Capability::UidPlus) {
+            return Err(Error::Protocol(
+                "server lacks UIDPLUS, UID EXPUNGE refused".into(),
+            ));
+        }
         let Some(set) = convert::uid_set(uids) else {
             return Ok(());
         };
@@ -860,6 +887,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((event, started.elapsed()), (IdleEvent::Changed, Duration::ZERO));
+    }
+
+    #[tokio::test]
+    async fn expunge_without_uidplus_is_refused_before_anything_is_sent() {
+        let mut session = scripted(&[]).await;
+        let result = session.expunge(&[uid(1)]).await;
+        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn move_without_the_move_capability_copies_and_flags_but_does_not_expunge() {
+        let mut session = scripted(&["TAG OK copied\r\n", "TAG OK stored\r\n"]).await;
+        session.move_messages(&[uid(1)], "Trash").await.unwrap();
     }
 
     #[tokio::test]

@@ -2101,3 +2101,156 @@ async fn replay_reports_the_cancelled_draft_whose_copy_it_could_not_delete() {
         .unwrap();
     assert_eq!(drafts_on_server(&server).await, Vec::<Vec<u8>>::new());
 }
+
+fn trash_role_server() -> FakeServer {
+    let server = server();
+    server.add_mailbox("Deleted Items", Some(MailboxRole::Trash));
+    server
+}
+
+fn in_inbox(make: fn(Messages) -> Action, uids: &[u32]) -> Action {
+    make(inbox_messages(uids))
+}
+
+fn trash(messages: Messages) -> Action {
+    Action::Trash { messages }
+}
+
+fn archive_action(messages: Messages) -> Action {
+    Action::Archive { messages }
+}
+
+async fn queue_and_replay(server: &FakeServer, action: &Action) -> (Store, Replay) {
+    let mut store = open().store;
+    sync(server, &mut store).await;
+    store.queue(ACCOUNT, action).unwrap();
+    let replayed = replay(&mut session(server).await, &mut store, ACCOUNT).await;
+    (store, replayed)
+}
+
+#[tokio::test]
+async fn trash_moves_to_the_trash_role_mailbox() {
+    let server = trash_role_server();
+    deliver(&server, "INBOX", 1..=2);
+    let (store, replayed) = queue_and_replay(&server, &in_inbox(trash, &[1])).await;
+    assert_eq!(
+        (
+            replayed,
+            on_server(&server, "INBOX").await.len(),
+            on_server(&server, "Deleted Items").await.len(),
+            uids(&store, "INBOX"),
+        ),
+        (
+            Replay {
+                moved_to: vec!["Deleted Items".into()],
+                ..Replay::default()
+            },
+            1,
+            1,
+            vec![2]
+        )
+    );
+}
+
+#[tokio::test]
+async fn archive_moves_to_the_archive_role_mailbox() {
+    let server = server();
+    deliver(&server, "INBOX", 1..=2);
+    let (store, replayed) = queue_and_replay(&server, &in_inbox(archive_action, &[1])).await;
+    assert_eq!(
+        (
+            replayed,
+            on_server(&server, "INBOX").await.len(),
+            on_server(&server, "Archive").await.len(),
+            uids(&store, "INBOX"),
+        ),
+        (
+            Replay {
+                moved_to: vec!["Archive".into()],
+                ..Replay::default()
+            },
+            1,
+            1,
+            vec![2]
+        )
+    );
+}
+
+#[tokio::test]
+async fn trash_and_archive_create_a_folder_when_the_server_has_none_with_the_role() {
+    let server = FakeServer::new("ada", "secret");
+    deliver(&server, "INBOX", 1..=2);
+    let (_, trashed) = queue_and_replay(&server, &in_inbox(trash, &[1])).await;
+    let (_, archived) = queue_and_replay(&server, &in_inbox(archive_action, &[2])).await;
+    assert_eq!(
+        (
+            trashed.moved_to,
+            archived.moved_to,
+            on_server(&server, "INBOX").await.len(),
+            on_server(&server, "Trash").await.len(),
+            on_server(&server, "Archive").await.len(),
+        ),
+        (vec!["Trash".to_owned()], vec!["Archive".to_owned()], 0, 1, 1)
+    );
+}
+
+#[tokio::test]
+async fn trash_from_trash_deletes_for_good_and_archive_from_archive_does_nothing() {
+    let server = trash_role_server();
+    deliver(&server, "Deleted Items", [1]);
+    deliver(&server, "Archive", [2]);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    let in_mailbox = |name: &str, n| Messages {
+        mailbox: name.into(),
+        ..inbox_messages(&[n])
+    };
+    store
+        .queue(ACCOUNT, &trash(in_mailbox("Deleted Items", 1)))
+        .unwrap();
+    store
+        .queue(ACCOUNT, &archive_action(in_mailbox("Archive", 1)))
+        .unwrap();
+    let replayed = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    assert_eq!(
+        (
+            replayed,
+            on_server(&server, "Deleted Items").await.len(),
+            on_server(&server, "Archive").await.len(),
+            uids(&store, "Deleted Items"),
+            uids(&store, "Archive"),
+        ),
+        (Replay::default(), 0, 1, vec![], vec![1])
+    );
+}
+
+#[tokio::test]
+async fn delete_without_uidplus_is_refused_and_leaves_the_message_unflagged() {
+    let server = server();
+    server.without_uidplus();
+    deliver(&server, "INBOX", [1]);
+    let delete = Action::Delete {
+        messages: inbox_messages(&[1]),
+    };
+    let (_, replayed) = queue_and_replay(&server, &delete).await;
+    assert_eq!(
+        (replayed.refused.len(), on_server(&server, "INBOX").await),
+        (1, vec![(1, Flags::default())])
+    );
+}
+
+#[tokio::test]
+async fn trash_from_trash_without_uidplus_is_refused_and_keeps_the_message() {
+    let server = trash_role_server();
+    server.without_uidplus();
+    deliver(&server, "Deleted Items", [1]);
+    let action = trash(Messages {
+        mailbox: "Deleted Items".into(),
+        ..inbox_messages(&[1])
+    });
+    let (_, replayed) = queue_and_replay(&server, &action).await;
+    assert_eq!(
+        (replayed.refused.len(), on_server(&server, "Deleted Items").await),
+        (1, vec![(1, Flags::default())])
+    );
+}

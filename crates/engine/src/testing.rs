@@ -44,6 +44,7 @@ struct State {
     condstore: bool,
     qresync: bool,
     idle: bool,
+    uidplus: bool,
 }
 
 struct FakeMailbox {
@@ -83,6 +84,7 @@ impl FakeServer {
                 condstore: true,
                 qresync: true,
                 idle: true,
+                uidplus: true,
             })),
         };
         server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
@@ -111,6 +113,11 @@ impl FakeServer {
         let mut state = self.lock();
         state.condstore = false;
         state.qresync = false;
+    }
+
+    /// Drops UIDPLUS: `expunge` fails as the engine's IMAP session does without it.
+    pub fn without_uidplus(&self) {
+        self.lock().uidplus = false;
     }
 
     /// Drops IDLE: `can_idle` is false and `idle` fails as a server answering BAD would.
@@ -580,8 +587,22 @@ impl ImapSession for FakeSession {
         Ok(())
     }
 
+    async fn create_mailbox(&mut self, name: &str) -> Result<()> {
+        self.server.injected_failure("create_mailbox")?;
+        let mut state = self.authenticated()?;
+        if state.mailbox_mut(name).is_ok() {
+            return Err(Error::Protocol(format!("{name} exists")));
+        }
+        drop(state);
+        self.server.add_mailbox(name, None);
+        Ok(())
+    }
+
     async fn expunge(&mut self, uids: &[Uid]) -> Result<()> {
         self.server.injected_failure("expunge")?;
+        if !self.server.lock().uidplus {
+            return Err(Error::Protocol("UIDPLUS not offered".into()));
+        }
         self.with_selected(|mailbox| {
             mailbox.expunge_where(|m| m.flags.deleted && uids.contains(&uid_of(m.uid)));
         })
