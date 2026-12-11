@@ -1062,6 +1062,46 @@ async fn watcher_resumes_history_left_by_an_earlier_connection() {
 }
 
 #[tokio::test]
+async fn watcher_fetches_again_the_inbox_history_a_failed_batch_left() {
+    let server = server();
+    deliver(&server, "INBOX", 1..=450);
+    let mut store = open().store;
+    let unavailable = Error::Protocol("NO [UNAVAILABLE] try again later".into());
+    let mut attempts = 0;
+    let connect = || {
+        attempts += 1;
+        connection(server.clone(), attempts, 1)
+    };
+    let mut events = Vec::new();
+    let on_event = |event: SyncEvent| {
+        if event == progress("INBOX", 200, 450) {
+            server.fail_next("fetch_summaries", unavailable.clone());
+        }
+        if events.contains(&SyncEvent::Watching) && event == SyncEvent::Watching {
+            server.fail_next("idle", Error::Network("connection reset".into()));
+        }
+        events.push(event);
+    };
+    watch_inbox(connect, |_| ready(()), pending, &mut store, ACCOUNT, on_event).await;
+    let failed = SyncEvent::Failed {
+        mailbox: "INBOX".into(),
+        error: unavailable,
+    };
+    assert_eq!(
+        events[..6],
+        [
+            progress("INBOX", 200, 450),
+            failed,
+            SyncEvent::Watching,
+            progress("INBOX", 200, 250),
+            progress("INBOX", 250, 250),
+            SyncEvent::Watching
+        ]
+    );
+    assert_eq!(uids(&store, "INBOX"), (1..=450).collect::<Vec<_>>());
+}
+
+#[tokio::test]
 async fn watcher_restarts_history_of_a_mailbox_renumbered_while_it_backfills() {
     let server = server();
     deliver(&server, "INBOX", 1..=450);

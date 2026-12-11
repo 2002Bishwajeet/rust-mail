@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::poll_fn;
 use std::pin::pin;
@@ -115,8 +116,6 @@ pub async fn sync_account(
     Ok(())
 }
 
-/// Stores the new mail of every mailbox, drops the mailboxes the server no longer lists, and
-/// returns the history left to store.
 async fn sync_new_mail(
     imap: &mut impl ImapSession,
     store: &mut impl LocalStore,
@@ -141,7 +140,7 @@ async fn sync_new_mail(
         let id = store.save_mailbox(account, &mailbox)?;
         let name = mailbox.name.clone();
         let mailbox = Mailbox { sync, ..mailbox };
-        let result = update(imap, store, account, id, mailbox, Pass::Plan, on_event).await;
+        let result = update(imap, store, account, id, mailbox, Pass::PlanHistory, on_event).await;
         report_failure(result.map(|left| history.extend(left)), name, on_event)?;
     }
     Ok(history)
@@ -167,28 +166,25 @@ pub async fn sync_mailbox(
     mut on_event: impl FnMut(SyncEvent),
 ) -> Result<()> {
     let mut history = Vec::new();
-    sync_named(imap, store, account, name, true, &mut history, &mut on_event).await?;
+    sync_named(imap, store, account, name, &mut history, &mut on_event).await?;
     while backfill(imap, store, &mut history, &mut on_event).await? {}
     Ok(())
 }
 
-/// Stores the new mail of the stored mailbox `name`. When `plan` is set or the mailbox started
-/// over, its history replaces what `history` held for it, ahead of the rest for the Inbox.
 async fn sync_named(
     imap: &mut impl ImapSession,
     store: &mut impl LocalStore,
     account: AccountId,
     name: &str,
-    plan: bool,
     history: &mut Vec<History>,
     on_event: &mut impl FnMut(SyncEvent),
 ) -> Result<()> {
     let (id, mailbox) = stored_mailbox(store, account, name)?
         .ok_or_else(|| Error::NotFound(format!("mailbox {name} is not stored")))?;
-    let pass = match (plan, history.is_empty()) {
-        (true, _) => Pass::Plan,
-        (false, true) => Pass::Full,
-        (false, false) => Pass::BetweenBatches,
+    let pass = if history.is_empty() {
+        Pass::PlanHistory
+    } else {
+        Pass::SkipHistory
     };
     let Some(left) = update(imap, store, account, id, mailbox, pass, on_event).await? else {
         return Ok(());
@@ -210,15 +206,11 @@ pub(crate) fn stored_mailbox(
         .find(|(_, m)| m.name == name))
 }
 
-/// Mail of one mailbox that was there before sync first saw the mailbox, under its current
-/// UIDVALIDITY, and is not stored yet. It is fetched a batch at a time between rounds of new
-/// mail, so a large first sync never holds new mail back.
 struct History {
     mailbox: String,
     id: MailboxId,
     uid_validity: UidValidity,
-    /// Oldest first, so the newest batch is popped next.
-    batches: Vec<UidRange>,
+    newest_first: VecDeque<UidRange>,
     done: usize,
     total: usize,
 }
@@ -230,16 +222,16 @@ impl History {
         store: &mut impl LocalStore,
         on_event: &mut impl FnMut(SyncEvent),
     ) -> Result<()> {
-        let Some(range) = self.batches.pop() else {
+        let Some(range) = self.newest_first.pop_front() else {
             return Ok(());
         };
         if imap.select(&self.mailbox).await?.uid_validity != self.uid_validity {
-            self.batches.clear();
+            self.newest_first.clear();
             return Ok(());
         }
         let batch = imap.fetch_summaries(range).await?;
         store.add_messages(self.id, &batch)?;
-        let below = (!self.batches.is_empty()).then_some(range.first());
+        let below = (!self.newest_first.is_empty()).then_some(range.first());
         store.set_history_below(self.id, below)?;
         self.done += batch.len();
         on_event(SyncEvent::Progress {
@@ -251,7 +243,6 @@ impl History {
     }
 }
 
-/// Stores the newest batch left of the first mailbox in `history`. `false` when none is left.
 async fn backfill(
     imap: &mut impl ImapSession,
     store: &mut impl LocalStore,
@@ -262,30 +253,20 @@ async fn backfill(
         return Ok(false);
     };
     let result = first.store_batch(imap, store, on_event).await;
-    if result.is_err() || first.batches.is_empty() {
+    let stored = result.is_ok();
+    if !stored || first.newest_first.is_empty() {
         let first = history.remove(0);
         report_failure(result, first.mailbox, on_event)?;
     }
-    Ok(true)
+    Ok(stored || !history.is_empty())
 }
 
-/// What [`update`] does besides storing the new mail of a mailbox.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pass {
-    /// Applies the flag changes and deletions, and returns the history left to store.
-    Plan,
-    /// Applies the flag changes and deletions.
-    Full,
-    /// Runs between two batches of history. Without QRESYNC, when mail only arrived since the
-    /// last pass, it fetches that mail alone: listing UIDs and fetching the flags of a large
-    /// mailbox after every batch would make the backfill cost grow with its square.
-    BetweenBatches,
+    PlanHistory,
+    SkipHistory,
 }
 
-/// Applies the flag changes and deletions in `mailbox` since its last sync and stores the
-/// messages it lacks above its history. The first time sync sees the mailbox under its
-/// UIDVALIDITY, all it holds is history. Returns the mailbox's [`History`] when `pass` plans or
-/// the mailbox started over, and some of it is not stored.
 async fn update(
     imap: &mut impl ImapSession,
     store: &mut impl LocalStore,
@@ -302,7 +283,7 @@ async fn update(
     };
     if state.highest_modseq.is_some() && cached == Some(state) {
         store.settle_moves(id)?;
-        if pass != Pass::Plan {
+        if pass == Pass::SkipHistory {
             return Ok(None);
         }
         return history(imap, store, id, mailbox.name, state.uid_validity, None).await;
@@ -321,7 +302,7 @@ async fn update(
         .and_then(|c| Some((c.uid_next, c.highest_modseq?)));
     let history_below = store.history_below(id)?;
     let arrived_from = cached
-        .filter(|_| pass == Pass::BetweenBatches && vanished.is_none())
+        .filter(|_| pass == Pass::SkipHistory && vanished.is_none())
         .and_then(|c| arrived_alone(c, state));
 
     let mut local = store.known_uids(id)?;
@@ -381,14 +362,12 @@ async fn update(
     mailbox.sync = Some(state);
     store.save_mailbox(account, &mailbox)?;
     store.settle_moves(id)?;
-    if pass != Pass::Plan && cached.is_some() {
+    if pass == Pass::SkipHistory && cached.is_some() {
         return Ok(None);
     }
     history(imap, store, id, mailbox.name, state.uid_validity, listed).await
 }
 
-/// The [`History`] of the selected mailbox `name`, unless all of it is stored. `listed` are its
-/// UIDs on the server, when sync has them already.
 async fn history(
     imap: &mut impl ImapSession,
     store: &mut impl LocalStore,
@@ -406,18 +385,17 @@ async fn history(
     };
     server.retain(|&uid| uid < below);
     let local = store.known_uids(id)?;
-    let mut batches = unstored_batches(&server, &local);
-    if batches.is_empty() {
+    let newest_first = VecDeque::from(unstored_batches(&server, &local));
+    if newest_first.is_empty() {
         store.set_history_below(id, None)?;
         return Ok(None);
     }
-    batches.reverse();
     Ok(Some(History {
         mailbox: name,
         id,
         uid_validity,
         total: missing_from(&local, &server).len(),
-        batches,
+        newest_first,
         done: 0,
     }))
 }
@@ -497,7 +475,9 @@ pub async fn fetch_body(
 /// newest first and the Inbox's first, and goes round again, so new mail waits at most one batch.
 /// Once all is stored it waits on the Inbox with IDLE (RFC 2177), or for 5 min on a server
 /// without IDLE, until it changes or the future from `wake` completes. Queue an action, then wake
-/// the watcher, e.g. with a `tokio::sync::Notify` and `|| notify.notified()`.
+/// the watcher, e.g. with a `tokio::sync::Notify` and `|| notify.notified()`. When a batch of the
+/// Inbox's history fails, the rest of it is fetched again once no other history is left, or after
+/// the next wait.
 ///
 /// A failed connection is retried after a pause that doubles from 1 s to 5 min, and starts
 /// again from 1 s once a batch of history, IDLE or a poll has run. Returns only when the server
@@ -562,7 +542,7 @@ where
     loop {
         let moved_to = replay_reporting(imap, store, account, on_event).await?;
         for mailbox in moved_to.into_iter().chain([INBOX.to_owned()]) {
-            let result = sync_named(imap, store, account, &mailbox, false, &mut history, on_event).await;
+            let result = sync_named(imap, store, account, &mailbox, &mut history, on_event).await;
             report_failure(result, mailbox, on_event)?;
         }
         if backfill(imap, store, &mut history, on_event).await? {
