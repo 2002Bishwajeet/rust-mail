@@ -306,18 +306,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_survives_hostile_html_nesting() {
-        for unit in ["<div/>", "<div></span>"] {
-            let raw = crlf(&[
-                "Content-Type: text/html",
-                "",
-                &format!("{}deep text", unit.repeat(10_000)),
-            ]);
-            assert!(parse(&raw).plain_text().contains("deep text"), "{unit}");
-        }
-    }
-
-    #[test]
     fn parse_of_empty_input_is_empty() {
         assert_eq!(parse(b""), ParsedMessage::default());
     }

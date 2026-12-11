@@ -1,8 +1,13 @@
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ammonia::{Builder, UrlRelative};
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{
+    BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+};
 
 use crate::Attachment;
 
@@ -17,12 +22,11 @@ pub struct SanitizedHtml {
     pub remote_resources: Vec<String>,
 }
 
-/// Elements nested deeper than this lose their tags and keep their content: the Markdown
-/// converter and Blitz recurse per level, so a hostile body could overflow the stack.
+/// The Markdown converter, html2text and Blitz recurse per level, so a hostile body could overflow the stack.
 const MAX_DEPTH: usize = 256;
 
-/// Longer HTML bodies are cut before conversion to text, which would otherwise take seconds.
-const MAX_TEXT_INPUT_BYTES: usize = 2 << 20;
+/// Longest HTML body converted to text or Markdown, which would otherwise take seconds.
+pub const MAX_HTML_BYTES: usize = 2 << 20;
 
 const VOID_ELEMENTS: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
@@ -72,7 +76,6 @@ pub fn sanitize_html(html: &str, attachments: &[Attachment]) -> SanitizedHtml {
     }
 }
 
-/// Drops the tags nested deeper than [`MAX_DEPTH`] in serialised, well-formed HTML.
 fn flatten_deep_nesting(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut kept = Vec::new();
@@ -101,34 +104,62 @@ fn flatten_deep_nesting(html: &str) -> String {
     out
 }
 
-/// Whether the HTML could parse to more than [`MAX_DEPTH`] nested elements. Conservative: it counts
-/// every `<` followed by a letter that names an element that can nest, whatever surrounds it
-/// (quotes, comments, self-closing syntax, stray end tags), because HTML parsers honour none of it.
-/// Void and implicitly closed elements are not counted.
 fn may_nest_too_deep(html: &str) -> bool {
-    let count = html
-        .split('<')
-        .skip(1)
-        .filter(|tag| tag.starts_with(|c: char| c.is_ascii_alphabetic()))
-        .filter(|tag| {
-            let name = tag_name(tag);
-            !VOID_ELEMENTS
-                .iter()
-                .chain(IMPLICITLY_CLOSED)
-                .any(|flat| name.eq_ignore_ascii_case(flat))
-        })
-        .take(MAX_DEPTH + 1)
-        .count();
-    count > MAX_DEPTH
+    let tokenizer = Tokenizer::new(DepthSink::default(), TokenizerOpts::default());
+    let input = BufferQueue::default();
+    input.push_back(StrTendril::from_slice(html));
+    let _ = tokenizer.feed(&input);
+    tokenizer.end();
+    tokenizer.sink.too_deep.get()
+}
+
+/// Tracks open elements from tokens alone. An end tag pops only the innermost open element of the
+/// same name, never more, so stray or misplaced end tags cannot hide nesting the tree builder keeps.
+#[derive(Default)]
+struct DepthSink {
+    open: RefCell<Vec<String>>,
+    too_deep: Cell<bool>,
+}
+
+impl TokenSink for DepthSink {
+    type Handle = ();
+
+    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
+        let Token::TagToken(tag) = token else {
+            return TokenSinkResult::Continue;
+        };
+        let name: &str = &tag.name;
+        if VOID_ELEMENTS
+            .iter()
+            .chain(IMPLICITLY_CLOSED)
+            .any(|flat| name == *flat)
+        {
+            return TokenSinkResult::Continue;
+        }
+        let mut open = self.open.borrow_mut();
+        match tag.kind {
+            TagKind::StartTag => {
+                open.push(name.to_owned());
+                if open.len() > MAX_DEPTH {
+                    self.too_deep.set(true);
+                }
+            }
+            TagKind::EndTag => {
+                if open.last().is_some_and(|last| last == name) {
+                    open.pop();
+                }
+            }
+        }
+        TokenSinkResult::Continue
+    }
 }
 
 fn tag_name(tag: &str) -> &str {
-    tag.split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+    tag.split(['\t', '\n', '\x0c', '\r', ' ', '>', '/'])
         .next()
         .unwrap_or_default()
 }
 
-/// Bytes of the tag at the start of `html`, up to its `>` outside double-quoted attributes.
 fn tag_len(html: &str) -> usize {
     let mut quoted = false;
     for (i, c) in html.char_indices() {
@@ -143,7 +174,7 @@ fn tag_len(html: &str) -> usize {
 
 /// Plain text of an HTML body, for previews, search and the fallback reader.
 pub fn html_to_text(html: &str) -> String {
-    let html = &html[..html.floor_char_boundary(MAX_TEXT_INPUT_BYTES)];
+    let html = &html[..html.floor_char_boundary(MAX_HTML_BYTES)];
     let sanitised;
     let html = if may_nest_too_deep(html) {
         sanitised = sanitize_html(html, &[]).html;
@@ -256,7 +287,16 @@ mod tests {
 
     #[test]
     fn hostile_nesting_shapes_convert_to_text() {
-        for unit in ["<div/>", "<div></span>", "<div><br></span>"] {
+        for unit in [
+            "<div/>",
+            "<div></span>",
+            "<div><br></span>",
+            "<br\u{b}>",
+            "<p\u{a0}>",
+            "<div><table></div>",
+            "<div a=\"</div>\">",
+            "<div a=\">\" </div>",
+        ] {
             let body = format!("{}deep text", unit.repeat(10_000));
             assert!(html_to_text(&body).contains("deep text"), "{unit}");
         }
@@ -274,6 +314,27 @@ mod tests {
     fn many_void_tags_keep_their_text() {
         let body = format!("{}<a href=\"https://x.test\">link</a>", "<br>".repeat(300));
         assert!(html_to_text(&body).contains("link"));
+    }
+
+    #[test]
+    fn a_wide_shallow_body_keeps_the_text_of_the_direct_path() {
+        let body = format!("{}<p>tail</p>", "<div><span>x</span></div>".repeat(300));
+        assert!(!may_nest_too_deep(&body));
+        let direct = html2text::config::plain_no_decorate()
+            .raw_mode(true)
+            .allow_width_overflow()
+            .string_from_read(body.as_bytes(), 80)
+            .unwrap();
+        let direct: String = direct.lines().map(|l| l.trim_end().to_owned() + "\n").collect();
+        assert_eq!(html_to_text(&body), direct);
+    }
+
+    #[test]
+    fn a_long_body_is_cut_at_a_character_boundary() {
+        let body = format!("<p>early</p>{}<p>late</p>", "日".repeat(MAX_HTML_BYTES / 3));
+        assert!(!body.is_char_boundary(MAX_HTML_BYTES));
+        let text = html_to_text(&body);
+        assert!(text.contains("early") && !text.contains("late"));
     }
 
     fn image(content_id: &str) -> Attachment {
