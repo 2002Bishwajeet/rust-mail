@@ -1,7 +1,8 @@
 //! An in-memory IMAP server for tests, enabled by the `testing` feature.
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mail_parser::{MessageParser, MessagePart};
 
@@ -12,6 +13,25 @@ use crate::{
 };
 
 const DELIMITER: char = '/';
+
+thread_local! {
+    static SKIPPED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// The clock the watcher reads in tests: real time, plus what [`advance_clock`] skipped on this
+/// thread.
+pub(crate) struct Clock;
+
+impl Clock {
+    pub(crate) fn now() -> Instant {
+        Instant::now() + SKIPPED.get()
+    }
+}
+
+/// Moves the clock the watcher reads on this thread forward by `by`, as if that much time passed.
+pub fn advance_clock(by: Duration) {
+    SKIPPED.set(SKIPPED.get() + by);
+}
 
 type Hook = Box<dyn FnOnce() + Send>;
 

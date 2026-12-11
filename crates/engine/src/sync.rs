@@ -11,6 +11,11 @@ use crate::{
     replay,
 };
 
+#[cfg(any(test, feature = "testing"))]
+use crate::testing::Clock;
+#[cfg(not(any(test, feature = "testing")))]
+use std::time::Instant as Clock;
+
 const UIDS_PER_FETCH: usize = 200;
 /// How long the watcher goes at most between syncs of every mailbox, which also bounds IDLE:
 /// under the 29 minutes after which RFC 2177 lets a server log out an idle client.
@@ -572,7 +577,7 @@ where
     Z: Future<Output = ()>,
     W: Future<Output = Wake> + Send,
 {
-    let (mut pass, mut inbox_changed, mut swept) = (0_u32, false, Instant::now());
+    let (mut pass, mut inbox_changed, mut sweep_at) = (0_u32, false, Clock::now() + SWEEP_INTERVAL);
     let (mut history, mut backfilling, mut woke) = (Vec::new(), false, None);
     loop {
         let refused = replay_reporting(imap, store, account, on_event).await?;
@@ -585,9 +590,9 @@ where
             history.sort_by_key(|h: &History| h.mailbox != name);
         }
         let sweep = woke == Some(Wake::Everything)
-            || !backfilling && (pass.is_multiple_of(SWEEP_EVERY) || swept.elapsed() >= SWEEP_INTERVAL);
+            || !backfilling && (pass.is_multiple_of(SWEEP_EVERY) || Clock::now() >= sweep_at);
         let inbox = if sweep {
-            swept = Instant::now();
+            sweep_at = Clock::now() + SWEEP_INTERVAL;
             let compare = if pass == 0 { Compare::All } else { Compare::Recent };
             sync_listed(imap, store, account, compare, &refused, on_event).await?;
             Compare::IfChanged
@@ -612,7 +617,7 @@ where
             continue;
         }
         on_event(SyncEvent::Watching);
-        let until_sweep = SWEEP_INTERVAL.saturating_sub(swept.elapsed());
+        let until_sweep = sweep_at.saturating_duration_since(Clock::now());
         (inbox_changed, woke) = wait(imap, sleep, wake, until_sweep).await?;
         pacing.succeeded();
         pass = pass.wrapping_add(1);

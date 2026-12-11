@@ -10,7 +10,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use common::{key, open, search};
-use engine::testing::{FakeServer, FakeSession};
+use engine::testing::{FakeServer, FakeSession, advance_clock};
 use engine::{
     AccountId, Action, Check, Error, Flags, ImapSession, MailboxId, MailboxRole, MessageId, Messages, Pacing,
     Replay, SavedDraft, StoreMode, SyncEvent, Uid, UidRange, UidValidity, Wake, cancel_draft, fetch_body,
@@ -490,6 +490,19 @@ async fn opening_a_message_moved_on_the_server_reads_its_other_copy() {
         (body, uids(&store, "INBOX"), at(&store, "Archive", 1).id),
         (Ok(raw(1)), vec![], id)
     );
+}
+
+#[tokio::test]
+async fn opening_a_message_in_a_mailbox_the_server_cannot_open_now_keeps_it() {
+    let server = server();
+    deliver(&server, "INBOX", [1]);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    let id = at(&store, "INBOX", 1).id;
+    let unavailable = Error::NotFound("SELECT INBOX: [UNAVAILABLE] try later".into());
+    server.fail_next("select", unavailable.clone());
+    let result = fetch_body(&mut session(&server).await, &mut store, id).await;
+    assert_eq!((result, uids(&store, "INBOX")), (Err(unavailable), vec![1]));
 }
 
 #[tokio::test]
@@ -1666,6 +1679,68 @@ async fn watcher_idles_at_most_15_minutes_between_syncs_of_every_mailbox() {
         timeouts.len() == 1 && (fifteen_minutes - SECOND..=fifteen_minutes).contains(&timeouts[0]),
         "{timeouts:?}"
     );
+}
+
+#[tokio::test]
+async fn watcher_opens_every_mailbox_once_15_minutes_have_passed() {
+    let server = server();
+    server.without_condstore();
+    deliver(&server, "Archive", [1]);
+    let mut store = open().store;
+    let opened = opened_per_pass(&server, &mut store, 3, |pass| {
+        if pass == 1 {
+            flag_on_server(&server, "Archive", &[1]);
+            server.take_opened();
+            advance_clock(15 * MINUTE);
+        }
+    })
+    .await;
+    let sweep = names(&["INBOX", "Archive", "Drafts", "INBOX"]);
+    assert_eq!(
+        (&opened[1..], at(&store, "Archive", 1).flags),
+        (&[sweep, names(&["INBOX"])][..], flagged())
+    );
+}
+
+#[tokio::test]
+async fn watcher_without_idle_polls_no_later_than_the_next_sweep() {
+    let server = server();
+    server.without_idle();
+    server.without_condstore();
+    let mut store = open().store;
+    let mut attempts = 0;
+    let connect = || {
+        attempts += 1;
+        connection(server.clone(), attempts, 1)
+    };
+    let mut pauses = Vec::new();
+    let sleep = |pause| {
+        pauses.push(pause);
+        advance_clock(pause);
+        ready(())
+    };
+    let mut opened = Vec::new();
+    let on_event = |event: SyncEvent| {
+        if event == SyncEvent::Watching {
+            opened.push(server.take_opened());
+            match opened.len() {
+                1 => advance_clock(14 * MINUTE),
+                _ => server.fail_next("select", Error::Network("connection reset".into())),
+            }
+        }
+    };
+    watch_inbox(
+        connect,
+        sleep,
+        pending,
+        &mut Pacing::default(),
+        &mut store,
+        ACCOUNT,
+        on_event,
+    )
+    .await;
+    assert!((MINUTE - SECOND..=MINUTE).contains(&pauses[0]), "{pauses:?}");
+    assert_eq!(opened[1], names(&["INBOX", "Archive", "Drafts", "INBOX"]));
 }
 
 #[tokio::test]

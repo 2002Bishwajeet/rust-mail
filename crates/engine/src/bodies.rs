@@ -278,8 +278,10 @@ pub async fn fetch_source(
     .await
 }
 
-/// Runs `fetch` on a stored copy of `message`, with its mailbox selected. A copy the server no
-/// longer has is removed from the store and the next one tried, until [`Error::Gone`].
+/// Runs `fetch` on a stored copy of `message`, with its mailbox selected. A copy the selected
+/// mailbox no longer has is removed from the store and the next one tried, until
+/// [`Error::Gone`]. A mailbox that cannot be selected, perhaps only for now (RFC 5530
+/// `[UNAVAILABLE]`, `[INUSE]`), keeps its copies: the next sync drops a deleted mailbox.
 async fn from_server<I: ImapSession, S: LocalStore, T>(
     imap: &mut I,
     store: &mut S,
@@ -291,10 +293,8 @@ async fn from_server<I: ImapSession, S: LocalStore, T>(
         .ok_or_else(|| Error::NotFound(format!("message {}", message.0)))?;
     loop {
         let (mailbox, stored, uid) = copy;
-        let fetched = match select(imap, &stored).await {
-            Ok(()) => fetch(imap, store, uid).await,
-            Err(error) => Err(error),
-        };
+        select(imap, &stored).await?;
+        let fetched = fetch(imap, store, uid).await;
         let Err(Error::NotFound(_)) = fetched else {
             return fetched;
         };
