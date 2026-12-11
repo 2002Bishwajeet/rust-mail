@@ -1,35 +1,41 @@
 # The five corpus newsletters in the reader (#12): laid out by Blitz, then as simplified text.
 # A demo account holds just the newsletters (#13). Remote content stays blocked: nothing here
-# touches the network.
+# touches the network. The simplified text is converted off the UI thread (#88), so each one
+# waits for it.
 seed 0
 wait-idle
 appearance light
 screenshot reader-01-original.png
 key v
+wait-idle
 screenshot reader-01-simplified.png
 key v
 key j
 wait-idle
 screenshot reader-29-original.png
 key v
+wait-idle
 screenshot reader-29-simplified.png
 key v
 key j
 wait-idle
 screenshot reader-30-original.png
 key v
+wait-idle
 screenshot reader-30-simplified.png
 key v
 key j
 wait-idle
 screenshot reader-31-original.png
 key v
+wait-idle
 screenshot reader-31-simplified.png
 key v
 key j
 wait-idle
 screenshot reader-32-original.png
 key v
+wait-idle
 screenshot reader-32-simplified.png
 key v
 wait-idle

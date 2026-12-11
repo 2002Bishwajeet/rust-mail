@@ -2,7 +2,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use crate::{
-    Error, FlagUpdate, Flags, Mailbox, MailboxRole, MessageStructure, MessageSummary, ModSeq, Result,
+    Error, FlagUpdate, Flags, Mailbox, MailboxRole, MessageStructure, MessageSummary, ModSeq, Query, Result,
     Section, StoreMode, SyncState, Uid, UidRange, UidValidity,
 };
 
@@ -42,6 +42,16 @@ pub trait ImapSession: Send {
     /// Envelopes and flags of the messages in `uids` that still exist, in UID order.
     fn fetch_summaries(&mut self, uids: UidRange)
     -> impl Future<Output = Result<Vec<MessageSummary>>> + Send;
+
+    /// Envelopes and flags of those of `uids` that still exist, in UID order.
+    fn fetch_summaries_of(
+        &mut self,
+        uids: &[Uid],
+    ) -> impl Future<Output = Result<Vec<MessageSummary>>> + Send;
+
+    /// UIDs of the messages that `query` matches, ascending (UID SEARCH, RFC 9051 §6.4.4). Give
+    /// it a [`Query::for_server`].
+    fn search(&mut self, query: &Query) -> impl Future<Output = Result<Vec<Uid>>> + Send;
 
     /// Flags of the messages in `uids` that still exist, in UID order.
     fn fetch_flags(&mut self, uids: UidRange) -> impl Future<Output = Result<Vec<FlagUpdate>>> + Send;

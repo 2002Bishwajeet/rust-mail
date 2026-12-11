@@ -7,8 +7,8 @@ use mail_parser::{MessageParser, MessagePart};
 
 use crate::{
     Address, BodyPart, Envelope, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxRole,
-    MessageStructure, MessageSummary, ModSeq, Result, Section, StoreMode, SyncState, Uid, UidRange,
-    UidValidity,
+    MessageStructure, MessageSummary, ModSeq, Query, Result, Searchable, Section, StoreMode, SyncState, Uid,
+    UidRange, UidValidity,
 };
 
 const DELIMITER: char = '/';
@@ -19,9 +19,11 @@ type Hook = Box<dyn FnOnce() + Send>;
 /// CONDSTORE, QRESYNC and IDLE until told otherwise.
 ///
 /// Envelopes are parsed from the appended bytes, From/To/Cc/Subject/Message-ID/
-/// In-Reply-To/References only, with `date` left `None`. `idle` never waits, so `wake` goes
-/// unused: it reports `Changed` if the selected mailbox changed since the last `select` or
-/// `idle`, else `TimedOut`. BODYSTRUCTURE and sections come from parsing the appended bytes.
+/// In-Reply-To/References only, with `date` left `None`. `search` runs [`Query::matches`] on the
+/// first From and To address, the subject, the text after the headers and the flags. `idle`
+/// never waits, so `wake` goes unused: it reports `Changed` if the selected mailbox changed since
+/// the last `select` or `idle`, else `TimedOut`. BODYSTRUCTURE and sections come from parsing the
+/// appended bytes.
 #[derive(Clone)]
 pub struct FakeServer {
     state: Arc<Mutex<State>>,
@@ -444,6 +446,36 @@ impl ImapSession for FakeSession {
         })
     }
 
+    async fn fetch_summaries_of(&mut self, uids: &[Uid]) -> Result<Vec<MessageSummary>> {
+        self.server.injected_failure("fetch_summaries_of")?;
+        let condstore = self.server.lock().condstore;
+        self.with_selected(|mailbox| {
+            mailbox
+                .messages
+                .iter()
+                .filter(|m| uids.contains(&uid_of(m.uid)))
+                .map(|m| MessageSummary {
+                    uid: uid_of(m.uid),
+                    flags: m.flags.clone(),
+                    envelope: parse_envelope(&m.raw),
+                    modseq: condstore.then(|| modseq_of(m.modseq)),
+                })
+                .collect()
+        })
+    }
+
+    async fn search(&mut self, query: &Query) -> Result<Vec<Uid>> {
+        self.server.injected_failure("search")?;
+        self.with_selected(|mailbox| {
+            mailbox
+                .messages
+                .iter()
+                .filter(|m| query.matches(&searchable(&m.raw, parse_envelope(&m.raw), &m.flags)))
+                .map(|m| uid_of(m.uid))
+                .collect()
+        })
+    }
+
     async fn fetch_flags(&mut self, uids: UidRange) -> Result<Vec<FlagUpdate>> {
         self.server.injected_failure("fetch_flags")?;
         self.server.lock().flags_fetched.push(uids);
@@ -622,6 +654,23 @@ fn parse_envelope(raw: &[u8]) -> Envelope {
         references: header("References")
             .map(|v| v.split_whitespace().map(bare_id).collect())
             .unwrap_or_default(),
+    }
+}
+
+fn searchable(raw: &[u8], envelope: Envelope, flags: &Flags) -> Searchable {
+    let first_email = |addresses: Vec<Address>| addresses.into_iter().next().map(|a| a.email);
+    Searchable {
+        from: first_email(envelope.from).unwrap_or_default(),
+        to: first_email(envelope.to).unwrap_or_default(),
+        subject: envelope.subject.unwrap_or_default(),
+        body: std::str::from_utf8(raw)
+            .ok()
+            .and_then(|text| text.split_once("\r\n\r\n"))
+            .map_or_else(String::new, |(_, body)| body.to_owned()),
+        unread: !flags.seen,
+        starred: flags.flagged,
+        has_attachment: false,
+        date: envelope.date,
     }
 }
 

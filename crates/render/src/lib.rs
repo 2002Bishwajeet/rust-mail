@@ -8,7 +8,6 @@ mod markdown;
 mod net;
 
 use std::any::Any;
-use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -39,6 +38,10 @@ const VIEWPORT_HEIGHT: f32 = 800.;
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Email is written for a white page; dark themes show it on white too.
 const PAPER: Color = Color::WHITE;
+/// Blitz recurses per element level. The sanitiser caps nesting, but at that cap a debug
+/// build overflows a 2 MiB thread stack, so pages lay out on their own thread. Untouched
+/// pages of the stack are never committed, so this costs address space, not memory.
+const RENDER_STACK_BYTES: usize = 64 << 20;
 /// Defaults for email on top of the browser's, from Aviary's `MAIL_UA_CSS`: the sanitiser drops
 /// `<body>` and its style, the reader pane has its own margin, and 600 px newsletters must fit
 /// a narrower pane. Blitz lays tables out as grids, where a cell's minimum width would be its
@@ -182,13 +185,21 @@ pub fn render(
     session: &Session,
 ) -> Result<Option<Page>, Error> {
     let fetches = AbortController::default();
-    let page = catch(|| render_page(html, width, scale, remote, session, &fetches.signal));
+    let page = on_render_thread(|| render_page(html, width, scale, remote, session, &fetches.signal));
     fetches.abort();
     page
 }
 
-fn catch<T>(f: impl FnOnce() -> T) -> Result<T, Error> {
-    std::panic::catch_unwind(AssertUnwindSafe(f)).map_err(|panic| Error(panic_message(panic.as_ref())))
+fn on_render_thread<T: Send>(f: impl FnOnce() -> T + Send) -> Result<T, Error> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("mail-render".into())
+            .stack_size(RENDER_STACK_BYTES)
+            .spawn_scoped(scope, f)
+            .map_err(|error| Error(error.to_string()))?
+            .join()
+            .map_err(|panic| Error(panic_message(panic.as_ref())))
+    })
 }
 
 fn render_page(
@@ -207,7 +218,10 @@ fn render_page(
             fetches.clone(),
         ))
     });
-    let mut doc = document(&html.html, width_px, scale, net.clone());
+    let mut doc = {
+        let _styles = net.as_deref().map(net::RemoteNet::styles);
+        document(&html.html, width_px, scale, net.clone())
+    };
     if let Some(net) = &net {
         let started = Instant::now();
         while (net.in_flight() > 0 || doc.has_pending_critical_resources())
@@ -215,8 +229,10 @@ fn render_page(
             && !session.cancelled()
         {
             std::thread::sleep(Duration::from_millis(10));
+            let _styles = net.styles();
             doc.resolve_at_time_origin();
         }
+        let _styles = net.styles();
         doc.resolve_at_time_origin();
     }
     if session.cancelled() {
@@ -383,6 +399,17 @@ mod tests {
         let band = &page.bands[(y / BAND_ROWS) as usize];
         let at = (((y % BAND_ROWS) * band.width + x) * 4) as usize;
         [band.rgba[at], band.rgba[at + 1], band.rgba[at + 2]]
+    }
+
+    #[test]
+    fn deeply_nested_sanitised_html_renders() {
+        let depth = 10_000;
+        let body = format!("{}deep{}", "<div>".repeat(depth), "</div>".repeat(depth));
+        let html = mail_mime::sanitize_html(&body, &[]);
+        let page = render(&html, 320., 1., Remote::Blocked, &Session::default())
+            .expect("renders")
+            .expect("not cancelled");
+        assert!(!page.bands.is_empty());
     }
 
     #[test]
@@ -628,6 +655,9 @@ mod tests {
 
     #[test]
     fn panics_become_errors() {
-        assert_eq!(catch::<()>(|| panic!("boom")), Err(Error("boom".to_owned())));
+        assert_eq!(
+            on_render_thread::<()>(|| panic!("boom")),
+            Err(Error("boom".to_owned()))
+        );
     }
 }

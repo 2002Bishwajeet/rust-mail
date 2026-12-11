@@ -7,6 +7,7 @@ mod listing;
 mod local;
 mod messages;
 mod outbox;
+mod search;
 mod thread;
 
 use std::fs::File;
@@ -21,6 +22,7 @@ pub use key::TestKey;
 pub use key::{Key, KeySource, KeyringKey};
 pub use listing::ThreadRow;
 pub use messages::StoredMessage;
+pub use search::{Found, Order};
 
 /// Store errors. Messages are owned strings so the enum crosses FFI unchanged (ADR-0005).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -54,6 +56,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0004_body_fetch.sql"),
     include_str!("../migrations/0005_draft_cancelled.sql"),
     include_str!("../migrations/0006_history_below.sql"),
+    include_str!("../migrations/0007_synced_at.sql"),
 ];
 
 /// One profile's database. Not `Sync`: give each thread its own `Store`.

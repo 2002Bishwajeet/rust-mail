@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use engine::{
     Address, Delivery, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxRole,
-    MessageStructure, MessageSummary, ModSeq, Outbox, Result, Section, StoreMode, SyncState, TlsMode, Uid,
-    UidRange, UidValidity, save_draft,
+    MessageStructure, MessageSummary, ModSeq, Outbox, Query, Result, Section, StoreMode, SyncState, TlsMode,
+    Uid, UidRange, UidValidity, save_draft,
 };
 use fixture::{ALICE, Account, BOB, HOST, SMTPS_PORT, Untagged};
 use mail_mime::{Draft, NewAttachment, ParsedMessage, build_message, parse};
@@ -141,6 +141,14 @@ impl ImapSession for Imap {
     }
 
     async fn fetch_summaries(&mut self, _uids: UidRange) -> Result<Vec<MessageSummary>> {
+        not_needed()
+    }
+
+    async fn fetch_summaries_of(&mut self, _uids: &[Uid]) -> Result<Vec<MessageSummary>> {
+        not_needed()
+    }
+
+    async fn search(&mut self, _query: &Query) -> Result<Vec<Uid>> {
         not_needed()
     }
 

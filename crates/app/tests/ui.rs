@@ -661,6 +661,84 @@ async fn a_search_selects_its_best_match_and_clearing_it_shows_that_thread_in_th
     );
 }
 
+fn row_count(cx: &mut TestAppContext, inbox: &Entity<Inbox>) -> usize {
+    cx.update(|cx| inbox.read(cx).row_count(cx))
+}
+
+fn type_text(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) {
+    cx.update_window(window, |_, window, cx| window.input(text, cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn any_word_notice_shown(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find("any-word-notice").is_some()
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+async fn a_search_applies_its_operators(cx: &mut TestAppContext) {
+    let Opened { window, inbox, .. } = &open_inbox(cx).await;
+    press(cx, *window, "/");
+    type_text(cx, *window, "from:ada");
+    let from_ada = row_count(cx, inbox);
+    type_text(cx, *window, " is:unread");
+    assert_eq!((from_ada, row_count(cx, inbox)), (2, 1));
+}
+
+#[gpui_kit::test]
+async fn a_search_no_message_fully_matches_lists_those_with_any_word_and_says_so(cx: &mut TestAppContext) {
+    let Opened { window, inbox, .. } = &open_inbox(cx).await;
+    press(cx, *window, "/");
+    type_text(cx, *window, "dentist");
+    let every_word = (row_count(cx, inbox), any_word_notice_shown(cx, *window));
+    type_text(cx, *window, " shipped");
+    let any_word = (row_count(cx, inbox), any_word_notice_shown(cx, *window));
+    assert_eq!((every_word, any_word), ((1, false), (4, true)));
+}
+
+#[gpui_kit::test]
+async fn the_button_under_a_search_that_finds_nothing_clears_it(cx: &mut TestAppContext) {
+    let Opened { window, inbox, .. } = &open_inbox(cx).await;
+    let everything = row_count(cx, inbox);
+    press(cx, *window, "/");
+    type_text(cx, *window, "quarterly zebra");
+    let found = row_count(cx, inbox);
+    cx.update_window(*window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("clear-search", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!((found, row_count(cx, inbox)), (0, everything));
+}
+
+#[gpui_kit::test]
+async fn enter_in_the_search_box_opens_the_first_result_and_marks_it_read(cx: &mut TestAppContext) {
+    let Opened { window, inbox, .. } = &open_inbox(cx).await;
+    let inbox_id = mailbox(cx, inbox, MailboxRole::Inbox);
+    let dentist = rows(cx, inbox, inbox_id)
+        .into_iter()
+        .find(|row| {
+            row.subject
+                .as_deref()
+                .is_some_and(|subject| subject.contains("dentist"))
+        })
+        .unwrap()
+        .message;
+    press(cx, *window, "/");
+    type_text(cx, *window, "dentist");
+    let before = seen(cx, inbox, dentist);
+    press(cx, *window, "enter");
+    assert_eq!(
+        (before, seen(cx, inbox, dentist), selected_row(cx, inbox)),
+        (false, true, Some(0))
+    );
+}
+
 #[gpui_kit::test]
 async fn a_problem_on_the_server_is_shown_as_a_notification(cx: &mut TestAppContext) {
     let opened = open_inbox(cx).await;

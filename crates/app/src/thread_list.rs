@@ -1,6 +1,7 @@
 //! The message list: the threads of one mailbox, or search results. A mailbox's rows load from
 //! the store a page at a time as the list draws them, so only a few pages are ever in memory.
 
+use std::rc::Rc;
 use std::time::SystemTime;
 
 use engine::{MailboxId, ThreadId};
@@ -18,7 +19,11 @@ const PAGE: usize = 50;
 /// A screen holds less than a page of rows, so this covers scrolling back and forth.
 const PAGES_KEPT: usize = 4;
 
+type ClearSearch = Rc<dyn Fn(&mut Window, &mut App)>;
+
 pub(crate) enum Rows {
+    /// No mailbox to show yet.
+    Nothing,
     /// The threads of a mailbox, newest first.
     Mailbox(MailboxId, Vec<ThreadId>),
     /// Search results, best first, one message each.
@@ -27,6 +32,7 @@ pub(crate) enum Rows {
 
 pub(crate) struct ThreadList {
     mail: Entity<Mail>,
+    clear_search: ClearSearch,
     rows: Rows,
     pages: Vec<(usize, Vec<Option<ThreadRow>>)>,
     zone: TimeZone,
@@ -34,10 +40,11 @@ pub(crate) struct ThreadList {
 }
 
 impl ThreadList {
-    pub(crate) fn new(mail: Entity<Mail>) -> Self {
+    pub(crate) fn new(mail: Entity<Mail>, clear_search: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         Self {
             mail,
-            rows: Rows::Found(Vec::new()),
+            clear_search: Rc::new(clear_search),
+            rows: Rows::Nothing,
             pages: Vec::new(),
             zone: TimeZone::system(),
             now: SystemTime::now(),
@@ -56,6 +63,7 @@ impl ThreadList {
 
     pub(crate) fn len(&self) -> usize {
         match &self.rows {
+            Rows::Nothing => 0,
             Rows::Mailbox(_, threads) => threads.len(),
             Rows::Found(rows) => rows.len(),
         }
@@ -63,6 +71,7 @@ impl ThreadList {
 
     pub(crate) fn row(&mut self, index: usize, cx: &App) -> Option<&ThreadRow> {
         let (mailbox, threads) = match &self.rows {
+            Rows::Nothing => return None,
             Rows::Found(rows) => return rows.get(index),
             Rows::Mailbox(mailbox, threads) => (*mailbox, threads),
         };
@@ -91,6 +100,7 @@ impl ThreadList {
     /// Where `row` is now: its thread in a mailbox, or its message among search results.
     pub(crate) fn index_of(&self, row: &ThreadRow) -> Option<usize> {
         match &self.rows {
+            Rows::Nothing => None,
             Rows::Mailbox(_, threads) => threads.iter().position(|thread| *thread == row.thread),
             Rows::Found(rows) => rows.iter().position(|found| found.message == row.message),
         }
@@ -147,12 +157,13 @@ impl ListDelegate for ThreadList {
     }
 
     fn render_empty(&mut self, _: &mut Window, _: &mut Context<ListState<Self>>) -> impl IntoElement {
-        let text = if self.searching() {
-            "No messages match."
-        } else {
-            "No messages here."
-        };
-        EmptyState::new(text)
+        if !self.searching() {
+            return EmptyState::new("No messages here.");
+        }
+        let clear_search = self.clear_search.clone();
+        EmptyState::new("No messages match.").action("clear-search", "Clear search", move |_, window, cx| {
+            clear_search(window, cx)
+        })
     }
 
     fn set_selected_index(&mut self, _: Option<IndexPath>, _: &mut Window, _: &mut Context<ListState<Self>>) {

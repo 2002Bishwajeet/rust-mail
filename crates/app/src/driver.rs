@@ -9,7 +9,7 @@
 //! open gallery        open the component gallery (or `open inbox`) and drive that window
 //! seed 10000          add a demo account: that many generated messages and five newsletters
 //! key j 10            press a key, optionally repeated before the next frame
-//! type alice          type text into the focused input
+//! type from:ada       type text into whatever has focus
 //! click add-account   click the element with that id
 //! hover archive       move the pointer over the element with that id
 //! wait 500            advance the clock 500 ms, so animations and timers run
@@ -469,6 +469,15 @@ mod tests {
     }
 
     #[test]
+    fn type_keeps_the_text_after_the_command() {
+        assert_eq!(
+            parse("type from:ada  invoice"),
+            Ok(Some(Command::Type("from:ada  invoice".into())))
+        );
+        assert!(parse("type").is_err());
+    }
+
+    #[test]
     fn hover_names_an_element() {
         assert_eq!(parse("hover archive"), Ok(Some(Command::Hover("archive".into()))));
         assert!(parse("hover").is_err());
@@ -481,15 +490,6 @@ mod tests {
             Ok(Some(Command::Click("alice@rust-mail.test/Archive".into())))
         );
         assert!(parse("click").is_err());
-    }
-
-    #[test]
-    fn type_keeps_the_spaces_inside_the_text() {
-        assert_eq!(
-            parse("type Weekly Digest"),
-            Ok(Some(Command::Type("Weekly Digest".into())))
-        );
-        assert!(parse("type").is_err());
     }
 
     #[test]

@@ -259,7 +259,7 @@ async fn list_mailboxes_shows_each_account_and_role() {
     let listed: Value = serde_json::from_str(text(&result)).unwrap();
     assert_eq!(
         listed["accounts"][0]["mailboxes"][0],
-        json!({"mailbox": "INBOX", "role": "Inbox", "messages": null})
+        json!({"mailbox": "INBOX", "role": "Inbox", "messages": null, "synced_at": null})
     );
 }
 
@@ -288,6 +288,56 @@ async fn search_finds_messages_by_subject() {
         .collect();
     ids.sort();
     assert_eq!(ids, [1, 2]);
+}
+
+fn found_ids(result: &rmcp::model::CallToolResult) -> Vec<u64> {
+    unfenced(result)["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_u64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn search_understands_operators_and_negation() {
+    let setup = setup();
+    let client = connect(setup.server()).await;
+    let result = call(
+        &client,
+        "search",
+        json!({"query": "subject:quarterly -\"re quarterly\""}),
+    )
+    .await;
+    assert_eq!(found_ids(&result), [1]);
+}
+
+#[tokio::test]
+async fn search_without_a_query_lists_the_newest_mail() {
+    let setup = setup();
+    let client = connect(setup.server()).await;
+    let result = call(&client, "search", json!({"order": "newest"})).await;
+    assert_eq!(found_ids(&result), [3, 2, 1]);
+}
+
+#[tokio::test]
+async fn search_results_name_their_account() {
+    let setup = setup();
+    let client = connect(setup.server()).await;
+    let result = call(&client, "search", json!({"query": "secret"})).await;
+    assert_eq!(unfenced(&result)["messages"][0]["account"], json!(1));
+}
+
+#[tokio::test]
+async fn search_says_when_it_fell_back_to_any_word() {
+    let setup = setup();
+    let client = connect(setup.server()).await;
+    let result = call(&client, "search", json!({"query": "secret quarterly"})).await;
+    let found = unfenced(&result);
+    assert_eq!(
+        (found["matched_any_word"].clone(), found_ids(&result).len()),
+        (json!(true), 3)
+    );
 }
 
 #[tokio::test]

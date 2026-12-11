@@ -8,7 +8,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime};
 
-use common::{Fixture, key, open};
+use common::{Fixture, key, open, search};
 use engine::testing::{FakeServer, FakeSession};
 use engine::{
     AccountId, ByteBudget, Error, ImapSession, MailboxId, MessageId, SyncEvent, Uid, fetch_bodies,
@@ -206,9 +206,7 @@ async fn opened_large_message_still_lists_its_attachment() {
 async fn text_of_a_large_message_is_searchable() {
     let (server, mut store) = synced(&[report(1)]).await;
     fetch_all(&server, &mut store, SystemTime::now()).await;
-    let found: Vec<MessageId> = store
-        .search("pelican", 10)
-        .unwrap()
+    let found: Vec<MessageId> = search(&store, "has:attachment pelican", 10)
         .iter()
         .map(|m| m.id)
         .collect();

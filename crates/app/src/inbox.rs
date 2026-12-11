@@ -4,8 +4,8 @@
 use std::time::{Duration, SystemTime};
 
 use engine::{
-    AccountId, Action as MailAction, Flags, MailKey, MailboxId, MailboxRole, MessageId, Messages, StoreMode,
-    Uid, UidValidity,
+    AccountId, Action as MailAction, Flags, MailKey, MailboxId, MailboxRole, MessageId, Messages, Query,
+    StoreMode, Uid, UidValidity,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::actions::{Confirm, SelectDown, SelectUp};
@@ -15,11 +15,11 @@ use gpui_kit::component::sidebar::{Sidebar, SidebarGroup, SidebarMenu, SidebarMe
 use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window, actions, div,
-    prelude::FluentBuilder as _,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    actions, div, prelude::FluentBuilder as _,
 };
 use jiff::tz::TimeZone;
-use mail_store::{StoredMessage, ThreadRow};
+use mail_store::{Order, StoredMessage, ThreadRow};
 
 use crate::components::{MailboxRow, ToolbarButton};
 use crate::mail::{BodyState, Mail, MailEvent};
@@ -144,6 +144,8 @@ pub struct Inbox {
     mailboxes: Vec<MailboxEntry>,
     current: Option<MailboxId>,
     listing: Listing,
+    /// No message matched every word of the search, so it lists those with any of them.
+    any_word: bool,
     list: Entity<ListState<ThreadList>>,
     reader: Entity<Reader>,
     search: Entity<InputState>,
@@ -159,7 +161,11 @@ pub struct Inbox {
 
 impl Inbox {
     pub fn new(mail: Entity<Mail>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let list = cx.new(|cx| ListState::new(ThreadList::new(mail.clone()), window, cx));
+        let inbox = cx.weak_entity();
+        let clear_search = move |window: &mut Window, cx: &mut App| {
+            inbox.update(cx, |inbox, cx| inbox.clear_search(window, cx)).ok();
+        };
+        let list = cx.new(|cx| ListState::new(ThreadList::new(mail.clone(), clear_search), window, cx));
         let reader = cx.new(Reader::new);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search mail"));
         let subscriptions = vec![
@@ -174,6 +180,7 @@ impl Inbox {
             mailboxes: Vec::new(),
             current: None,
             listing: Listing::Nothing,
+            any_word: false,
             list,
             reader,
             search,
@@ -259,9 +266,10 @@ impl Inbox {
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.search.read(cx).value();
+        let text = self.search.read(cx).value();
+        let query = Query::parse(&text);
         let listing = match self.current {
-            _ if !query.trim().is_empty() => Listing::Search(query.trim().to_owned()),
+            _ if !query.is_empty() => Listing::Search(text.trim().to_owned()),
             Some(mailbox) => Listing::Mailbox(mailbox),
             None => Listing::Nothing,
         };
@@ -271,14 +279,19 @@ impl Inbox {
         };
         crate::desktop::set_viewing(viewing, cx);
         let store = self.mail.read(cx).store();
+        let mut any_word = false;
         let rows = match listing {
             Listing::Search(_) => {
-                let found = store.search(&query, SEARCH_RESULTS).unwrap_or_default();
-                Rows::Found(found.into_iter().map(thread_list::found).collect())
+                let found = store
+                    .search(&query, Order::Relevance, SEARCH_RESULTS)
+                    .unwrap_or_default();
+                any_word = found.any_word;
+                Rows::Found(found.messages.into_iter().map(thread_list::found).collect())
             }
             Listing::Mailbox(mailbox) => Rows::Mailbox(mailbox, store.threads(mailbox).unwrap_or_default()),
-            Listing::Nothing => Rows::Found(Vec::new()),
+            Listing::Nothing => Rows::Nothing,
         };
+        self.any_word = any_word;
         let unchanged = self.listing == listing;
         let new_search = !unchanged && matches!(listing, Listing::Search(_));
         self.listing = listing;
@@ -531,7 +544,7 @@ impl Inbox {
     ) {
         match event {
             InputEvent::Change => self.refresh(window, cx),
-            InputEvent::PressEnter { .. } => self.list.update(cx, |list, cx| list.focus(window, cx)),
+            InputEvent::PressEnter { .. } => self.open_first_result(window, cx),
             InputEvent::Focus | InputEvent::Blur => {}
         }
     }
@@ -556,7 +569,21 @@ impl Inbox {
         }
     }
 
-    fn clear_search(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_first_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list.update(cx, |list, cx| {
+            list.focus(window, cx);
+            if list.delegate().len() > 0 {
+                list.set_selected_index(Some(IndexPath::new(0)), window, cx);
+                list.scroll_to_selected_item(window, cx);
+            }
+        });
+        if self.selected_row(cx).is_some() {
+            self.show_selected(cx);
+            self.mark_shown_read(window, cx);
+        }
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.refresh(window, cx);
@@ -868,12 +895,29 @@ impl Inbox {
                             ),
                     )
                     .child(
-                        div().on_action(cx.listener(Self::clear_search)).child(
-                            Input::new(&self.search)
-                                .prefix(Icon::new(IconName::Search).small())
-                                .cleanable(true),
-                        ),
-                    ),
+                        div()
+                            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                                this.clear_search(window, cx);
+                            }))
+                            .child(
+                                Input::new(&self.search)
+                                    .prefix(Icon::new(IconName::Search).small())
+                                    .cleanable(true)
+                                    .aria_label("Search mail"),
+                            ),
+                    )
+                    .when(searching && self.any_word, |header| {
+                        header.child(
+                            div()
+                                .id("any-word-notice")
+                                .text_role(TextRole::Chrome)
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    "No message has all of these words. Showing messages with any of them.",
+                                )
+                                .test_support(),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -885,7 +929,7 @@ impl Inbox {
                     }))
                     .flex_1()
                     .min_h_0()
-                    .child(List::new(&self.list).size_full()),
+                    .child(List::new(&self.list).scrollbar_visible(rows > 0).size_full()),
             )
     }
 
@@ -1146,6 +1190,36 @@ mod tests {
                 None
             )
         );
+    }
+
+    #[gpui_kit::test]
+    async fn an_account_with_no_mailboxes_stored_yet_is_not_shown_as_a_search(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::scratch(directory.path());
+        let mut store = mail_store::Store::open(&profile.database, &profile.key).unwrap();
+        let account = crate::demo::seed(&mut store, 0).unwrap();
+        for (mailbox, _) in store.mailboxes(account).unwrap() {
+            store.remove_mailbox(mailbox).unwrap();
+        }
+        drop(store);
+        let mail = cx.update(|cx| Mail::open(profile, cx)).unwrap();
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Inbox::new(mail, window, cx))
+            })
+        });
+        let (_, view) = opening.await.expect("open the inbox window");
+        cx.run_until_parked();
+        let shown = cx.update(|cx| {
+            let inbox = view.read(cx);
+            let list = inbox.list.read(cx).delegate();
+            (inbox.setup.is_some(), list.searching(), list.len())
+        });
+        assert_eq!(shown, (false, false, 0));
     }
 
     fn entry(name: &str, role: Option<MailboxRole>) -> MailboxEntry {
