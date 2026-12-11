@@ -17,8 +17,8 @@ pub struct Outgoing {
 /// Submits mail. Implementations sit behind this trait like [`ImapSession`].
 pub trait Transport: Send {
     /// `Network`: the server can't be reached now. `Deferred`: it turned this message away for
-    /// now. `Rejected`: it refused this message for good. Any other error, such as `Auth`, is
-    /// about the account rather than the message.
+    /// now. `Rejected`: it refused this message for good. Any other error, such as `Auth` or
+    /// `Busy`, is about the account rather than the message.
     fn send(&mut self, message: &Outgoing) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -96,9 +96,9 @@ impl Outbox {
         std::mem::take(&mut self.rejected)
     }
 
-    /// Sends `message` and appends it to Sent, or queues it when offline, deferred or behind
-    /// earlier queued mail. On an error, such as a refused login or a refused message, nothing
-    /// is queued.
+    /// Sends `message` and appends it to Sent, or queues it when offline, deferred, turned away
+    /// by a busy server or behind earlier queued mail. On an error, such as a refused login or a
+    /// refused message, nothing is queued.
     pub async fn send(
         &mut self,
         imap: &mut impl ImapSession,
@@ -115,9 +115,13 @@ impl Outbox {
             return Ok(Delivery::Queued);
         }
         let earlier_rejections = self.rejected.len();
-        if let Err(error) = self.flush(imap, smtp).await {
-            self.pending.pop_back();
-            return Err(error);
+        match self.flush(imap, smtp).await {
+            Err(Error::Busy { .. } | Error::TooManyConnections(_)) => return Ok(Delivery::Queued),
+            Err(error) => {
+                self.pending.pop_back();
+                return Err(error);
+            }
+            Ok(()) => {}
         }
         if let Some(i) = (earlier_rejections..self.rejected.len()).find(|&i| !self.rejected[i].sent) {
             return Err(self.rejected.remove(i).error);
@@ -133,7 +137,8 @@ impl Outbox {
     /// Sent. Stops sending when the server can't be reached. Once a Sent copy fails because the
     /// IMAP server can't be reached or is busy, it and the rest of the Sent copies stay queued
     /// for the next flush. Messages given up on go to [`Outbox::take_rejected`]. An error, such
-    /// as a refused login, stops the flush and leaves the rest queued.
+    /// as a refused login or a busy SMTP server, stops the flush and leaves the rest queued;
+    /// report it to the SMTP server's [`Pacing`](crate::Pacing).
     pub async fn flush(&mut self, imap: &mut impl ImapSession, smtp: &mut impl Transport) -> Result<()> {
         let mut sent_copies = if self.server_saves_sent {
             SentCopies::ServerSaves
@@ -615,6 +620,33 @@ mod tests {
         };
         let err = outbox.flush(&mut imap, &mut smtp).await.unwrap_err();
         assert_eq!((err, outbox.len(), outbox.take_rejected()), (busy, 2, vec![]));
+    }
+
+    #[tokio::test]
+    async fn sending_to_a_busy_smtp_server_queues_the_message() {
+        let busy = [
+            Error::TooManyConnections("421 4.7.0 Too many concurrent SMTP connections".into()),
+            Error::Busy {
+                reason: "421 4.7.0 Try again later, closing connection.".into(),
+                wait: None,
+            },
+        ];
+        for error in busy {
+            let server = server();
+            let mut smtp = FakeSmtp {
+                failing: Some(error.clone()),
+                ..FakeSmtp::default()
+            };
+            let mut outbox = Outbox::new(false);
+            let delivery = outbox
+                .send(&mut session(&server).await, &mut smtp, message("a"))
+                .await;
+            assert_eq!(
+                (delivery, outbox.len(), outbox.take_rejected()),
+                (Ok(Delivery::Queued), 1, vec![]),
+                "{error:?}"
+            );
+        }
     }
 
     #[tokio::test]

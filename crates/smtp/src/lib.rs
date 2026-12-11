@@ -109,29 +109,27 @@ fn envelope(message: &Outgoing) -> Result<Envelope> {
 
 /// RFC 5321 §4.2.1: 4yz replies are transient and 5yz permanent; 530, 534 and 535 refuse the
 /// login (RFC 4954 §6). 421 closes the connection (RFC 5321 §3.8) and 454 is a temporary
-/// login or TLS failure (RFC 4954 §6, RFC 3207 §4), so neither is about the message. A
-/// transient reply with an X.7 policy code (RFC 3463 §3.8), as in Gmail's
-/// `421 4.7.0 Try again later` or Postfix's `450 4.7.1 Error: too much mail from …`, means the
-/// server is throttling the account rather than failing.
+/// login or TLS failure (RFC 4954 §6, RFC 3207 §4), so neither is about the message: the
+/// server is busy when its words say so, or when a 421 carries an X.7 policy code (RFC 3463
+/// §3.8), as Gmail's `421 4.7.0 Try again later, closing connection` does, and else the
+/// connection failed. Any other transient reply, X.7 or not, turns away only this message, as
+/// greylisting's `450 4.7.1` does.
 fn engine_error(error: lettre::transport::smtp::Error) -> Error {
+    let reply = error.to_string();
     match error.status().map(u16::from) {
-        Some(530 | 534 | 535) => Error::Auth(error.to_string()),
-        _ if error.is_permanent() => Error::Rejected(error.to_string()),
-        status if error.is_transient() => {
-            let reply = error.to_string();
-            engine::server_busy(&reply).unwrap_or_else(|| match status {
-                _ if reply.contains(" 4.7.") => Error::Busy {
-                    reason: reply,
-                    wait: None,
-                },
-                Some(421 | 454) => Error::Network(reply),
-                _ => Error::Deferred(reply),
-            })
-        }
+        Some(530 | 534 | 535) => Error::Auth(reply),
+        _ if error.is_permanent() => Error::Rejected(reply),
+        Some(status @ (421 | 454)) => engine::server_busy(&reply).unwrap_or_else(|| {
+            match status == 421 && reply.contains(" 4.7.") {
+                true => Error::Busy { reason: reply, wait: None },
+                false => Error::Network(reply),
+            }
+        }),
+        _ if error.is_transient() => Error::Deferred(reply),
         _ if error.is_client() || error.is_response() || error.is_tls() || failed_tls(&error) => {
-            Error::Protocol(error.to_string())
+            Error::Protocol(reply)
         }
-        _ => Error::Network(error.to_string()),
+        _ => Error::Network(reply),
     }
 }
 
@@ -359,12 +357,30 @@ mod tests {
         for reply in [
             "421 4.7.0 Try again later, closing connection.",
             "454 4.7.0 Too many login attempts, please try again later.",
-            "450 4.7.1 Error: too much mail from 192.0.2.7",
         ] {
             let (port, _seen) = scripted(&[("MAIL", reply)]);
             let err = send_to(port, &outgoing(&draft(), &[])).await.unwrap_err();
             assert!(matches!(err, Error::Busy { wait: None, .. }), "{reply}: {err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_policy_refusal_of_one_message_defers_only_that_message() {
+        for (verb, reply) in [
+            ("RCPT", "450 4.7.1 <bob@example.org>: Recipient address rejected: Greylisted"),
+            ("MAIL", "450 4.7.1 Error: too much mail from 192.0.2.7"),
+        ] {
+            let (port, _seen) = scripted(&[(verb, reply)]);
+            let err = send_to(port, &outgoing(&draft(), &[])).await.unwrap_err();
+            assert!(matches!(err, Error::Deferred(_)), "{reply}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_unavailable_on_the_server_is_a_network_error() {
+        let (port, _seen) = scripted(&[("MAIL", "454 4.7.0 TLS not available due to local problem")]);
+        let err = send_to(port, &outgoing(&draft(), &[])).await.unwrap_err();
+        assert!(matches!(err, Error::Network(_)), "{err:?}");
     }
 
     #[tokio::test]

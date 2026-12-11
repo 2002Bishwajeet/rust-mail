@@ -143,9 +143,10 @@ fn spread(pause: Duration, at_most: f64) -> Duration {
 
 /// Reads a server's refusal as a request to come back later, when it is one: an RFC 5530
 /// `UNAVAILABLE`, `LIMIT` or `INUSE` code, an RFC 2449/3206 POP3 `IN-USE`, `LOGIN-DELAY` or
-/// `SYS/TEMP` code, a connection limit in words, Gmail's "exceeded command or bandwidth limits",
-/// or Exchange's "Suggested Backoff Time: N milliseconds". Protocol crates call it on a server's
-/// refusal or goodbye, and on a refused sign-in before deciding the password was wrong.
+/// `SYS/TEMP` code, a connection limit in words, Gmail's "exceeded command or bandwidth limits"
+/// or "too many login attempts", or Exchange's "Suggested Backoff Time: N milliseconds".
+/// Protocol crates call it on a server's refusal or goodbye, and on a refused sign-in before
+/// deciding the password was wrong.
 pub fn server_busy(reply: &str) -> Option<Error> {
     const CONNECTION_LIMITS: [&str; 5] = [
         "too many connections",
@@ -154,7 +155,7 @@ pub fn server_busy(reply: &str) -> Option<Error> {
         "maximum number of connections",
         "connection limit",
     ];
-    const TRY_LATER: [&str; 7] = [
+    const TRY_LATER: [&str; 8] = [
         "[unavailable]",
         "[limit]",
         "[inuse]",
@@ -162,6 +163,7 @@ pub fn server_busy(reply: &str) -> Option<Error> {
         "[login-delay]",
         "[sys/temp]",
         "exceeded command or bandwidth limits",
+        "too many login attempts",
     ];
     let lower = reply.to_ascii_lowercase();
     if CONNECTION_LIMITS.iter().any(|words| lower.contains(words)) {
@@ -499,12 +501,12 @@ mod tests {
 
     #[test]
     fn gmail_throttling_asks_to_come_back_later() {
-        let reply = "a1 NO [ALERT] Account exceeded command or bandwidth limits. (Failure)";
-        assert!(
-            matches!(server_busy(reply), Some(Error::Busy { wait: None, .. })),
-            "{:?}",
-            server_busy(reply)
-        );
+        let replies = [
+            "a1 NO [ALERT] Account exceeded command or bandwidth limits. (Failure)",
+            "454 4.7.0 Too many login attempts, please try again later.",
+        ];
+        let busy = replies.map(|reply| matches!(server_busy(reply), Some(Error::Busy { wait: None, .. })));
+        assert_eq!(busy, [true; 2]);
     }
 
     #[test]
