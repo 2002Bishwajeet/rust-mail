@@ -772,6 +772,26 @@ async fn deferred_action_waits_a_minute_before_its_retry() {
 }
 
 #[tokio::test]
+async fn deferred_action_waits_a_minute_from_when_it_was_turned_away() {
+    let server = server();
+    deliver(&server, "INBOX", [1]);
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    store.queue(ACCOUNT, &archive(&[1])).unwrap();
+    let draft_saved = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let saved = draft_saved.clone();
+    server.after_next("append", move || {
+        std::thread::sleep(Duration::from_millis(20));
+        *saved.lock().unwrap() = Some(std::time::SystemTime::now());
+    });
+    server.fail_next("move_messages", in_use());
+    let replayed = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    let turned_away = draft_saved.lock().unwrap().unwrap();
+    assert!(replayed.retry_at.unwrap() >= turned_away + MINUTE);
+}
+
+#[tokio::test]
 async fn deferred_action_is_made_once_its_retry_is_due() {
     let server = server();
     deliver(&server, "INBOX", [1]);

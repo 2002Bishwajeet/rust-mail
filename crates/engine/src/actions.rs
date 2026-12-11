@@ -193,7 +193,7 @@ async fn replay_into(
             Ok(saved) => saved,
             Err(error) if error.ends_session() => return Err(error),
             Err(Error::Deferred(_)) if deferrals + 1 < MAX_DEFERRALS => {
-                let retry_at = now + FIRST_RETRY.saturating_mul(1 << deferrals);
+                let retry_at = SystemTime::now() + FIRST_RETRY.saturating_mul(1 << deferrals);
                 done.retry_at = Some(retry_at);
                 return store.defer(id, deferrals + 1, retry_at);
             }
