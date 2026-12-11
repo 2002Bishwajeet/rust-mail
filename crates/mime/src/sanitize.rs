@@ -106,34 +106,27 @@ fn flatten_deep_nesting(html: &str) -> String {
 }
 
 /// Whether the HTML could parse to more than [`MAX_DEPTH`] nested elements. Conservative: it counts
-/// every start tag that can nest, self-closing syntax and stray end tags included, because HTML
-/// parsers honour neither. Void and implicitly closed elements are not counted.
+/// every `<` followed by a letter that names an element that can nest, whatever surrounds it
+/// (quotes, comments, self-closing syntax, stray end tags), because HTML parsers honour none of it.
+/// Void and implicitly closed elements are not counted.
 fn may_nest_too_deep(html: &str) -> bool {
-    let mut count = 0usize;
-    let mut rest = html;
-    while let Some(start) = rest.find('<') {
-        let tag_len = tag_len(&rest[start..]);
-        let tag = &rest[start + 1..start + tag_len];
-        rest = &rest[start + tag_len..];
-        if tag.starts_with(['/', '!', '?']) {
-            continue;
-        }
-        let name = tag
-            .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
-            .next()
-            .unwrap_or_default();
-        let flat = VOID_ELEMENTS
-            .iter()
-            .chain(IMPLICITLY_CLOSED)
-            .any(|flat| name.eq_ignore_ascii_case(flat));
-        if !flat {
-            count += 1;
-            if count > MAX_DEPTH {
-                return true;
-            }
-        }
-    }
-    false
+    let count = html
+        .split('<')
+        .skip(1)
+        .filter(|tag| tag.starts_with(|c: char| c.is_ascii_alphabetic()))
+        .filter(|tag| {
+            let name = tag
+                .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .next()
+                .unwrap_or_default();
+            !VOID_ELEMENTS
+                .iter()
+                .chain(IMPLICITLY_CLOSED)
+                .any(|flat| name.eq_ignore_ascii_case(flat))
+        })
+        .take(MAX_DEPTH + 1)
+        .count();
+    count > MAX_DEPTH
 }
 
 /// Bytes of the tag at the start of `html`, up to its `>` outside double-quoted attributes.
@@ -271,6 +264,14 @@ mod tests {
         for unit in ["<div/>", "<div></span>", "<div><br></span>"] {
             let body = format!("{}deep text", unit.repeat(10_000));
             assert!(html_to_text(&body).contains("deep text"), "{unit}");
+        }
+    }
+
+    #[test]
+    fn stray_quotes_do_not_hide_deep_nesting() {
+        for prefix in ["<!-- \" -->", "<div a=b\">", "<?pi \"?>"] {
+            let body = format!("{prefix}{}deep text", "<div>".repeat(10_000));
+            assert!(html_to_text(&body).contains("deep text"), "{prefix}");
         }
     }
 
