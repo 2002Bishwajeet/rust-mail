@@ -61,8 +61,9 @@ impl Action {
 pub struct Replay {
     /// Actions the server refused, dropped from the queue, each with its error.
     pub refused: Vec<(Action, Error)>,
-    /// The mailboxes moves put messages in. Until synced, they hold those messages without a
-    /// UID, so a body not yet stored can't be fetched.
+    /// The mailboxes moves put messages in. Until synced, e.g. with
+    /// [`sync_mailbox`](crate::sync_mailbox), they hold those messages without a UID, so a body
+    /// not yet stored can't be fetched.
     pub moved_to: Vec<String>,
     /// The error that stopped the replay, leaving the action it hit and the later ones queued.
     pub stopped: Option<Error>,
@@ -70,8 +71,10 @@ pub struct Replay {
 
 /// Makes the actions queued for `account` on the server, oldest first, dequeuing each once
 /// made. Stops at the first `Network` or `Auth` error, or store error. An action the server
-/// refuses is dropped and reported, and its mailbox is fully compared on the next sync, since
-/// the store already shows the action as made.
+/// refuses is dropped and reported. The store already shows the action as made, so its mailbox
+/// needs a full compare: with CONDSTORE any later sync makes one, without it only
+/// [`sync_account`](crate::sync_account) and the next pass of
+/// [`watch_inbox`](crate::watch_inbox) do.
 ///
 /// Two replays of one account at once would both make its oldest action, so only one task may
 /// call this. [`watch_inbox`](crate::watch_inbox) replays whenever it is woken: an app running

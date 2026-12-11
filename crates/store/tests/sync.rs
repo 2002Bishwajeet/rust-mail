@@ -1159,6 +1159,52 @@ async fn watcher_opens_every_mailbox_on_every_fifth_pass() {
 }
 
 #[tokio::test]
+async fn watcher_with_condstore_opens_on_later_sweeps_only_the_mailboxes_whose_status_changed() {
+    let server = server();
+    let mut store = open().store;
+    let opened = opened_per_pass(&server, &mut store, 6, drop).await;
+    assert_eq!(opened[5], names(&["INBOX"]));
+}
+
+#[tokio::test]
+async fn later_sweep_without_condstore_compares_the_flags_of_the_newest_1000_messages() {
+    let server = server();
+    server.without_condstore();
+    deliver(&server, "INBOX", 1..=1001);
+    let mut store = open().store;
+    opened_per_pass(&server, &mut store, 6, |pass| {
+        if pass == 5 {
+            flag_on_server(&server, "INBOX", &[1, 1001]);
+        }
+    })
+    .await;
+    assert_eq!(flagged_in_inbox(&store, &[1, 1001]), [false, true]);
+}
+
+#[tokio::test]
+async fn later_sweep_without_condstore_compares_every_flag_of_a_refused_actions_mailbox() {
+    let server = server();
+    server.without_condstore();
+    deliver(&server, "INBOX", 1..=1001);
+    let fixture = open();
+    let mut app = Store::open(&fixture.path, &key()).unwrap();
+    let mut store = fixture.store;
+    opened_per_pass(&server, &mut store, 6, |pass| {
+        if pass == 5 {
+            let flag = Action::Flag {
+                messages: inbox_messages(&[1]),
+                mode: StoreMode::Add,
+                flags: flagged(),
+            };
+            app.queue(ACCOUNT, &flag).unwrap();
+            server.fail_next("store_flags", refusal());
+        }
+    })
+    .await;
+    assert_eq!(flagged_in_inbox(&store, &[1]), [false]);
+}
+
+#[tokio::test]
 async fn watcher_without_condstore_leaves_an_unchanged_inbox_alone() {
     let server = server();
     server.without_condstore();

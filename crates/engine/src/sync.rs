@@ -117,6 +117,20 @@ pub async fn sync_account(
     account: AccountId,
     mut on_event: impl FnMut(SyncEvent),
 ) -> Result<()> {
+    sync_listed(imap, store, account, Compare::All, &[], &mut on_event).await
+}
+
+/// Syncs every listed mailbox as [`sync_account`] does, comparing as much as `compare` says,
+/// and those named in `refused` in full. Short of a full compare, a mailbox with CONDSTORE is
+/// opened only when its STATUS changed, as that reports flag changes too.
+async fn sync_listed(
+    imap: &mut impl ImapSession,
+    store: &mut impl LocalStore,
+    account: AccountId,
+    compare: Compare,
+    refused: &[String],
+    on_event: &mut impl FnMut(SyncEvent),
+) -> Result<()> {
     let mut listed = imap.list_mailboxes().await?;
     listed.sort_by_key(|m| m.role != Some(MailboxRole::Inbox));
     let stored = store.mailboxes(account)?;
@@ -134,8 +148,14 @@ pub async fn sync_account(
         let id = store.save_mailbox(account, &mailbox)?;
         let name = mailbox.name.clone();
         let mailbox = Mailbox { sync, ..mailbox };
-        let result = update(imap, store, account, id, mailbox, Compare::All, &mut on_event).await;
-        report_failure(result, name, &mut on_event)?;
+        let result = if compare == Compare::All || refused.contains(&name) {
+            update(imap, store, account, id, mailbox, Compare::All, on_event).await
+        } else if sync.is_some_and(|s| s.highest_modseq.is_some()) {
+            update_if_status_changed(imap, store, account, id, mailbox, on_event).await
+        } else {
+            update(imap, store, account, id, mailbox, compare, on_event).await
+        };
+        report_failure(result, name, on_event)?;
     }
     Ok(())
 }
@@ -326,10 +346,12 @@ pub async fn fetch_body(
 /// Queue an action, then wake the watcher, e.g. with a `tokio::sync::Notify` and
 /// `|| notify.notified()`.
 ///
-/// After each (re)connect and then on every 5th pass it syncs every mailbox as
-/// [`sync_account`] does. On the passes between, it opens only the mailboxes whose STATUS
-/// changed, plus those of actions the server refused, which it compares in full, and the
-/// Inbox, which it compares when IDLE reported a change, like [`sync_mailbox`].
+/// After each (re)connect it syncs every mailbox as [`sync_account`] does. On every 5th pass
+/// after that it opens every mailbox again, but compares flags as [`sync_mailbox`] does, and
+/// opens a mailbox with CONDSTORE only when its STATUS changed. On the passes between, it opens
+/// only the mailboxes whose STATUS changed, and the Inbox, which it compares when IDLE reported
+/// a change, like [`sync_mailbox`]. The mailboxes of actions the server refused are compared in
+/// full on the next pass.
 ///
 /// A failed connection is retried after a pause that doubles from 1 s to 5 min, and starts
 /// again from 1 s once IDLE or a poll has run. Returns only when the server refuses the login:
@@ -393,7 +415,8 @@ where
     loop {
         let refused = replay_reporting(imap, store, account, on_event).await?;
         let inbox = if pass.is_multiple_of(SWEEP_EVERY) {
-            sync_account(imap, store, account, &mut *on_event).await?;
+            let compare = if pass == 0 { Compare::All } else { Compare::Recent };
+            sync_listed(imap, store, account, compare, &refused, on_event).await?;
             Compare::IfChanged
         } else {
             sync_changed(imap, store, account, &refused, on_event).await?;
