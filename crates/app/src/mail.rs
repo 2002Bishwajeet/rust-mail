@@ -443,7 +443,7 @@ impl Mail {
                         SyncEvent::Progress { .. } => Status::Syncing,
                         SyncEvent::Watching => Status::UpToDate,
                         SyncEvent::Retrying { .. } => Status::Offline,
-                        SyncEvent::Refused { action, error } => {
+                        SyncEvent::Refused { action, error, .. } => {
                             cx.emit(MailEvent::Problem(refusal(&action, &error)));
                             continue;
                         }
