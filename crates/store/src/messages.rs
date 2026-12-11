@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use engine::{
     Account, AccountId, Action, Address, Envelope, FlagUpdate, Flags, Identities, Identity, Mailbox,
-    MailboxId, MailboxRole, MessageId, MessageSummary, ModSeq, SyncState, ThreadId, TlsMode, Uid,
+    MailboxId, MailboxRole, MessageId, MessageSummary, ModSeq, StoreMode, SyncState, ThreadId, TlsMode, Uid,
     UidValidity, WantedBody,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -223,18 +224,23 @@ impl Store {
     pub fn update_flags(&mut self, mailbox: MailboxId, updates: &[FlagUpdate]) -> Result<()> {
         let tx = self.write()?;
         let queued = queued_on(&tx, mailbox)?;
+        let mut changes: HashMap<Uid, Vec<(StoreMode, &Flags)>> = HashMap::new();
+        for action in &queued {
+            if let Action::Flag {
+                messages,
+                mode,
+                flags,
+            } = action
+            {
+                for &uid in &messages.uids {
+                    changes.entry(uid).or_default().push((*mode, flags));
+                }
+            }
+        }
         for update in updates {
             let mut flags = update.flags.clone();
-            for action in &queued {
-                if let Action::Flag {
-                    messages,
-                    mode,
-                    flags: change,
-                } = action
-                    && messages.uids.contains(&update.uid)
-                {
-                    flags.apply(*mode, change);
-                }
+            for &(mode, change) in changes.get(&update.uid).into_iter().flatten() {
+                flags.apply(mode, change);
             }
             set_flags(&tx, mailbox, update.uid, &flags, update.modseq)?;
         }
@@ -495,7 +501,8 @@ pub(crate) fn set_flags(
 ) -> Result<()> {
     tx.prepare_cached(
         "UPDATE mailbox_messages SET flags = ?3, keywords = ?4, modseq = coalesce(?5, modseq)
-         WHERE mailbox_id = ?1 AND uid = ?2",
+         WHERE mailbox_id = ?1 AND uid = ?2
+         AND (flags != ?3 OR keywords != ?4 OR modseq IS NOT coalesce(?5, modseq))",
     )?
     .execute(params![
         mailbox.0,
@@ -781,8 +788,7 @@ mod tests {
     use super::*;
     use crate::{KeySource, TestKey};
 
-    #[test]
-    fn bodies_are_stored_compressed() {
+    fn store_with_one_message() -> (TempDir, Store, MailboxId, MessageId) {
         let dir = TempDir::new().unwrap();
         let mut store = Store::open(&dir.path().join("mail.db"), &TestKey.key().unwrap()).unwrap();
         let identity = Identity {
@@ -814,6 +820,12 @@ mod tests {
             modseq: None,
         };
         let id = store.add_messages(inbox, &[summary]).unwrap()[0];
+        (dir, store, inbox, id)
+    }
+
+    #[test]
+    fn bodies_are_stored_compressed() {
+        let (_dir, mut store, _, id) = store_with_one_message();
         let raw = b"All work and no play makes Jack a dull boy.\r\n".repeat(100);
         store.set_body(id, &raw, "").unwrap();
         let stored: usize = store
@@ -825,5 +837,18 @@ mod tests {
             )
             .unwrap();
         assert!(stored < raw.len() / 10, "{stored} of {}", raw.len());
+    }
+
+    #[test]
+    fn unchanged_flags_are_not_written_again() {
+        let (_dir, mut store, inbox, _) = store_with_one_message();
+        let unchanged = FlagUpdate {
+            uid: Uid::new(1).unwrap(),
+            flags: Flags::default(),
+            modseq: None,
+        };
+        let before = store.conn.total_changes();
+        store.update_flags(inbox, &[unchanged]).unwrap();
+        assert_eq!(store.conn.total_changes(), before);
     }
 }

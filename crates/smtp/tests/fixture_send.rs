@@ -127,6 +127,10 @@ impl ImapSession for Imap {
         })
     }
 
+    async fn status(&mut self, _mailbox: &str) -> Result<SyncState> {
+        not_needed()
+    }
+
     async fn select_qresync(
         &mut self,
         _mailbox: &str,
