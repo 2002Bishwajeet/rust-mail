@@ -894,3 +894,28 @@ async fn a_reply_that_arrives_leaves_the_message_being_read_on_screen(cx: &mut T
         (Some(101), Some(102), true)
     );
 }
+
+#[gpui_kit::test]
+async fn moving_past_a_message_leaves_it_unread_and_the_one_stopped_on_is_marked_read(
+    cx: &mut TestAppContext,
+) {
+    let now = SystemTime::now();
+    let mut added = Vec::new();
+    let Opened { window, inbox, .. } = &open_with(cx, |store| {
+        added = seed_with(
+            store,
+            vec![
+                (100, envelope("One", now + Duration::from_secs(60))),
+                (101, envelope("Two", now + Duration::from_secs(120))),
+                (102, envelope("Three", now + Duration::from_secs(180))),
+            ],
+        );
+    })
+    .await;
+    press(cx, *window, "j");
+    press(cx, *window, "j");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    settle(cx, *window);
+    let read: Vec<_> = added.iter().map(|message| seen(cx, inbox, *message)).collect();
+    assert_eq!(read, [true, false, false]);
+}

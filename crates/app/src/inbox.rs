@@ -1,7 +1,7 @@
 //! The main window: accounts and their mailboxes, the message list with search, and the reader,
 //! all read from the local store and refreshed as the sync workers change it (SPEC §3.3–3.5).
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use engine::{
     AccountId, Action as MailAction, Flags, MailKey, MailboxId, MailboxRole, MessageId, Messages, StoreMode,
@@ -60,6 +60,7 @@ const PALETTE_KEY: &str = if cfg!(target_os = "macos") {
     "ctrl-k"
 };
 const SEARCH_RESULTS: usize = 200;
+const MARK_READ_AFTER: Duration = Duration::from_millis(500);
 
 /// Binds the message list's, the reader's and the window's keys.
 pub(crate) fn init(cx: &mut App) {
@@ -151,6 +152,7 @@ pub struct Inbox {
     /// The message of the selected thread the reader shows. It stays there when newer mail joins
     /// the thread, until the user opens another.
     opened: Option<MessageId>,
+    marking_read: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -178,6 +180,7 @@ impl Inbox {
             zone: TimeZone::system(),
             parsing: None,
             opened: None,
+            marking_read: None,
             _subscriptions: subscriptions,
         };
         inbox.reload(window, cx);
@@ -209,11 +212,12 @@ impl Inbox {
         self.list.read(cx).delegate().len()
     }
 
-    /// Whether nothing is loading: no sync or download under way, no account being checked, and
-    /// the shown message parsed and rendered.
+    /// Whether nothing is loading or about to change: no sync or download under way, no account
+    /// being checked, the shown message parsed and rendered, and not waiting to mark it read.
     pub fn settled(&self, cx: &App) -> bool {
         !self.mail.read(cx).busy()
             && self.parsing.is_none()
+            && self.marking_read.is_none()
             && !self.reader.read(cx).rendering()
             && !self.setup.as_ref().is_some_and(|setup| setup.read(cx).checking())
     }
@@ -504,7 +508,10 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) {
         match event {
-            ListEvent::Select(_) => self.show_selected(cx),
+            ListEvent::Select(_) => {
+                self.show_selected(cx);
+                self.mark_shown_read_soon(window, cx);
+            }
             ListEvent::Confirm(_) => {
                 self.show_selected(cx);
                 self.mark_shown_read(window, cx);
@@ -657,6 +664,7 @@ impl Inbox {
     }
 
     fn toggle_read(&mut self, _: &ToggleRead, window: &mut Window, cx: &mut Context<Self>) {
+        self.marking_read = None;
         self.set_flag(
             seen(),
             |row| {
@@ -671,7 +679,25 @@ impl Inbox {
         );
     }
 
+    fn mark_shown_read_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.reader.read(cx).key() else {
+            return;
+        };
+        let marking = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(MARK_READ_AFTER).await;
+            this.update_in(cx, |this, window, cx| {
+                this.marking_read = None;
+                if this.reader.read(cx).key() == Some(key) {
+                    this.mark_shown_read(window, cx);
+                }
+            })
+            .ok();
+        });
+        self.marking_read = Some(marking);
+    }
+
     fn mark_shown_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marking_read = None;
         let Some(key) = self.reader.read(cx).key() else {
             return;
         };
