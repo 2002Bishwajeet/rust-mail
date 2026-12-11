@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::{
     Address, Envelope, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxRole,
-    MessageSummary, ModSeq, Result, StoreMode, SyncState, Uid, UidRange, UidValidity,
+    MessageSummary, ModSeq, Query, Result, Searchable, StoreMode, SyncState, Uid, UidRange, UidValidity,
 };
 
 const DELIMITER: char = '/';
@@ -14,7 +14,9 @@ const DELIMITER: char = '/';
 /// CONDSTORE, QRESYNC and IDLE until told otherwise.
 ///
 /// Envelopes are parsed from the appended bytes, From/To/Cc/Subject/Message-ID/
-/// In-Reply-To/References only, with `date` left `None`. `idle` never waits, so `wake` goes
+/// In-Reply-To/References only, with `date` left `None`. `search` runs [`Query::matches`] on the
+/// first From and To address, the subject, the text after the headers and the flags. `idle`
+/// never waits, so `wake` goes
 /// unused: it reports `Changed` if the selected mailbox changed since the last `select` or
 /// `idle`, else `TimedOut`.
 #[derive(Clone)]
@@ -351,6 +353,36 @@ impl ImapSession for FakeSession {
         })
     }
 
+    async fn fetch_summaries_of(&mut self, uids: &[Uid]) -> Result<Vec<MessageSummary>> {
+        self.server.injected_failure("fetch_summaries_of")?;
+        let condstore = self.server.lock().condstore;
+        self.with_selected(|mailbox| {
+            mailbox
+                .messages
+                .iter()
+                .filter(|m| uids.contains(&uid_of(m.uid)))
+                .map(|m| MessageSummary {
+                    uid: uid_of(m.uid),
+                    flags: m.flags.clone(),
+                    envelope: parse_envelope(&m.raw),
+                    modseq: condstore.then(|| modseq_of(m.modseq)),
+                })
+                .collect()
+        })
+    }
+
+    async fn search(&mut self, query: &Query) -> Result<Vec<Uid>> {
+        self.server.injected_failure("search")?;
+        self.with_selected(|mailbox| {
+            mailbox
+                .messages
+                .iter()
+                .filter(|m| query.matches(&searchable(&m.raw, &parse_envelope(&m.raw), &m.flags)))
+                .map(|m| uid_of(m.uid))
+                .collect()
+        })
+    }
+
     async fn fetch_flags(&mut self, uids: UidRange) -> Result<Vec<FlagUpdate>> {
         self.server.injected_failure("fetch_flags")?;
         self.flag_updates(|m| uids.contains(uid_of(m.uid)))
@@ -486,6 +518,22 @@ fn parse_envelope(raw: &[u8]) -> Envelope {
         references: header("References")
             .map(|v| v.split_whitespace().map(bare_id).collect())
             .unwrap_or_default(),
+    }
+}
+
+fn searchable<'a>(raw: &'a [u8], envelope: &'a Envelope, flags: &Flags) -> Searchable<'a> {
+    Searchable {
+        from: envelope.from.first().map_or("", |a| a.email.as_str()),
+        to: envelope.to.first().map_or("", |a| a.email.as_str()),
+        subject: envelope.subject.as_deref().unwrap_or(""),
+        body: std::str::from_utf8(raw)
+            .ok()
+            .and_then(|text| text.split_once("\r\n\r\n"))
+            .map_or("", |(_, body)| body),
+        unread: !flags.seen,
+        starred: flags.flagged,
+        has_attachment: false,
+        date: envelope.date,
     }
 }
 

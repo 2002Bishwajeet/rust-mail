@@ -1,23 +1,49 @@
 mod common;
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{Fixture, address, mailbox, message, open};
-use engine::{AccountId, MessageId, MessageSummary};
+use common::{Fixture, address, mailbox, message, open, search};
+use engine::{AccountId, Day, Flags, MessageId, MessageSummary, Query, ServerHit};
+use mail_store::{Found, Order};
 
 fn add(fixture: &mut Fixture, messages: &[MessageSummary]) -> Vec<MessageId> {
     fixture.store.add_messages(fixture.inbox, messages).unwrap()
 }
 
 fn found(fixture: &Fixture, query: &str) -> Vec<MessageId> {
-    fixture
-        .store
-        .search(query, 50)
-        .unwrap()
-        .into_iter()
-        .map(|m| m.id)
-        .collect()
+    id_list(&search(&fixture.store, query, 50))
 }
+
+fn id_list(messages: &[mail_store::StoredMessage]) -> Vec<MessageId> {
+    messages.iter().map(|m| m.id).collect()
+}
+
+fn find(fixture: &Fixture, query: &str, order: Order) -> Found {
+    fixture.store.search(&Query::parse(query), order, 50).unwrap()
+}
+
+fn on(year: i16, month: i8, day: i8) -> SystemTime {
+    let seconds = Day::new(year, month, day).unwrap().unix_seconds();
+    UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).unwrap() + 12 * 3600)
+}
+
+fn dated(uid: u32, subject: &str, date: SystemTime) -> MessageSummary {
+    let mut m = message(uid, subject);
+    m.envelope.date = Some(date);
+    m
+}
+
+fn with_flags(uid: u32, subject: &str, flags: Flags) -> MessageSummary {
+    MessageSummary {
+        flags,
+        ..message(uid, subject)
+    }
+}
+
+const ATTACHED: &[u8] = b"From: bob@example.com\r\nSubject: Report\r\nMIME-Version: 1.0\r\n\
+    Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n\
+    Figures attached.\r\n--b\r\nContent-Type: application/pdf\r\n\
+    Content-Disposition: attachment; filename=q3.pdf\r\n\r\nPDF\r\n--b--\r\n";
 
 #[test]
 fn finds_by_subject() {
@@ -87,8 +113,11 @@ fn single_letter_matches_only_a_whole_word() {
 #[test]
 fn every_word_must_match() {
     let mut fixture = open();
-    add(&mut fixture, &[message(1, "Quarterly results")]);
-    assert_eq!(found(&fixture, "quarterly lunch"), []);
+    let ids = add(
+        &mut fixture,
+        &[message(1, "Quarterly results"), message(2, "Quarterly lunch")],
+    );
+    assert_eq!(found(&fixture, "quarterly lunch"), [ids[1]]);
 }
 
 #[test]
@@ -128,10 +157,293 @@ fn fts_syntax_in_the_query_is_plain_text() {
 }
 
 #[test]
-fn blank_query_finds_nothing() {
+fn blank_query_lists_the_newest_mail() {
     let mut fixture = open();
-    add(&mut fixture, &[message(1, "Hi")]);
-    assert_eq!(found(&fixture, "  - "), []);
+    let ids = add(
+        &mut fixture,
+        &[dated(1, "Old", on(2026, 1, 1)), dated(2, "New", on(2026, 2, 1))],
+    );
+    assert_eq!(found(&fixture, "  - "), [ids[1], ids[0]]);
+}
+
+#[test]
+fn from_matches_only_the_sender() {
+    let mut fixture = open();
+    let mut from_carol = message(2, "Hi bob");
+    from_carol.envelope.from[0].email = "carol@corp.example".into();
+    let ids = add(&mut fixture, &[message(1, "Hi carol"), from_carol]);
+    assert_eq!(found(&fixture, "from:carol"), [ids[1]]);
+}
+
+#[test]
+fn to_matches_to_and_cc_recipients() {
+    let mut fixture = open();
+    let mut copied = message(2, "Hi");
+    copied.envelope.cc = vec![address("erin@example.org")];
+    let mut sent = message(3, "Hi");
+    sent.envelope.to = vec![address("erin@example.org")];
+    let mut from_erin = message(4, "Hi");
+    from_erin.envelope.from = vec![address("erin@example.org")];
+    let ids = add(&mut fixture, &[message(1, "Hi"), copied, sent, from_erin]);
+    let mut hits = found(&fixture, "to:erin");
+    hits.sort();
+    assert_eq!(hits, [ids[1], ids[2]]);
+}
+
+#[test]
+fn subject_matches_a_phrase_in_the_subject_only() {
+    let mut fixture = open();
+    let ids = add(
+        &mut fixture,
+        &[
+            message(1, "Notes on the budget review"),
+            message(2, "Review the budget"),
+        ],
+    );
+    fixture
+        .store
+        .set_body(ids[1], b"raw", "the budget review is Friday")
+        .unwrap();
+    assert_eq!(found(&fixture, "subject:\"budget review\""), [ids[0]]);
+}
+
+#[test]
+fn body_matches_the_body_only() {
+    let mut fixture = open();
+    let ids = add(&mut fixture, &[message(1, "Pelican"), message(2, "Hi")]);
+    fixture
+        .store
+        .set_body(ids[1], b"raw", "the pelican lands")
+        .unwrap();
+    assert_eq!(found(&fixture, "body:pelican"), [ids[1]]);
+}
+
+#[test]
+fn has_attachment_finds_messages_whose_body_lists_one() {
+    let mut fixture = open();
+    let ids = add(&mut fixture, &[message(1, "Report"), message(2, "Report")]);
+    fixture.store.save_body(ids[0], ATTACHED).unwrap();
+    fixture
+        .store
+        .save_body(ids[1], b"Subject: Report\r\n\r\nNo figures.\r\n")
+        .unwrap();
+    assert_eq!(found(&fixture, "has:attachment report"), [ids[0]]);
+}
+
+#[test]
+fn is_filters_by_read_and_starred_state() {
+    let mut fixture = open();
+    let read = Flags {
+        seen: true,
+        ..Flags::default()
+    };
+    let starred = Flags {
+        flagged: true,
+        ..Flags::default()
+    };
+    let ids = add(
+        &mut fixture,
+        &[
+            with_flags(1, "Hi", Flags::default()),
+            with_flags(2, "Hi", read),
+            with_flags(3, "Hi", starred),
+        ],
+    );
+    let mut unread = found(&fixture, "is:unread");
+    unread.sort();
+    assert_eq!(
+        (
+            unread,
+            found(&fixture, "is:read hi"),
+            found(&fixture, "is:starred")
+        ),
+        (vec![ids[0], ids[2]], vec![ids[1]], vec![ids[2]])
+    );
+}
+
+#[test]
+fn before_and_after_bound_the_date() {
+    let mut fixture = open();
+    let ids = add(
+        &mut fixture,
+        &[
+            dated(1, "Hi", on(2026, 3, 1)),
+            dated(2, "Hi", on(2026, 3, 15)),
+            dated(3, "Hi", on(2026, 4, 1)),
+            message(4, "Hi"),
+        ],
+    );
+    assert_eq!(found(&fixture, "after:2026-03-15 before:2026/4/1"), [ids[1]]);
+}
+
+#[test]
+fn or_matches_either_side() {
+    let mut fixture = open();
+    let ids = add(
+        &mut fixture,
+        &[message(1, "Invoice"), message(2, "Receipt"), message(3, "Lunch")],
+    );
+    let mut hits = found(&fixture, "invoice OR receipt");
+    hits.sort();
+    assert_eq!(hits, [ids[0], ids[1]]);
+}
+
+#[test]
+fn or_mixes_words_and_filters() {
+    let mut fixture = open();
+    let starred = Flags {
+        flagged: true,
+        ..Flags::default()
+    };
+    let ids = add(
+        &mut fixture,
+        &[
+            message(1, "Invoice"),
+            with_flags(2, "Lunch", starred),
+            message(3, "Lunch"),
+        ],
+    );
+    let mut hits = found(&fixture, "invoice OR is:starred");
+    hits.sort();
+    assert_eq!(hits, [ids[0], ids[1]]);
+}
+
+#[test]
+fn parentheses_group_alternatives() {
+    let mut fixture = open();
+    let ids = add(
+        &mut fixture,
+        &[
+            message(1, "March invoice"),
+            message(2, "March receipt"),
+            message(3, "April invoice"),
+        ],
+    );
+    let mut hits = found(&fixture, "march (invoice OR receipt)");
+    hits.sort();
+    assert_eq!(hits, [ids[0], ids[1]]);
+}
+
+#[test]
+fn minus_excludes_a_word() {
+    let mut fixture = open();
+    let ids = add(
+        &mut fixture,
+        &[message(1, "Invoice draft"), message(2, "Invoice final")],
+    );
+    assert_eq!(found(&fixture, "invoice -draft"), [ids[1]]);
+}
+
+#[test]
+fn minus_alone_excludes_from_everything() {
+    let mut fixture = open();
+    let ids = add(&mut fixture, &[message(1, "Spam offer"), message(2, "Lunch")]);
+    assert_eq!(found(&fixture, "-spam"), [ids[1]]);
+}
+
+#[test]
+fn minus_excludes_a_filter_or_a_group() {
+    let mut fixture = open();
+    let read = Flags {
+        seen: true,
+        ..Flags::default()
+    };
+    let ids = add(
+        &mut fixture,
+        &[
+            with_flags(1, "Invoice", read),
+            message(2, "Invoice"),
+            message(3, "Invoice receipt"),
+        ],
+    );
+    assert_eq!(found(&fixture, "invoice -is:read -(receipt OR lunch)"), [ids[1]]);
+}
+
+#[test]
+fn newest_order_sorts_by_date() {
+    let mut fixture = open();
+    let ids = add(
+        &mut fixture,
+        &[
+            dated(1, "Invoice invoice invoice", on(2026, 1, 1)),
+            dated(2, "Invoice and more words", on(2026, 2, 1)),
+        ],
+    );
+    let found = find(&fixture, "invoice", Order::Newest);
+    assert_eq!(id_list(&found.messages), [ids[1], ids[0]]);
+}
+
+#[test]
+fn no_message_with_every_word_falls_back_to_any_word_best_first() {
+    let mut fixture = open();
+    let mut messages = vec![
+        message(1, "Quarterly report"),
+        message(2, "Lunch with the team on Friday"),
+        message(3, "Quarterly results report"),
+    ];
+    messages.extend((4..=10).map(|uid| message(uid, "Notes")));
+    let ids = add(&mut fixture, &messages);
+    let found = find(&fixture, "quarterly results lunch", Order::Relevance);
+    assert_eq!(
+        (found.any_word, id_list(&found.messages)[0], found.messages.len()),
+        (true, ids[2], 3)
+    );
+}
+
+#[test]
+fn any_word_fallback_keeps_the_operators() {
+    let mut fixture = open();
+    let mut from_carol = message(2, "Quarterly");
+    from_carol.envelope.from[0].email = "carol@example.com".into();
+    let ids = add(&mut fixture, &[message(1, "Quarterly"), from_carol]);
+    let found = find(&fixture, "from:carol quarterly lunch", Order::Relevance);
+    assert_eq!((found.any_word, id_list(&found.messages)), (true, vec![ids[1]]));
+}
+
+#[test]
+fn a_match_on_every_word_is_not_a_fallback() {
+    let mut fixture = open();
+    add(&mut fixture, &[message(1, "Quarterly lunch")]);
+    assert!(!find(&fixture, "quarterly lunch", Order::Relevance).any_word);
+}
+
+fn hit(mailbox: &str, uid: u32, subject: &str) -> ServerHit {
+    ServerHit {
+        account: AccountId(1),
+        mailbox: mailbox.into(),
+        summary: message(uid, subject),
+    }
+}
+
+#[test]
+fn widening_adds_what_only_the_server_found_after_the_local_results() {
+    let mut fixture = open();
+    let ids = add(
+        &mut fixture,
+        &[message(1, "Invoice"), message(2, "Lunch"), message(3, "Notes")],
+    );
+    let mut found = find(&fixture, "invoice", Order::Relevance);
+    let hits = vec![
+        hit("INBOX", 1, "Invoice"),
+        hit("INBOX", 2, "Lunch"),
+        hit("INBOX", 9, "Invoice from the server"),
+    ];
+    fixture.store.widen(&mut found, hits.clone()).unwrap();
+    fixture.store.widen(&mut found, hits).unwrap();
+    assert_eq!(
+        (id_list(&found.messages), found.server.len()),
+        (vec![ids[0], ids[1]], 1)
+    );
+}
+
+#[test]
+fn a_server_hit_in_an_unknown_mailbox_is_kept_as_it_came() {
+    let mut fixture = open();
+    add(&mut fixture, &[message(1, "Invoice")]);
+    let mut found = find(&fixture, "invoice", Order::Relevance);
+    let other = hit("Lists/rust", 1, "Invoice");
+    fixture.store.widen(&mut found, vec![other.clone()]).unwrap();
+    assert_eq!(found.server, [other]);
 }
 
 #[test]
@@ -162,7 +474,7 @@ fn limit_caps_the_results() {
     let mut fixture = open();
     let messages: Vec<_> = (1..=5).map(|uid| message(uid, "Invoice")).collect();
     add(&mut fixture, &messages);
-    assert_eq!(fixture.store.search("invoice", 3).unwrap().len(), 3);
+    assert_eq!(search(&fixture.store, "invoice", 3).len(), 3);
 }
 
 /// Deterministic xorshift so the corpus is the same on every run.
@@ -205,13 +517,17 @@ fn searches_ten_thousand_messages_in_under_50_ms() {
         "example",
         "w3",
         "wf",
+        "is:unread",
+        "-w1ord",
+        "from:sender42 (w2a OR w3) -is:starred",
+        "w10ord w20ord w30ord",
     ];
-    fixture.store.search(queries[0], 50).unwrap();
+    search(&fixture.store, queries[0], 50);
     let slowest = queries
         .iter()
         .map(|query| {
             let start = Instant::now();
-            let results = fixture.store.search(query, 50).unwrap();
+            let results = search(&fixture.store, query, 50);
             assert!(!results.is_empty(), "{query}");
             start.elapsed()
         })

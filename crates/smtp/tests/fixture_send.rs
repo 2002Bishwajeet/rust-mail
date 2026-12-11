@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use engine::{
     Address, Delivery, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxRole,
-    MessageSummary, ModSeq, Outbox, Result, StoreMode, SyncState, TlsMode, Uid, UidRange, UidValidity,
+    MessageSummary, ModSeq, Outbox, Query, Result, StoreMode, SyncState, TlsMode, Uid, UidRange, UidValidity,
     save_draft,
 };
 use fixture::{ALICE, Account, BOB, HOST, SMTPS_PORT, Untagged};
@@ -137,6 +137,14 @@ impl ImapSession for Imap {
     }
 
     async fn fetch_summaries(&mut self, _uids: UidRange) -> Result<Vec<MessageSummary>> {
+        not_needed()
+    }
+
+    async fn fetch_summaries_of(&mut self, _uids: &[Uid]) -> Result<Vec<MessageSummary>> {
+        not_needed()
+    }
+
+    async fn search(&mut self, _query: &Query) -> Result<Vec<Uid>> {
         not_needed()
     }
 

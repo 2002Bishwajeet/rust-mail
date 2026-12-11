@@ -9,6 +9,7 @@ publish.workspace = true
 testing = []
 
 [dependencies]
+jiff = { version = "1", default-features = false, features = ["std"] }
 thiserror = "2"
 
 [dev-dependencies]

@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use engine::{
-    Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MessageSummary, ModSeq, Result, StoreMode,
-    SyncState, Uid, UidRange, UidValidity,
+    Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MessageSummary, ModSeq, Query, Result,
+    StoreMode, SyncState, Uid, UidRange, UidValidity,
 };
 use io_imap::client::{ImapClientAsync, ImapClientError};
 use io_imap::codec::fragmentizer::Fragmentizer;
@@ -151,6 +151,46 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         updates.sort_by_key(|update| update.uid);
         Ok(updates)
     }
+
+    /// Summaries of the messages in `set` whose UID is `wanted`, in UID order: a server may
+    /// answer for more than was asked.
+    async fn summaries(
+        &mut self,
+        set: SequenceSet,
+        wanted: impl Fn(Uid) -> bool,
+    ) -> Result<Vec<MessageSummary>> {
+        let references = AString::try_from("REFERENCES").map_err(invalid)?;
+        let mut items = vec![
+            MessageDataItemName::Uid,
+            MessageDataItemName::Flags,
+            MessageDataItemName::Envelope,
+            MessageDataItemName::BodyExt {
+                section: Some(Section::HeaderFields(None, Vec1::from(references))),
+                partial: None,
+                peek: true,
+            },
+        ];
+        if self.condstore() {
+            items.push(MessageDataItemName::ModSeq);
+        }
+        let fetched = self.fetch(set, items, Vec::new()).await?;
+        let mut summaries: Vec<MessageSummary> = fetched
+            .iter()
+            .filter_map(|items| Fetched::new(items.as_ref()).summary())
+            .filter(|summary| wanted(summary.uid))
+            .collect();
+        summaries.sort_by_key(|summary| summary.uid);
+        Ok(summaries)
+    }
+
+    /// UIDs of the messages matching `key` in the selected mailbox, ascending.
+    async fn uid_search(&mut self, key: SearchKey<'static>) -> Result<Vec<Uid>> {
+        let opts = ImapMessageSearchOptions { uid: true };
+        let found = self.conn.search(Vec1::from(key), opts).await.map_err(error)?.data;
+        let mut uids: Vec<Uid> = found.into_iter().filter_map(|n| Uid::new(n.get())).collect();
+        uids.sort();
+        Ok(uids)
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
@@ -234,28 +274,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
     }
 
     async fn fetch_summaries(&mut self, uids: UidRange) -> Result<Vec<MessageSummary>> {
-        let references = AString::try_from("REFERENCES").map_err(invalid)?;
-        let mut items = vec![
-            MessageDataItemName::Uid,
-            MessageDataItemName::Flags,
-            MessageDataItemName::Envelope,
-            MessageDataItemName::BodyExt {
-                section: Some(Section::HeaderFields(None, Vec1::from(references))),
-                partial: None,
-                peek: true,
-            },
-        ];
-        if self.condstore() {
-            items.push(MessageDataItemName::ModSeq);
-        }
-        let fetched = self.fetch(convert::uid_range(uids), items, Vec::new()).await?;
-        let mut summaries: Vec<MessageSummary> = fetched
-            .iter()
-            .filter_map(|items| Fetched::new(items.as_ref()).summary())
-            .filter(|summary| uids.contains(summary.uid))
-            .collect();
-        summaries.sort_by_key(|summary| summary.uid);
-        Ok(summaries)
+        self.summaries(convert::uid_range(uids), |uid| uids.contains(uid))
+            .await
+    }
+
+    async fn fetch_summaries_of(&mut self, uids: &[Uid]) -> Result<Vec<MessageSummary>> {
+        let Some(set) = convert::uid_set(uids) else {
+            return Ok(Vec::new());
+        };
+        self.summaries(set, |uid| uids.contains(&uid)).await
+    }
+
+    async fn search(&mut self, query: &Query) -> Result<Vec<Uid>> {
+        self.uid_search(convert::search_key(query)?).await
     }
 
     async fn fetch_flags(&mut self, uids: UidRange) -> Result<Vec<FlagUpdate>> {
@@ -275,16 +306,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
     }
 
     async fn list_uids(&mut self) -> Result<Vec<Uid>> {
-        let opts = ImapMessageSearchOptions { uid: true };
-        let found = self
-            .conn
-            .search(Vec1::from(SearchKey::All), opts)
-            .await
-            .map_err(error)?
-            .data;
-        let mut uids: Vec<Uid> = found.into_iter().filter_map(|n| Uid::new(n.get())).collect();
-        uids.sort();
-        Ok(uids)
+        self.uid_search(SearchKey::All).await
     }
 
     async fn fetch_body_chunk(&mut self, uid: Uid, offset: u64, max_len: u32) -> Result<Vec<u8>> {

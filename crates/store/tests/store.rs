@@ -5,7 +5,7 @@ use std::sync::{Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use common::{account, address, mailbox, message, open, summary};
+use common::{account, address, mailbox, message, open, search, summary};
 use engine::{AccountId, Address, Flags, Identity, MessageId, ModSeq, SyncState, ThreadId, Uid, UidValidity};
 use mail_store::{Error, Key, KeySource, Store};
 use tempfile::TempDir;
@@ -117,7 +117,7 @@ fn new_uid_validity_drops_the_old_copies() {
         .store
         .add_messages(fixture.inbox, &[replacement.clone()])
         .unwrap()[0];
-    assert!(fixture.store.search("old", 10).unwrap().is_empty());
+    assert!(search(&fixture.store, "old", 10).is_empty());
     assert_eq!(
         summary(&fixture.store.message(new).unwrap().unwrap()),
         replacement
@@ -141,7 +141,7 @@ fn listing_a_mailbox_between_selects_keeps_its_uid_validity() {
     let mut replacement = message(5, "New");
     replacement.envelope.message_id = Some("new@example.com".into());
     fixture.store.add_messages(fixture.inbox, &[replacement]).unwrap();
-    assert!(fixture.store.search("old", 10).unwrap().is_empty());
+    assert!(search(&fixture.store, "old", 10).is_empty());
 }
 
 #[test]
@@ -378,7 +378,7 @@ fn two_stores_on_one_new_file_write_at_once() {
         }
     });
     let store = Store::open(&path, &common::key()).unwrap();
-    assert_eq!(store.search("shared", 100).unwrap().len(), 50);
+    assert_eq!(search(&store, "shared", 100).len(), 50);
 }
 
 /// Creates its key on first use with a gap between the check and the write, as the keyring does.

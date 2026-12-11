@@ -2525,6 +2525,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 name = "engine"
 version = "0.1.0"
 dependencies = [
+ "jiff 1.1.1",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -4898,6 +4899,7 @@ checksum = "65b27460c2c92b037f3f94c538ed9a3342f3fdf923606781629ccb35f82d042a"
 name = "imap"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "engine",
  "fixture",
  "io-imap",

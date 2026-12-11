@@ -6,7 +6,7 @@ mod common;
 use std::future::{pending, ready};
 use std::time::Duration;
 
-use common::{key, open};
+use common::{key, open, search};
 use engine::testing::{FakeServer, FakeSession};
 use engine::{
     AccountId, Action, Error, Flags, ImapSession, MailboxId, MailboxRole, MessageId, Messages, Replay,
@@ -419,7 +419,7 @@ async fn fetched_body_is_searchable() {
     fetch_body(&mut session(&server).await, &mut store, id)
         .await
         .unwrap();
-    let found: Vec<_> = store.search("body", 10).unwrap().iter().map(|m| m.id).collect();
+    let found: Vec<_> = search(&store, "body", 10).iter().map(|m| m.id).collect();
     assert_eq!(found, [id]);
 }
 
@@ -460,9 +460,7 @@ async fn queued_move_keeps_the_body_and_search_entry() {
     let server = server();
     let (mut store, id) = inbox_with_a_stored_body(&server).await;
     store.queue(ACCOUNT, &archive(&[1])).unwrap();
-    let found: Vec<_> = store
-        .search("body", 10)
-        .unwrap()
+    let found: Vec<_> = search(&store, "body", 10)
         .into_iter()
         .map(|m| (m.id, m.mailbox, m.uid))
         .collect();

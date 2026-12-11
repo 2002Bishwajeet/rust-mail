@@ -3,15 +3,17 @@ use std::ops::RangeInclusive;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use engine::{
-    Address, Envelope, Error, FlagUpdate, Flags, Mailbox, MailboxRole, MessageSummary, ModSeq, Result,
-    SyncState, Uid, UidRange, UidValidity,
+    Address, Day, Envelope, Error, FlagUpdate, Flags, Mailbox, MailboxRole, MessageSummary, ModSeq, Query,
+    Result, SyncState, Term, Uid, UidRange, UidValidity,
 };
 use io_imap::rfc3501::select::ImapMailboxSelectData;
-use io_imap::types::core::{Atom, NString, QuotedChar};
+use io_imap::types::core::{AString, Atom, NString, QuotedChar, Vec1};
+use io_imap::types::datetime::NaiveDate;
 use io_imap::types::envelope::{Address as ImapAddress, Envelope as ImapEnvelope};
 use io_imap::types::fetch::MessageDataItem;
 use io_imap::types::flag::{Flag, FlagFetch, FlagNameAttribute};
 use io_imap::types::mailbox::Mailbox as ImapMailbox;
+use io_imap::types::search::SearchKey;
 use io_imap::types::sequence::{SeqOrUid, Sequence, SequenceSet};
 use mail_parser::{DateTime, HeaderForm};
 
@@ -107,6 +109,47 @@ pub(crate) fn imap_flags(flags: &Flags) -> Result<Vec<Flag<'static>>> {
         out.push(Flag::Keyword(atom));
     }
     Ok(out)
+}
+
+/// The SEARCH key for `query`, every term as it is: give it a [`Query::for_server`], which leaves
+/// out `has:attachment`, a criterion IMAP lacks.
+pub(crate) fn search_key(query: &Query) -> Result<SearchKey<'static>> {
+    let keys = |parts: &[Query]| parts.iter().map(search_key).collect::<Result<Vec<_>>>();
+    Ok(match query {
+        Query::And(parts) => Vec1::try_from(keys(parts)?).map_or(SearchKey::All, SearchKey::And),
+        Query::Or(parts) => keys(parts)?
+            .into_iter()
+            .reduce(|a, b| SearchKey::Or(Box::new(a), Box::new(b)))
+            .unwrap_or_else(|| SearchKey::Not(Box::new(SearchKey::All))),
+        Query::Not(inner) => SearchKey::Not(Box::new(search_key(inner)?)),
+        Query::Term(term) => match term {
+            Term::Text(text) => SearchKey::Text(astring(text)?),
+            Term::From(text) => SearchKey::From(astring(text)?),
+            Term::To(text) => SearchKey::Or(
+                Box::new(SearchKey::To(astring(text)?)),
+                Box::new(SearchKey::Cc(astring(text)?)),
+            ),
+            Term::Subject(text) => SearchKey::Subject(astring(text)?),
+            Term::Body(text) => SearchKey::Body(astring(text)?),
+            Term::HasAttachment => SearchKey::All,
+            Term::Unread => SearchKey::Unseen,
+            Term::Read => SearchKey::Seen,
+            Term::Starred => SearchKey::Flagged,
+            Term::Before(day) => SearchKey::SentBefore(imap_date(*day)?),
+            Term::After(day) => SearchKey::SentSince(imap_date(*day)?),
+        },
+    })
+}
+
+fn astring(text: &str) -> Result<AString<'static>> {
+    AString::try_from(text.to_owned()).map_err(|e| Error::Protocol(format!("search for {text:?}: {e}")))
+}
+
+fn imap_date(day: Day) -> Result<NaiveDate> {
+    let (month, day_of_month) = (day.month().unsigned_abs(), day.day().unsigned_abs());
+    chrono::NaiveDate::from_ymd_opt(day.year().into(), month.into(), day_of_month.into())
+        .and_then(|date| NaiveDate::try_from(date).ok())
+        .ok_or_else(|| Error::Protocol(format!("{day:?} is not an IMAP date")))
 }
 
 pub(crate) fn uid_range(range: UidRange) -> SequenceSet {
@@ -280,6 +323,30 @@ mod tests {
 
     fn uid(n: u32) -> Uid {
         Uid::new(n).unwrap()
+    }
+
+    fn search_command(query: &str) -> String {
+        use io_imap::codec::CommandCodec;
+        use io_imap::codec::encode::Encoder;
+        use io_imap::types::command::{Command, CommandBody};
+
+        let key = search_key(&Query::parse(query).for_server()).unwrap();
+        let command = Command::new("A", CommandBody::search(None, Vec1::from(key), true)).unwrap();
+        String::from_utf8(CommandCodec::default().encode(&command).dump()).unwrap()
+    }
+
+    #[test]
+    fn search_sends_operators_or_groups_and_negation() {
+        assert_eq!(
+            search_command("from:ada (invoice OR receipt) -is:unread to:bob before:2026-03-15"),
+            "A UID SEARCH (FROM ada OR TEXT invoice TEXT receipt NOT UNSEEN OR TO bob CC bob \
+             SENTBEFORE \"16-Mar-2026\")\r\n"
+        );
+    }
+
+    #[test]
+    fn search_for_what_imap_cannot_express_is_all() {
+        assert_eq!(search_command("has:attachment"), "A UID SEARCH ALL\r\n");
     }
 
     const ENVELOPE: &str = r#"("Wed, 11 Nov 2026 17:00:00 +0000" "=?utf-8?q?Gr=C3=BC=C3=9Fe_aus_M=C3=BCnchen?=" (("=?utf-8?B?RGF2ZSBNw7xsbGVy?=" NIL "dave" "example.net")) NIL NIL (("Alice Example" NIL "alice" "rust-mail.test")("Team" NIL NIL NIL)("Carol" NIL "carol" "example.org")(NIL NIL NIL NIL)) (("Bob" NIL "bob" "rust-mail.test")) NIL "<31@corpus.rust-mail.test>" "<32@corpus.rust-mail.test>")"#;

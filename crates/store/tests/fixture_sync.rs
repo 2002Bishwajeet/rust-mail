@@ -9,8 +9,8 @@ use std::time::Duration;
 use common::{key, open};
 use engine::{
     AccountId, Action, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxId, MailboxRole,
-    MessageSummary, Messages, ModSeq, Result, StoreMode, SyncEvent, SyncState, Uid, UidRange, UidValidity,
-    fetch_body, sync_account, watch_inbox,
+    MessageSummary, Messages, ModSeq, Query, Result, StoreMode, SyncEvent, SyncState, Uid, UidRange,
+    UidValidity, fetch_body, sync_account, watch_inbox,
 };
 use fixture::{ALICE, Account, BOB};
 use imap::Session;
@@ -300,6 +300,18 @@ impl ImapSession for WithoutCondstore {
             summary.modseq = None;
         }
         Ok(summaries)
+    }
+
+    async fn fetch_summaries_of(&mut self, uids: &[Uid]) -> Result<Vec<MessageSummary>> {
+        let mut summaries = self.0.fetch_summaries_of(uids).await?;
+        for summary in &mut summaries {
+            summary.modseq = None;
+        }
+        Ok(summaries)
+    }
+
+    async fn search(&mut self, query: &Query) -> Result<Vec<Uid>> {
+        self.0.search(query).await
     }
 
     async fn fetch_flags(&mut self, uids: UidRange) -> Result<Vec<FlagUpdate>> {

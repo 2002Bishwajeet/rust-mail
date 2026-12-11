@@ -3,10 +3,10 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use engine::{Account, AccountId, Address, ImapSession, MailboxId, MessageId, save_draft};
+use engine::{Account, AccountId, Address, ImapSession, MailboxId, MessageId, Query, save_draft};
 use mail_mime::{Draft, ParsedMessage, Pgp, build_message, display_address, parse, references};
 use mail_pgp::SecretKeyStore;
-use mail_store::{Store, StoredMessage};
+use mail_store::{Order, Store, StoredMessage};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
@@ -81,11 +81,26 @@ fn store_failed(_: mail_store::Error) -> String {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SearchArgs {
-    /// Words to look for in the sender, recipients, subject and body. Each word matches words
-    /// that start with it.
+    /// Gmail-style search. Words and "quoted phrases" match words starting with them in the
+    /// sender, recipients, subject and body. Operators: from:, to: (To and Cc), subject:, body:,
+    /// has:attachment, is:unread, is:read, is:starred, before:YYYY-MM-DD, after:YYYY-MM-DD.
+    /// Every part must match; OR between parts makes either enough, parentheses group, and a
+    /// leading - excludes. Empty or left out: the newest messages.
+    #[serde(default)]
     query: String,
-    /// How many messages to return, best match first: 20 when left out, at most 50.
+    /// "relevance" (best match first, the default) or "newest" (newest first).
+    #[serde(default)]
+    order: SearchOrder,
+    /// How many messages to return: 20 when left out, at most 50.
     limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum SearchOrder {
+    #[default]
+    Relevance,
+    Newest,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -144,9 +159,18 @@ impl<C: Connect> MailServer<C> {
         let limit = args.limit.unwrap_or(SEARCH_DEFAULT).clamp(1, SEARCH_MAX);
         let store = self.store();
         let places = places(&store).map_err(store_failed)?;
-        let found = store.search(&args.query, limit).map_err(store_failed)?;
-        let messages: Vec<Value> = found.iter().map(|m| summary(m, &places)).collect();
-        Ok(fenced(&json!({ "messages": messages })))
+        let order = match args.order {
+            SearchOrder::Relevance => Order::Relevance,
+            SearchOrder::Newest => Order::Newest,
+        };
+        let found = store
+            .search(&Query::parse(&args.query), order, limit)
+            .map_err(store_failed)?;
+        let messages: Vec<Value> = found.messages.iter().map(|m| summary(m, &places)).collect();
+        Ok(fenced(&json!({
+            "messages": messages,
+            "matched_any_word": found.any_word,
+        })))
     }
 
     fn read_one(&self, id: u64) -> Reply {
@@ -330,7 +354,7 @@ impl<C: Connect> MailServer<C> {
     }
 
     #[tool(
-        description = "Messages in every account and mailbox matching every word of the query, best match first, 20 at a time (at most 50). Each has its id, thread, mailbox, sender, subject, date and unread state.",
+        description = "Messages in every account and mailbox matching a Gmail-style query (words, from:, to:, subject:, body:, has:attachment, is:unread, before:/after:, OR, parentheses, -word), best match or newest first, 20 at a time (at most 50); an empty query lists the newest. When no message has every word, those with any word are returned and matched_any_word is true. Each has its id, thread, account, mailbox, sender, subject, date and unread state.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search(&self, Parameters(args): Parameters<SearchArgs>) -> Reply {
@@ -480,6 +504,7 @@ fn summary(message: &StoredMessage, places: &Places) -> Value {
     json!({
         "id": message.id.0,
         "thread": message.thread.0,
+        "account": account_of(message, places).map(|account| account.0),
         "mailbox": mailbox_name(message, places),
         "date": date(envelope.date),
         "from": addresses(&envelope.from),
