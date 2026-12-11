@@ -310,6 +310,20 @@ async fn fetch_waits_for_its_bytes_in_the_shared_budget() {
     );
 }
 
+fn sendable<F: Future + Send>(future: F) -> F {
+    future
+}
+
+#[tokio::test]
+async fn background_fetch_can_run_on_a_task_of_its_own() {
+    let (server, mut store) = synced(&[small(1)]).await;
+    let budget = ByteBudget::new(BUDGET);
+    let mut imap = session(&server).await;
+    let fetch = fetch_bodies(&mut imap, &mut store, &budget, ACCOUNT, SystemTime::now(), |_| {});
+    sendable(fetch).await.unwrap();
+    assert!(body_of(&store, 1).is_some());
+}
+
 #[tokio::test]
 async fn renumbered_mailbox_is_left_for_the_next_sync() {
     let (server, mut store) = synced(&[small(1)]).await;
