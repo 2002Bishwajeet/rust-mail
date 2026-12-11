@@ -2526,6 +2526,7 @@ name = "engine"
 version = "0.1.0"
 dependencies = [
  "jiff 1.1.1",
+ "mail-parser",
  "thiserror 2.0.21",
  "tokio",
 ]

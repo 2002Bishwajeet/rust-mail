@@ -233,6 +233,18 @@ fn has_attachment_finds_messages_whose_body_lists_one() {
 }
 
 #[test]
+fn has_attachment_finds_a_message_stored_without_its_attachments() {
+    let mut fixture = open();
+    let ids = add(&mut fixture, &[message(1, "Report")]);
+    let readable = String::from_utf8_lossy(ATTACHED).replace("PDF\r\n", "");
+    fixture
+        .store
+        .save_text_parts(ids[0], readable.as_bytes())
+        .unwrap();
+    assert_eq!(found(&fixture, "has:attachment"), [ids[0]]);
+}
+
+#[test]
 fn is_filters_by_read_and_starred_state() {
     let mut fixture = open();
     let read = Flags {

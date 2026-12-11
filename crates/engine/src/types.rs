@@ -259,6 +259,53 @@ pub struct FlagUpdate {
     pub modseq: Option<ModSeq>,
 }
 
+/// One part of a message's MIME tree as BODYSTRUCTURE describes it (RFC 9051 §7.5.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyPart {
+    /// Lower-case MIME type, e.g. `text/plain` or `multipart/alternative`.
+    pub content_type: String,
+    /// Octets of the part's body in its transfer encoding; 0 for a multipart.
+    pub size: u64,
+    /// Whether the part is meant to be saved rather than shown: its disposition is `attachment`,
+    /// or it has a file name.
+    pub attachment: bool,
+    /// The parts of a multipart, numbered from 1 in IMAP sections; empty for any other part.
+    pub parts: Vec<BodyPart>,
+}
+
+/// The size and MIME structure of one message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageStructure {
+    pub uid: Uid,
+    /// RFC822.SIZE: octets of the whole raw message.
+    pub size: u64,
+    pub body: BodyPart,
+}
+
+/// Something to fetch of a message (RFC 9051 §6.4.5).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Section {
+    /// The whole raw message.
+    Full,
+    /// The message header, with the blank line that ends it.
+    Header,
+    /// The body of a message that isn't multipart.
+    Text,
+    /// The body of the part at this path, numbered from 1 as in `1.2`.
+    Part(Vec<u32>),
+    /// The MIME header of the part at this path.
+    Mime(Vec<u32>),
+}
+
+/// A message stored without its body, which a background fetch should download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WantedBody {
+    pub message: MessageId,
+    pub uid: Uid,
+    /// Background attempts that failed so far.
+    pub failures: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

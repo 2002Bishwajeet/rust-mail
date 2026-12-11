@@ -2,8 +2,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use crate::{
-    Error, FlagUpdate, Flags, Mailbox, MailboxRole, MessageSummary, ModSeq, Query, Result, StoreMode,
-    SyncState, Uid, UidRange, UidValidity,
+    Error, FlagUpdate, Flags, Mailbox, MailboxRole, MessageStructure, MessageSummary, ModSeq, Query, Result,
+    Section, StoreMode, SyncState, Uid, UidRange, UidValidity,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +22,11 @@ pub trait ImapSession: Send {
     fn list_mailboxes(&mut self) -> impl Future<Output = Result<Vec<Mailbox>>> + Send;
 
     fn select(&mut self, mailbox: &str) -> impl Future<Output = Result<SyncState>> + Send;
+
+    /// The state of `mailbox` without selecting it (STATUS, RFC 9051 §6.3.11), with
+    /// HIGHESTMODSEQ when the server has CONDSTORE. A mailbox that can't be selected is
+    /// `NotFound`.
+    fn status(&mut self, mailbox: &str) -> impl Future<Output = Result<SyncState>> + Send;
 
     /// SELECT that also reports the UID ranges expunged since `modseq` under `uid_validity`
     /// (QRESYNC, RFC 7162 §3.2.5). The ranges may span UIDs the caller never had, up to
@@ -69,6 +74,21 @@ pub trait ImapSession: Send {
         offset: u64,
         max_len: u32,
     ) -> impl Future<Output = Result<Vec<u8>>> + Send;
+
+    /// Size and BODYSTRUCTURE of the messages in `uids` that still exist, in one FETCH.
+    fn fetch_structures(
+        &mut self,
+        uids: &[Uid],
+    ) -> impl Future<Output = Result<Vec<MessageStructure>>> + Send;
+
+    /// `sections` of each message in `uids` that still exists, in one FETCH of
+    /// `BODY.PEEK[section]` items: per message its UID and the content of each section, in the
+    /// order of `sections`.
+    fn fetch_sections(
+        &mut self,
+        uids: &[Uid],
+        sections: &[Section],
+    ) -> impl Future<Output = Result<Vec<(Uid, Vec<Vec<u8>>)>>> + Send;
 
     /// UIDs that no longer exist are ignored, as IMAP does.
     fn store_flags(

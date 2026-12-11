@@ -11,21 +11,35 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, ThemeStyled as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render,
-    RenderImage, Role, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task,
-    TestSupportExt as _, Window, actions, canvas, div, img, prelude::FluentBuilder as _, px,
+    AnyElement, App, ClickEvent, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    KeyboardButton, ObjectFit, ParentElement as _, Pixels, Render, RenderImage, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task, TestSupportExt as _,
+    Window, actions, canvas, div, img, point, prelude::FluentBuilder as _, px,
 };
 use image::{Frame, RgbaImage};
 use mail_mime::SanitizedHtml;
-use mail_render::{Link, Remote};
+use mail_render::{FailedRemote, Link, Remote, Session};
 
 use crate::components::{EmptyState, ReaderHeader};
 use crate::messages::Message;
 use crate::theme::{self, StyledText as _, TextRole};
 
-actions!(reader, [ToggleRemoteContent, ToggleSimplified]);
+actions!(
+    reader,
+    [
+        ToggleRemoteContent,
+        RetryRemoteContent,
+        ToggleSimplified,
+        LineUp,
+        LineDown,
+        PageUp,
+        PageDown
+    ]
+);
+
+pub(crate) const KEY_CONTEXT: &str = "Reader";
 
 /// How an HTML body is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +70,7 @@ struct Page {
     bands: Vec<Band>,
     truncated: bool,
     links: Vec<Link>,
-    failed_remote: usize,
+    failed_remote: FailedRemote,
 }
 
 struct Band {
@@ -69,7 +83,7 @@ enum RemoteState {
     Blocked,
     Loading,
     Loaded,
-    Failed(usize),
+    Failed(FailedRemote),
 }
 
 /// The selected message: its header, the remote content bar and its body.
@@ -83,10 +97,15 @@ pub struct Reader {
     markdown: Option<SharedString>,
     render_in_flight: Option<Target>,
     _render: Option<Task<()>>,
+    session: Session,
+    focus_handle: FocusHandle,
+    scroll: ScrollHandle,
+    link_focus: Vec<FocusHandle>,
+    revealed_link: Option<usize>,
 }
 
 impl Reader {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             message: None,
             view: BodyView::Original,
@@ -97,6 +116,11 @@ impl Reader {
             markdown: None,
             render_in_flight: None,
             _render: None,
+            session: Session::default(),
+            focus_handle: cx.focus_handle().tab_stop(true),
+            scroll: ScrollHandle::new(),
+            link_focus: Vec::new(),
+            revealed_link: None,
         }
     }
 
@@ -107,9 +131,12 @@ impl Reader {
         }
         self.message = message;
         self.remote = Remote::Blocked;
+        self.restart_session();
         self.failure = None;
         self.markdown = None;
         self.drop_page(cx);
+        self.revealed_link = None;
+        self.scroll = ScrollHandle::new();
         self.update_body(cx);
     }
 
@@ -122,13 +149,26 @@ impl Reader {
             Remote::Blocked => Remote::Allowed,
             Remote::Allowed => Remote::Blocked,
         };
+        self.restart_session();
         self.update_body(cx);
     }
 
-    fn retry_remote_content(&mut self, cx: &mut Context<Self>) {
-        if self.remote_bar_shown() && self.remote == Remote::Allowed {
+    fn restart_session(&mut self) {
+        self.session.cancel();
+        self.session = Session::default();
+    }
+
+    /// Fetches the page's remote content again, after some of it failed to load.
+    pub fn retry_remote_content(&mut self, cx: &mut Context<Self>) {
+        if self.remote_bar_shown() && self.can_retry() {
+            self.restart_session();
             self.update_body_with(true, cx);
         }
+    }
+
+    /// Some remote content failed for a reason other than the message's limits.
+    fn can_retry(&self) -> bool {
+        matches!(self.remote_content_state(), RemoteState::Failed(failed) if failed.over_limit < failed.total())
     }
 
     fn remote_bar_shown(&self) -> bool {
@@ -149,10 +189,12 @@ impl Reader {
         match (self.remote, loaded) {
             (Remote::Blocked, _) => RemoteState::Blocked,
             (Remote::Allowed, None) => RemoteState::Loading,
-            (Remote::Allowed, Some(page)) if page.failed_remote > 0 && self.render_in_flight.is_some() => {
+            (Remote::Allowed, Some(page))
+                if page.failed_remote.total() > 0 && self.render_in_flight.is_some() =>
+            {
                 RemoteState::Loading
             }
-            (Remote::Allowed, Some(page)) if page.failed_remote > 0 => {
+            (Remote::Allowed, Some(page)) if page.failed_remote.total() > 0 => {
                 RemoteState::Failed(page.failed_remote)
             }
             (Remote::Allowed, Some(_)) => RemoteState::Loaded,
@@ -229,30 +271,86 @@ impl Reader {
             return;
         }
         self.render_in_flight = Some(target);
+        let session = self.session.clone();
         let render = cx
             .background_executor()
-            .spawn(async move { render_page(&html, target) });
+            .spawn(async move { render_page(&html, target, &session) });
         self._render = Some(cx.spawn(async move |this, cx| {
             let page = render.await;
             this.update(cx, |this, cx| this.rendered(target, page, cx)).ok();
         }));
     }
 
-    fn rendered(&mut self, target: Target, page: Result<Page, mail_render::Error>, cx: &mut Context<Self>) {
+    fn rendered(
+        &mut self,
+        target: Target,
+        page: Result<Option<Page>, mail_render::Error>,
+        cx: &mut Context<Self>,
+    ) {
         self.render_in_flight = None;
         let shows_this_content = self
             .target()
             .is_some_and(|now| (now.uid, now.remote) == (target.uid, target.remote));
         if shows_this_content {
             match page {
-                Ok(page) => {
+                Ok(Some(page)) => {
                     self.drop_page(cx);
+                    let handles = self.link_focus.len().max(page.links.len());
+                    self.link_focus
+                        .resize_with(handles, || cx.focus_handle().tab_stop(true));
                     self.page = Some(page);
                 }
+                Ok(None) => {}
                 Err(error) => self.failure = Some(error),
             }
         }
         self.update_body(cx);
+    }
+
+    fn scroll_by(&mut self, delta: Pixels, cx: &mut Context<Self>) {
+        let offset = self.scroll.offset();
+        self.scroll.set_offset(point(offset.x, offset.y - delta));
+        cx.notify();
+    }
+
+    fn page_height(&self, window: &Window) -> Pixels {
+        (self.scroll.bounds().size.height - window.line_height()).max(window.line_height())
+    }
+
+    fn drawn_link_count(&self) -> usize {
+        match &self.page {
+            Some(page) if self.shows_page() => page.links.len(),
+            _ => 0,
+        }
+    }
+
+    /// GPUI dispatches keys from the window root when the focused handle isn't drawn, which
+    /// skips the Inbox and Reader key contexts.
+    fn refocus_body_if_focused_link_hidden(&self, window: &mut Window, cx: &mut App) {
+        let hidden = &self.link_focus[self.drawn_link_count()..];
+        if hidden.iter().any(|focus| focus.is_focused(window)) {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    fn reveal_focused_link(&mut self, window: &Window) {
+        let focused = self.link_focus.iter().position(|focus| focus.is_focused(window));
+        if focused == self.revealed_link {
+            return;
+        }
+        self.revealed_link = focused;
+        let rect = focused.and_then(|ix| self.page.as_ref()?.links.get(ix)?.rects.first().copied());
+        if let Some(rect) = rect {
+            let offset = self.scroll.offset();
+            let room = window.line_height();
+            let top = revealed_scroll_top(
+                -offset.y,
+                self.scroll.bounds().size.height,
+                px(rect.y) - room,
+                px(rect.y + rect.height) + room,
+            );
+            self.scroll.set_offset(point(offset.x, -top));
+        }
     }
 
     /// GPUI keeps an image in its atlas until told to drop it.
@@ -310,8 +408,7 @@ impl Reader {
             RemoteState::Blocked => "Remote images and styles are blocked.".into(),
             RemoteState::Loading => "Loading remote content…".into(),
             RemoteState::Loaded => "Remote images and styles are loaded.".into(),
-            RemoteState::Failed(1) => "1 remote item did not load.".into(),
-            RemoteState::Failed(count) => format!("{count} remote items did not load.").into(),
+            RemoteState::Failed(failed) => failed_text(failed).into(),
         };
         let action = match state {
             RemoteState::Blocked => "Load remote content",
@@ -334,12 +431,17 @@ impl Reader {
                 .text_color(theme.muted_foreground)
                 .child(Icon::new(IconName::ImageOff).small())
                 .child(div().flex_1().min_w(theme::reader_wrap_width()).child(text))
-                .when(matches!(state, RemoteState::Failed(_)), |bar| {
+                .when(self.can_retry(), |bar| {
                     bar.child(
                         Button::new("retry-remote-content")
                             .ghost()
                             .small()
                             .label("Retry")
+                            .tooltip_with_action(
+                                "Retry loading remote content",
+                                &RetryRemoteContent,
+                                Some(crate::inbox::WINDOW_KEY_CONTEXT),
+                            )
                             .on_click(cx.listener(|this, _, _, cx| this.retry_remote_content(cx))),
                     )
                 })
@@ -358,7 +460,7 @@ impl Reader {
         )
     }
 
-    fn render_body(&self, message: &Message, cx: &Context<Self>) -> AnyElement {
+    fn render_body(&self, message: &Message, window: &Window, cx: &Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         if message.html.is_none() {
             return div()
@@ -397,7 +499,7 @@ impl Reader {
         match &self.page {
             Some(page) => v_flex()
                 .gap(cx.theme().spacing_tokens().md)
-                .child(render_page_element(page, cx))
+                .child(render_page_element(page, &self.link_focus, window, cx))
                 .when(page.truncated, |body| {
                     body.child(
                         div()
@@ -414,14 +516,14 @@ impl Reader {
     }
 }
 
-impl Default for Reader {
-    fn default() -> Self {
-        Self::new()
+impl Focusable for Reader {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
     }
 }
 
 impl Render for Reader {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(message) = self.message.clone() else {
             return v_flex()
                 .flex_1()
@@ -449,40 +551,98 @@ impl Render for Reader {
         )
         .absolute()
         .size_full();
+        self.refocus_body_if_focused_link_hidden(window, cx);
+        self.reveal_focused_link(window);
+        let body_focus_visible = self.focus_handle.is_focused(window) && window.last_input_was_keyboard();
         v_flex()
             .flex_1()
+            .h_full()
             .min_w_0()
             .min_h_0()
             .child(self.render_header(&message, cx))
             .children(self.render_remote_bar(cx))
             .child(
-                div()
-                    .px(space.xl)
-                    .pb(space.xl)
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
                     .child(
                         div()
-                            .id(("message-content", message.uid))
-                            .relative()
-                            .w_full()
-                            .child(width_probe)
-                            .child(self.render_body(&message, cx))
-                            .test_support(),
+                            .id(("message-body", message.uid))
+                            .test_support()
+                            .track_focus(&self.focus_handle)
+                            .key_context(KEY_CONTEXT)
+                            .role(Role::Document)
+                            .aria_label(message.subject.clone())
+                            .on_action(cx.listener(|this, _: &LineUp, window, cx| {
+                                this.scroll_by(-window.line_height(), cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &LineDown, window, cx| {
+                                this.scroll_by(window.line_height(), cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &PageUp, window, cx| {
+                                this.scroll_by(-this.page_height(window), cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &PageDown, window, cx| {
+                                this.scroll_by(this.page_height(window), cx);
+                            }))
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(
+                                div().px(space.xl).pb(space.xl).child(
+                                    div()
+                                        .id(("message-content", message.uid))
+                                        .relative()
+                                        .w_full()
+                                        .child(width_probe)
+                                        .child(self.render_body(&message, window, cx))
+                                        .test_support(),
+                                ),
+                            ),
                     )
-                    .overflow_y_scrollbar()
-                    .id(("message-body", message.uid))
-                    .flex_1()
-                    .min_h_0(),
+                    .when(body_focus_visible, |frame| {
+                        frame.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .border_1()
+                                .border_color(cx.theme().ring),
+                        )
+                    })
+                    .vertical_scrollbar(&self.scroll),
             )
     }
 }
 
-fn render_page_element(page: &Page, cx: &App) -> impl IntoElement {
+fn revealed_scroll_top(scroll_top: Pixels, height: Pixels, top: Pixels, bottom: Pixels) -> Pixels {
+    if top < scroll_top {
+        top
+    } else if bottom > scroll_top + height {
+        (bottom - height).min(top)
+    } else {
+        scroll_top
+    }
+}
+
+fn render_page_element(
+    page: &Page,
+    link_focus: &[FocusHandle],
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
     let hotspots = page
         .links
         .iter()
-        .flat_map(|link| link.rects.iter().map(move |rect| (link, rect)))
+        .zip(link_focus)
+        .flat_map(|(link, focus)| {
+            let focus_visible = focus.is_focused(window) && window.last_input_was_keyboard();
+            link.rects.iter().enumerate().map(move |(rect_index, rect)| {
+                (link, (rect_index == 0).then_some(focus), focus_visible, rect)
+            })
+        })
         .enumerate()
-        .map(|(index, (link, rect))| {
+        .map(|(index, (link, focus, focus_visible, rect))| {
             let href = link.href.clone();
             let tooltip = SharedString::from(link.href.clone());
             let label = if link.text.is_empty() {
@@ -492,6 +652,8 @@ fn render_page_element(page: &Page, cx: &App) -> impl IntoElement {
             };
             div()
                 .id(("link", index))
+                .test_support()
+                .when_some(focus, |hotspot, focus| hotspot.track_focus(focus))
                 .absolute()
                 .left(px(rect.x))
                 .top(px(rect.y))
@@ -500,33 +662,83 @@ fn render_page_element(page: &Page, cx: &App) -> impl IntoElement {
                 .cursor_pointer()
                 .role(Role::Link)
                 .aria_label(label)
+                .when(focus_visible, |hotspot| hotspot.focus_ring_style(window, cx))
                 .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                .on_click(move |_, _, cx| cx.open_url(&href))
-                .test_support()
+                .on_click(move |event, _, cx| {
+                    if !matches!(event, ClickEvent::Keyboard(click) if click.button == KeyboardButton::Space)
+                    {
+                        cx.open_url(&href);
+                    }
+                })
         });
     div()
-        .id(("page", page.target.uid))
         .relative()
         .w(px(page.width))
         .h(px(page.height))
-        .rounded(cx.theme().radius)
-        .overflow_hidden()
-        .children(page.bands.iter().map(|band| {
-            img(band.image.clone())
-                .absolute()
-                .left_0()
-                .top(px(band.top))
-                .w(px(page.width))
-                .h(px(band.height))
-                .object_fit(ObjectFit::Fill)
-        }))
+        .child(
+            div()
+                .id(("page", page.target.uid))
+                .relative()
+                .size_full()
+                .rounded(cx.theme().radius)
+                .overflow_hidden()
+                .children(page.bands.iter().map(|band| {
+                    img(band.image.clone())
+                        .absolute()
+                        .left_0()
+                        .top(px(band.top))
+                        .w(px(page.width))
+                        .h(px(band.height))
+                        .object_fit(ObjectFit::Fill)
+                }))
+                .test_support(),
+        )
         .children(hotspots)
-        .test_support()
 }
 
-fn render_page(html: &SanitizedHtml, target: Target) -> Result<Page, mail_render::Error> {
+fn failed_text(failed: FailedRemote) -> String {
+    let total = failed.total();
+    let items = match total {
+        1 => "1 remote item".to_owned(),
+        _ => format!("{total} remote items"),
+    };
+    let were = if total == 1 { "was" } else { "were" };
+    match failed {
+        FailedRemote { unreachable, .. } if unreachable == total => {
+            format!("{items} could not be reached. Check your connection, then retry.")
+        }
+        FailedRemote { refused, .. } if refused == total => format!("The server refused {items}."),
+        FailedRemote { over_limit, .. } if over_limit == total => {
+            format!("{items} {were} over this message's limits and {were} not loaded.")
+        }
+        FailedRemote {
+            unreachable,
+            refused,
+            over_limit,
+        } => {
+            let reasons: Vec<String> = [
+                (unreachable, "unreachable"),
+                (refused, "refused"),
+                (over_limit, "over the limits"),
+            ]
+            .into_iter()
+            .filter(|&(count, _)| count > 0)
+            .map(|(count, why)| format!("{count} {why}"))
+            .collect();
+            format!("{items} did not load: {}.", reasons.join(", "))
+        }
+    }
+}
+
+fn render_page(
+    html: &SanitizedHtml,
+    target: Target,
+    session: &Session,
+) -> Result<Option<Page>, mail_render::Error> {
     let Viewport { width, scale } = target.viewport;
-    let page = mail_render::render(html, width, scale, target.remote)?;
+    let Some(page) = mail_render::render(html, width, scale, target.remote, session)? else {
+        return Ok(None);
+    };
     let mut top = 0.;
     let bands = page
         .bands
@@ -540,7 +752,7 @@ fn render_page(html: &SanitizedHtml, target: Target) -> Result<Page, mail_render
         })
         .collect::<Option<_>>()
         .ok_or_else(|| mail_render::Error("a band's pixels don't match its size".into()))?;
-    Ok(Page {
+    Ok(Some(Page {
         target,
         width: page.width,
         height: page.height,
@@ -548,7 +760,7 @@ fn render_page(html: &SanitizedHtml, target: Target) -> Result<Page, mail_render
         truncated: page.truncated,
         links: page.links,
         failed_remote: page.failed_remote,
-    })
+    }))
 }
 
 /// GPUI's images are BGRA.
@@ -568,7 +780,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowOptions, point};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions, point};
 
     use super::*;
     use crate::messages::newsletters;
@@ -603,7 +815,7 @@ mod tests {
         let opening = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
                 cx.new(|cx| {
-                    let mut reader = Reader::new();
+                    let mut reader = Reader::new(cx);
                     reader.show(Some(message), cx);
                     reader.toggle_simplified(cx);
                     reader
@@ -632,6 +844,105 @@ mod tests {
         assert_eq!((ssh, https.as_deref()), (None, Some("https://example.com/")));
     }
 
+    fn revealed(scroll_top: f32, height: f32, top: f32, bottom: f32) -> f32 {
+        f32::from(revealed_scroll_top(
+            px(scroll_top),
+            px(height),
+            px(top),
+            px(bottom),
+        ))
+    }
+
+    #[test]
+    fn a_visible_link_keeps_the_scroll_position() {
+        assert_eq!(revealed(100., 500., 200., 220.), 100.);
+    }
+
+    #[test]
+    fn a_link_above_the_viewport_scrolls_to_its_top() {
+        assert_eq!(revealed(100., 500., 40., 60.), 40.);
+    }
+
+    #[test]
+    fn a_link_below_the_viewport_scrolls_until_its_bottom_shows() {
+        assert_eq!(revealed(100., 500., 900., 920.), 420.);
+    }
+
+    #[test]
+    fn a_link_taller_than_the_viewport_shows_its_top() {
+        assert_eq!(revealed(0., 500., 900., 1600.), 900.);
+    }
+
+    const FAR_APART_LINKS: &str = r#"<p><a href="https://example.com/near">Near</a></p>
+        <div style="height:1500px"></div>
+        <p><a href="https://example.com/far">Far</a></p>"#;
+
+    async fn focused_reader(cx: &mut TestAppContext, html: &str) -> AnyWindowHandle {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let mut message = newsletters(1).into_iter().next().unwrap();
+        message.html = Some(Arc::new(SanitizedHtml {
+            html: html.to_owned(),
+            remote_resources: Vec::new(),
+        }));
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| {
+                    let mut reader = Reader::new(cx);
+                    reader.show(Some(message), cx);
+                    reader
+                })
+            })
+        });
+        let (window, reader) = opening.await.expect("open the reader window");
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        cx.update_window(window, |_, window, cx| {
+            reader.focus_handle(cx).focus(window, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        window
+    }
+
+    #[gpui_kit::test]
+    async fn tabbing_to_a_link_below_the_fold_scrolls_it_into_view(cx: &mut TestAppContext) {
+        let window = focused_reader(cx, FAR_APART_LINKS).await;
+        let (focused, visible) = cx
+            .update_window(window, |_, window, cx| {
+                window.press("tab", cx);
+                window.press("tab", cx);
+                let body = window.find(("message-body", 1u64)).bounds();
+                let far = window.find(("link", 1usize));
+                let far_bounds = far.bounds();
+                (
+                    far.focused(),
+                    far_bounds.top() >= body.top() && far_bounds.bottom() <= body.bottom(),
+                )
+            })
+            .unwrap();
+        assert_eq!((focused, visible), (Some(true), true));
+    }
+
+    #[gpui_kit::test]
+    async fn space_on_a_focused_link_scrolls_instead_of_opening_it(cx: &mut TestAppContext) {
+        let window = focused_reader(cx, FAR_APART_LINKS).await;
+        let (before, after) = cx
+            .update_window(window, |_, window, cx| {
+                window.press("tab", cx);
+                let before = window.find(("link", 0usize)).bounds().top();
+                window.press("space", cx);
+                (before, window.find(("link", 0usize)).bounds().top())
+            })
+            .unwrap();
+        assert_eq!((cx.opened_url(), after < before), (None, true));
+    }
+
     fn shown(cx: &mut TestAppContext, reader: &Entity<Reader>) -> Option<Target> {
         cx.update(|cx| reader.read(cx).page.as_ref().map(|page| page.target))
     }
@@ -648,7 +959,10 @@ mod tests {
                 viewport: Viewport { width: 300., scale },
                 remote: Remote::Blocked,
             };
-            render_page(&html, target).unwrap().truncated
+            render_page(&html, target, &Session::default())
+                .unwrap()
+                .unwrap()
+                .truncated
         };
         assert_eq!((truncated(1.), truncated(2.)), (true, true));
     }
@@ -664,7 +978,7 @@ mod tests {
         let opening = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
                 cx.new(|cx| {
-                    let mut reader = Reader::new();
+                    let mut reader = Reader::new(cx);
                     reader.show(Some(message), cx);
                     reader
                 })
@@ -687,7 +1001,7 @@ mod tests {
     #[gpui_kit::test]
     async fn a_failed_render_falls_back_to_the_simplified_text(cx: &mut TestAppContext) {
         let reader = cx.new(|cx| {
-            let mut reader = Reader::new();
+            let mut reader = Reader::new(cx);
             reader.show(newsletters(1).into_iter().next(), cx);
             reader.viewport = Some(VIEWPORT);
             reader
@@ -711,7 +1025,7 @@ mod tests {
     #[gpui_kit::test]
     async fn the_next_message_renders_without_waiting_for_the_last(cx: &mut TestAppContext) {
         let mut messages = newsletters(1).into_iter();
-        let reader = cx.new(|_| Reader::new());
+        let reader = cx.new(Reader::new);
         reader.update(cx, |reader, cx| {
             reader.show(messages.next(), cx);
             reader.set_viewport(VIEWPORT, cx);
@@ -728,7 +1042,7 @@ mod tests {
     #[gpui_kit::test]
     async fn a_page_with_remote_content_is_not_shown_once_it_is_blocked(cx: &mut TestAppContext) {
         let reader = cx.new(|cx| {
-            let mut reader = Reader::new();
+            let mut reader = Reader::new(cx);
             reader.show(newsletters(1).into_iter().next(), cx);
             reader.viewport = Some(VIEWPORT);
             reader
@@ -745,9 +1059,9 @@ mod tests {
             bands: Vec::new(),
             truncated: false,
             links: Vec::new(),
-            failed_remote: 0,
+            failed_remote: FailedRemote::default(),
         };
-        reader.update(cx, |reader, cx| reader.rendered(target, Ok(page), cx));
+        reader.update(cx, |reader, cx| reader.rendered(target, Ok(Some(page)), cx));
         assert_eq!(shown(cx, &reader), None);
     }
 
@@ -759,7 +1073,7 @@ mod tests {
             html: r#"<img src="remote:0" width="40" height="40">"#.to_owned(),
             remote_resources: vec![url],
         }));
-        let reader = cx.new(|_| Reader::new());
+        let reader = cx.new(Reader::new);
         reader.update(cx, |reader, cx| {
             reader.show(Some(message), cx);
             reader.set_viewport(VIEWPORT, cx);
@@ -788,7 +1102,7 @@ mod tests {
             html: r#"<img src="remote:0" width="40" height="40">"#.to_owned(),
             remote_resources: vec![url],
         }));
-        let reader = cx.new(|_| Reader::new());
+        let reader = cx.new(Reader::new);
         reader.update(cx, |reader, cx| {
             reader.show(Some(message), cx);
             reader.set_viewport(VIEWPORT, cx);
@@ -820,7 +1134,7 @@ mod tests {
             html: "<p>Hello</p>".to_owned(),
             remote_resources: Vec::new(),
         }));
-        let reader = cx.new(|_| Reader::new());
+        let reader = cx.new(Reader::new);
         reader.update(cx, |reader, cx| {
             reader.show(Some(message), cx);
             reader.toggle_remote_content(cx);
@@ -843,7 +1157,7 @@ mod tests {
         let (reader, requests) = reader_with_remote_image(cx);
         reader.update(cx, |reader, cx| reader.toggle_remote_content(cx));
         cx.run_until_parked();
-        let failed = cx.update(|cx| matches!(reader.read(cx).remote_content_state(), RemoteState::Failed(1)));
+        let failed = cx.update(|cx| matches!(reader.read(cx).remote_content_state(), RemoteState::Failed(failed) if failed.refused == 1));
         let first = requests.load(Ordering::SeqCst);
         reader.update(cx, |reader, cx| reader.retry_remote_content(cx));
         let page_kept = cx.update(|cx| reader.read(cx).page.is_some());
@@ -914,5 +1228,118 @@ mod tests {
             reader.show(newsletters(2).into_iter().nth(1), cx)
         });
         assert_eq!(cx.update(|cx| reader.read(cx).remote()), Remote::Blocked);
+    }
+
+    #[gpui_kit::test]
+    async fn resizing_lays_the_page_out_again_without_fetching_again(cx: &mut TestAppContext) {
+        let (reader, requests) = reader_with_remote_image(cx);
+        reader.update(cx, |reader, cx| reader.toggle_remote_content(cx));
+        cx.run_until_parked();
+        reader.update(cx, |reader, cx| {
+            reader.set_viewport(
+                Viewport {
+                    width: 400.,
+                    scale: 1.,
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            (
+                shown(cx, &reader).map(|target| target.viewport.width),
+                requests.load(Ordering::SeqCst)
+            ),
+            (Some(400.), 1)
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn showing_another_message_cancels_the_renders_of_the_last(cx: &mut TestAppContext) {
+        let mut messages = newsletters(1).into_iter();
+        let reader = cx.new(Reader::new);
+        let first_session = reader.update(cx, |reader, cx| {
+            reader.show(messages.next(), cx);
+            reader.session.clone()
+        });
+        reader.update(cx, |reader, cx| {
+            reader.show(messages.next(), cx);
+            reader.set_viewport(VIEWPORT, cx);
+        });
+        cx.run_until_parked();
+        let html = SanitizedHtml {
+            html: "<p>Hello</p>".to_owned(),
+            remote_resources: Vec::new(),
+        };
+        let first_renders = mail_render::render(&html, 100., 1., Remote::Blocked, &first_session);
+        assert_eq!(
+            (
+                matches!(first_renders, Ok(None)),
+                shown(cx, &reader).map(|target| target.uid)
+            ),
+            (true, Some(2))
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn pressing_shift_i_retries_remote_content_that_failed(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| crate::Inbox::new(window, cx))
+            })
+        });
+        let (window, inbox) = opening.await.expect("open the inbox window");
+        let (url, requests) = missing_image_server();
+        let mut message = newsletters(1).into_iter().next().unwrap();
+        message.uid = 999_999;
+        message.html = Some(Arc::new(SanitizedHtml {
+            html: r#"<img src="remote:0" width="40" height="40">"#.to_owned(),
+            remote_resources: vec![url],
+        }));
+        let reader = cx.update(|cx| inbox.read(cx).reader().clone());
+        reader.update(cx, |reader, cx| reader.show(Some(message), cx));
+        let press = |key: &str, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press(key, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        press("i", cx);
+        let failed = requests.load(Ordering::SeqCst);
+        press("shift-i", cx);
+        assert_eq!(
+            (
+                failed,
+                requests.load(Ordering::SeqCst),
+                cx.update(|cx| reader.read(cx).remote())
+            ),
+            (1, 2, Remote::Allowed)
+        );
+    }
+
+    #[test]
+    fn the_bar_says_why_remote_content_did_not_load() {
+        let failed = |unreachable, refused, over_limit| {
+            failed_text(FailedRemote {
+                unreachable,
+                refused,
+                over_limit,
+            })
+        };
+        assert_eq!(
+            [failed(1, 0, 0), failed(0, 2, 0), failed(0, 0, 3), failed(1, 2, 0)],
+            [
+                "1 remote item could not be reached. Check your connection, then retry.",
+                "The server refused 2 remote items.",
+                "3 remote items were over this message's limits and were not loaded.",
+                "3 remote items did not load: 1 unreachable, 2 refused."
+            ]
+        );
     }
 }

@@ -1,11 +1,11 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::base::actions::{SelectDown, SelectUp};
+use gpui_kit::base::actions::{Confirm, SelectDown, SelectUp};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu};
 use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
+    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
     ParentElement as _, Render, Styled as _, Subscription, Window, actions, div, prelude::FluentBuilder as _,
 };
 
@@ -13,7 +13,10 @@ use engine::{MailKey, Query};
 
 use crate::components::{EmptyState, MailboxRow, MessageRow};
 use crate::messages::{FAKE_INBOX, Message, fake_messages, newsletters, search};
-use crate::reader::{Reader, ToggleRemoteContent, ToggleSimplified};
+use crate::reader::{
+    self, LineDown, LineUp, PageDown, PageUp, Reader, RetryRemoteContent, ToggleRemoteContent,
+    ToggleSimplified,
+};
 use crate::theme::{self, StyledText as _, TextRole};
 
 const MESSAGE_COUNT: usize = 10_000;
@@ -23,7 +26,7 @@ pub(crate) const WINDOW_KEY_CONTEXT: &str = "Inbox";
 /// "Input" key context.
 const TYPING_FREE_CONTEXT: &str = "Inbox && !Input";
 
-actions!(inbox, [FocusSearch]);
+actions!(inbox, [FocusSearch, FocusMessageList]);
 
 /// Binds the message list's and the reader's keys.
 pub(crate) fn init(cx: &mut App) {
@@ -31,8 +34,16 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("j", SelectDown, Some(LIST_KEY_CONTEXT)),
         KeyBinding::new("k", SelectUp, Some(LIST_KEY_CONTEXT)),
         KeyBinding::new("i", ToggleRemoteContent, Some(TYPING_FREE_CONTEXT)),
+        KeyBinding::new("shift-i", RetryRemoteContent, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("v", ToggleSimplified, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("/", FocusSearch, Some(TYPING_FREE_CONTEXT)),
+        KeyBinding::new("escape", FocusMessageList, Some(WINDOW_KEY_CONTEXT)),
+        KeyBinding::new("up", LineUp, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("down", LineDown, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("pageup", PageUp, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("shift-space", PageUp, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("pagedown", PageDown, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("space", PageDown, Some(reader::KEY_CONTEXT)),
     ]);
 }
 
@@ -67,7 +78,7 @@ impl Inbox {
         crate::desktop::set_viewing(Some(FAKE_INBOX), cx);
         let shown = messages.first().map(|message| message.uid);
         let reader = cx.new(|cx| {
-            let mut reader = Reader::new();
+            let mut reader = Reader::new(cx);
             reader.show(messages.first().cloned(), cx);
             reader
         });
@@ -257,8 +268,15 @@ impl Render for Inbox {
                 this.reader
                     .update(cx, |reader, cx| reader.toggle_remote_content(cx));
             }))
+            .on_action(cx.listener(|this, _: &RetryRemoteContent, _, cx| {
+                this.reader
+                    .update(cx, |reader, cx| reader.retry_remote_content(cx));
+            }))
             .on_action(cx.listener(|this, _: &ToggleSimplified, _, cx| {
                 this.reader.update(cx, |reader, cx| reader.toggle_simplified(cx));
+            }))
+            .on_action(cx.listener(|this, _: &FocusMessageList, window, cx| {
+                this.list.update(cx, |list, cx| list.focus(window, cx));
             }))
             .items_stretch()
             .size_full()
@@ -268,6 +286,11 @@ impl Render for Inbox {
             .child(
                 v_flex()
                     .key_context(LIST_KEY_CONTEXT)
+                    .capture_action(cx.listener(|this, _: &Confirm, window, cx| {
+                        if this.selected_row(cx).is_some() {
+                            this.reader.focus_handle(cx).focus(window, cx);
+                        }
+                    }))
                     .w(theme::message_list_width())
                     .flex_shrink_0()
                     .border_r_1()

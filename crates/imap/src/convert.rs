@@ -3,18 +3,20 @@ use std::ops::RangeInclusive;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use engine::{
-    Address, Day, Envelope, Error, FlagUpdate, Flags, Mailbox, MailboxRole, MessageSummary, ModSeq, Query,
-    Result, SyncState, Term, Uid, UidRange, UidValidity,
+    Address, BodyPart, Day, Envelope, Error, FlagUpdate, Flags, Mailbox, MailboxRole, MessageStructure,
+    MessageSummary, ModSeq, Query, Result, Section, SyncState, Term, Uid, UidRange, UidValidity,
 };
 use io_imap::rfc3501::select::ImapMailboxSelectData;
-use io_imap::types::core::{AString, Atom, NString, QuotedChar, Vec1};
+use io_imap::types::body::{BodyStructure, SpecificFields};
+use io_imap::types::core::{AString, Atom, IString, NString, QuotedChar, Vec1};
 use io_imap::types::datetime::NaiveDate;
 use io_imap::types::envelope::{Address as ImapAddress, Envelope as ImapEnvelope};
-use io_imap::types::fetch::MessageDataItem;
+use io_imap::types::fetch::{MessageDataItem, Part, Section as ImapSection};
 use io_imap::types::flag::{Flag, FlagFetch, FlagNameAttribute};
 use io_imap::types::mailbox::Mailbox as ImapMailbox;
 use io_imap::types::search::SearchKey;
 use io_imap::types::sequence::{SeqOrUid, Sequence, SequenceSet};
+use io_imap::types::status::StatusDataItem;
 use mail_parser::{DateTime, HeaderForm};
 
 pub(crate) fn mailbox_name(mailbox: &ImapMailbox<'_>) -> String {
@@ -71,6 +73,26 @@ pub(crate) fn sync_state(data: &ImapMailboxSelectData) -> Result<SyncState> {
         uid_validity,
         uid_next,
         message_count: data.exists.unwrap_or(0),
+        highest_modseq,
+    })
+}
+
+pub(crate) fn status(items: &[StatusDataItem]) -> Result<SyncState> {
+    let missing = |what: &str| Error::Protocol(format!("STATUS response lacks {what}"));
+    let (mut uid_validity, mut uid_next, mut message_count, mut highest_modseq) = (None, None, None, None);
+    for item in items {
+        match *item {
+            StatusDataItem::UidValidity(v) => uid_validity = UidValidity::new(v.get()),
+            StatusDataItem::UidNext(n) => uid_next = Uid::new(n.get()),
+            StatusDataItem::Messages(n) => message_count = Some(n),
+            StatusDataItem::HighestModSeq(m) => highest_modseq = ModSeq::new(m),
+            _ => {}
+        }
+    }
+    Ok(SyncState {
+        uid_validity: uid_validity.ok_or_else(|| missing("UIDVALIDITY"))?,
+        uid_next: uid_next.ok_or_else(|| missing("UIDNEXT"))?,
+        message_count: message_count.ok_or_else(|| missing("MESSAGES"))?,
         highest_modseq,
     })
 }
@@ -175,6 +197,63 @@ fn non_zero(uid: Uid) -> NonZeroU32 {
     NonZeroU32::new(uid.get()).unwrap_or(NonZeroU32::MIN)
 }
 
+/// The `BODY.PEEK[...]` section that fetches `section`; `None` for the whole message.
+pub(crate) fn imap_section(section: &Section) -> Result<Option<ImapSection<'static>>> {
+    let part = |path: &[u32]| {
+        let numbers: Option<Vec<NonZeroU32>> = path.iter().map(|&n| NonZeroU32::new(n)).collect();
+        numbers
+            .and_then(|numbers| Vec1::try_from(numbers).ok())
+            .map(Part)
+            .ok_or_else(|| Error::Protocol(format!("no MIME part at {path:?}")))
+    };
+    Ok(match section {
+        Section::Full => None,
+        Section::Header => Some(ImapSection::Header(None)),
+        Section::Text => Some(ImapSection::Text(None)),
+        Section::Part(path) => Some(ImapSection::Part(part(path)?)),
+        Section::Mime(path) => Some(ImapSection::Mime(part(path)?)),
+    })
+}
+
+pub(crate) fn body_part(structure: &BodyStructure<'_>) -> BodyPart {
+    match structure {
+        BodyStructure::Single { body, extension_data } => {
+            let (kind, subtype) = match &body.specific {
+                SpecificFields::Basic { r#type, subtype } => (text(r#type), text(subtype)),
+                SpecificFields::Message { .. } => ("message".into(), "rfc822".into()),
+                SpecificFields::Text { subtype, .. } => ("text".into(), text(subtype)),
+            };
+            let disposition = extension_data
+                .as_ref()
+                .and_then(|e| e.tail.as_ref())
+                .and_then(|d| d.disposition.as_ref());
+            let named = |params: &[(IString, IString)], name: &str| {
+                params.iter().any(|(key, _)| text(key).eq_ignore_ascii_case(name))
+            };
+            let attachment = named(&body.basic.parameter_list, "name")
+                || disposition.is_some_and(|(kind, params)| {
+                    text(kind).eq_ignore_ascii_case("attachment") || named(params, "filename")
+                });
+            BodyPart {
+                content_type: format!("{kind}/{subtype}").to_ascii_lowercase(),
+                size: body.basic.size.into(),
+                attachment,
+                parts: Vec::new(),
+            }
+        }
+        BodyStructure::Multi { bodies, subtype, .. } => BodyPart {
+            content_type: format!("multipart/{}", text(subtype)).to_ascii_lowercase(),
+            size: 0,
+            attachment: false,
+            parts: bodies.as_ref().iter().map(body_part).collect(),
+        },
+    }
+}
+
+fn text(value: &IString<'_>) -> String {
+    lossy(value.as_ref())
+}
+
 /// The items of one FETCH response that the engine reads.
 #[derive(Default)]
 pub(crate) struct Fetched<'a> {
@@ -184,6 +263,10 @@ pub(crate) struct Fetched<'a> {
     pub modseq: Option<ModSeq>,
     /// The `BODY[...]` item: a header section or a body chunk, whichever was asked for.
     pub body: Option<&'a [u8]>,
+    /// Every `BODY[...]` item, by section.
+    pub sections: Vec<(Option<&'a ImapSection<'a>>, &'a [u8])>,
+    pub size: Option<u32>,
+    pub structure: Option<&'a BodyStructure<'a>>,
 }
 
 impl<'a> Fetched<'a> {
@@ -195,9 +278,13 @@ impl<'a> Fetched<'a> {
                 MessageDataItem::Flags(list) => fetched.flags = Some(flags(list)),
                 MessageDataItem::Envelope(envelope) => fetched.envelope = Some(envelope),
                 MessageDataItem::ModSeq(modseq) => fetched.modseq = ModSeq::new(modseq.get()),
-                MessageDataItem::BodyExt { data, .. } => {
-                    fetched.body = Some(bytes(data).unwrap_or_default());
+                MessageDataItem::BodyExt { section, data, .. } => {
+                    let data = bytes(data).unwrap_or_default();
+                    fetched.body = Some(data);
+                    fetched.sections.push((section.as_ref(), data));
                 }
+                MessageDataItem::Rfc822Size(size) => fetched.size = Some(*size),
+                MessageDataItem::BodyStructure(structure) => fetched.structure = Some(structure),
                 _ => {}
             }
         }
@@ -213,6 +300,22 @@ impl<'a> Fetched<'a> {
             envelope: self.envelope.map(|e| envelope(e, self.body)).unwrap_or_default(),
             modseq: self.modseq,
         })
+    }
+
+    pub fn structure(self) -> Option<MessageStructure> {
+        Some(MessageStructure {
+            uid: self.uid?,
+            size: self.size?.into(),
+            body: body_part(self.structure?),
+        })
+    }
+
+    /// The content of `section`, when the response has it.
+    pub fn section(&self, section: Option<&ImapSection<'_>>) -> Option<&'a [u8]> {
+        self.sections
+            .iter()
+            .find(|(s, _)| *s == section)
+            .map(|(_, data)| *data)
     }
 
     pub fn flag_update(self) -> Option<FlagUpdate> {
