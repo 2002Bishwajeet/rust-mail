@@ -50,6 +50,10 @@ impl Store {
                     "DELETE FROM outbox WHERE account_id = ?1 AND action = 'draft' AND draft = ?2",
                     params![account.0, draft],
                 )?;
+                tx.execute(
+                    "DELETE FROM draft_cancelled WHERE account_id = ?1 AND draft = ?2",
+                    params![account.0, draft],
+                )?;
                 add_draft_versions(&tx, account, *draft, replaces)?;
             }
         }
@@ -65,6 +69,10 @@ impl Store {
         let tx = self.write()?;
         tx.execute(
             "DELETE FROM outbox WHERE account_id = ?1 AND action = 'draft' AND draft = ?2",
+            params![account.0, draft],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO draft_cancelled (account_id, draft) VALUES (?1, ?2)",
             params![account.0, draft],
         )?;
         let versions = draft_versions(&tx, account, draft)?;
@@ -131,13 +139,12 @@ impl Store {
         versions: &[SavedDraft],
     ) -> Result<Vec<SavedDraft>> {
         let tx = self.write()?;
-        let dequeued = tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
-        let cancelled = dequeued == 0
-            && !tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM outbox WHERE account_id = ?1 AND action = 'draft' AND draft = ?2)",
-                params![account.0, draft],
-                |row| row.get::<_, bool>(0),
-            )?;
+        tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+        let cancelled = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM draft_cancelled WHERE account_id = ?1 AND draft = ?2)",
+            params![account.0, draft],
+            |row| row.get::<_, bool>(0),
+        )?;
         tx.execute(
             "DELETE FROM draft_versions WHERE account_id = ?1 AND draft = ?2",
             params![account.0, draft],
@@ -172,7 +179,8 @@ impl Store {
 pub(crate) fn first_free_draft_id(conn: &Connection) -> Result<u64> {
     Ok(conn.query_row(
         "SELECT 1 + MAX(0, COALESCE((SELECT MAX(draft) FROM outbox WHERE action = 'draft'), 0),
-                          COALESCE((SELECT MAX(draft) FROM draft_versions), 0))",
+                          COALESCE((SELECT MAX(draft) FROM draft_versions), 0),
+                          COALESCE((SELECT MAX(draft) FROM draft_cancelled), 0))",
         [],
         |row| row.get(0),
     )?)

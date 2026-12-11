@@ -1506,6 +1506,20 @@ async fn a_save_finishing_after_its_draft_was_cancelled_hands_its_versions_back(
 }
 
 #[tokio::test]
+async fn a_save_dequeued_by_a_concurrent_replay_is_not_taken_for_a_cancelled_draft() {
+    let mut store = open().store;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    let (id, _) = store.next_action(ACCOUNT).unwrap().unwrap();
+    store.dequeue(id).unwrap();
+    let saved = SavedDraft {
+        uid_validity: UidValidity::new(1).unwrap(),
+        uid: uid(7),
+    };
+    assert_eq!(store.draft_saved(ACCOUNT, id, 1, &[saved]).unwrap(), []);
+    assert_eq!(store.cancel_draft(ACCOUNT, 1).unwrap(), [saved]);
+}
+
+#[tokio::test]
 async fn replaying_a_save_that_already_reached_the_server_leaves_one_copy() {
     let server = server();
     let mut store = open().store;

@@ -97,21 +97,31 @@ async fn already_saved(
 }
 
 fn message_id(message: &[u8]) -> Option<String> {
-    let head = message
+    let mut headers: Vec<String> = Vec::new();
+    let lines = message
         .split(|&b| b == b'\n')
         .take_while(|l| !l.trim_ascii().is_empty());
-    head.filter_map(|line| {
-        let line = std::str::from_utf8(line).ok()?;
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("message-id").then(|| {
-            value
-                .trim()
-                .trim_start_matches('<')
-                .trim_end_matches('>')
-                .to_owned()
+    for line in lines {
+        let line = String::from_utf8_lossy(line);
+        let line = line.trim_end_matches('\r');
+        match headers.last_mut() {
+            Some(last) if line.starts_with([' ', '\t']) => last.push_str(line),
+            _ => headers.push(line.to_owned()),
+        }
+    }
+    headers
+        .iter()
+        .filter_map(|header| {
+            let (name, value) = header.split_once(':')?;
+            name.eq_ignore_ascii_case("message-id").then(|| {
+                value
+                    .trim()
+                    .trim_start_matches('<')
+                    .trim_end_matches('>')
+                    .to_owned()
+            })
         })
-    })
-    .find(|id| !id.is_empty())
+        .find(|id| !id.is_empty())
 }
 
 /// Deletes a saved draft, e.g. once it has been sent.
@@ -286,6 +296,17 @@ mod tests {
         }
         save_draft(&mut imap, message, &[]).await.unwrap();
         assert_eq!(drafts(&mut imap).await.len(), RETRY_SCAN + 2);
+    }
+
+    #[tokio::test]
+    async fn a_retry_finds_its_copy_when_the_message_id_is_folded() {
+        let server = server();
+        let mut imap = session(&server).await;
+        let message = b"Message-ID:\r\n <a@example.org>\r\n\r\ny";
+        let first = save_draft(&mut imap, message, &[]).await.unwrap().saved.unwrap();
+        let again = save_draft(&mut imap, message, &[]).await.unwrap().saved.unwrap();
+        assert_eq!(again, first);
+        assert_eq!(drafts(&mut imap).await.len(), 1);
     }
 
     #[tokio::test]
