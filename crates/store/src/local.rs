@@ -1,12 +1,18 @@
+use std::time::SystemTime;
+
 use engine::{
-    AccountId, Action, FlagUpdate, LocalStore, Mailbox, MailboxId, MessageId, MessageSummary, SavedDraft, Uid,
+    AccountId, Action, FlagUpdate, LocalStore, Mailbox, MailboxId, MessageId, MessageSummary, SavedDraft,
+    Uid, WantedBody,
 };
 
 use crate::{Error, Store};
 
 impl From<Error> for engine::Error {
     fn from(error: Error) -> Self {
-        engine::Error::Store(error.to_string())
+        match error {
+            Error::NoSuchMessage(_) => engine::Error::NotFound(error.to_string()),
+            _ => engine::Error::Store(error.to_string()),
+        }
     }
 }
 
@@ -52,6 +58,27 @@ impl LocalStore for Store {
         Ok(Store::save_body(self, message, raw)?)
     }
 
+    fn source(&self, message: MessageId) -> engine::Result<Option<Vec<u8>>> {
+        Ok(Store::source(self, message)?)
+    }
+
+    fn save_text_parts(&mut self, message: MessageId, readable: &[u8]) -> engine::Result<()> {
+        Ok(Store::save_text_parts(self, message, readable)?)
+    }
+
+    fn bodies_wanted(
+        &self,
+        mailbox: MailboxId,
+        now: SystemTime,
+        limit: usize,
+    ) -> engine::Result<Vec<WantedBody>> {
+        Ok(Store::bodies_wanted(self, mailbox, now, limit)?)
+    }
+
+    fn body_failed(&mut self, message: MessageId, failures: u32, retry_at: SystemTime) -> engine::Result<()> {
+        Ok(Store::body_failed(self, message, failures, retry_at)?)
+    }
+
     fn next_action(&self, account: AccountId) -> engine::Result<Option<(u64, Action)>> {
         Ok(Store::next_action(self, account)?)
     }
@@ -66,8 +93,16 @@ impl LocalStore for Store {
         id: u64,
         draft: u64,
         versions: &[SavedDraft],
-    ) -> engine::Result<()> {
+    ) -> engine::Result<Vec<SavedDraft>> {
         Ok(Store::draft_saved(self, account, id, draft, versions)?)
+    }
+
+    fn cancel_draft(&mut self, account: AccountId, draft: u64) -> engine::Result<Vec<SavedDraft>> {
+        Ok(Store::cancel_draft(self, account, draft)?)
+    }
+
+    fn forget_draft(&mut self, account: AccountId, draft: u64) -> engine::Result<()> {
+        Ok(Store::forget_draft(self, account, draft)?)
     }
 
     fn settle_moves(&mut self, mailbox: MailboxId) -> engine::Result<()> {

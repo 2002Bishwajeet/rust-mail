@@ -1,0 +1,26 @@
+# Reading from the keyboard alone (#91): Enter moves into the reader, the arrows and Space scroll
+# it, Tab walks the links with a focus ring (scrolling each into view), Escape returns to the list.
+# Over a demo account of the five corpus newsletters (#13).
+seed 0
+wait-idle
+appearance light
+key j
+wait-idle
+key enter
+screenshot reader-keyboard-body-focused.png
+key down 3
+screenshot reader-keyboard-three-lines-down.png
+key space
+screenshot reader-keyboard-page-down.png
+key tab
+screenshot reader-keyboard-first-link.png
+key tab
+screenshot reader-keyboard-second-link.png
+key shift-tab
+screenshot reader-keyboard-back-to-first-link.png
+key tab
+appearance dark
+screenshot reader-keyboard-second-link-dark.png
+key escape
+key j
+screenshot reader-keyboard-back-to-list-dark.png

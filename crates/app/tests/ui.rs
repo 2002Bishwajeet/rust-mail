@@ -732,3 +732,123 @@ async fn a_profile_without_accounts_opens_the_account_setup(cx: &mut TestAppCont
         (true, true)
     );
 }
+
+fn focused(cx: &mut TestAppContext, window: AnyWindowHandle, id: (&'static str, u64)) -> Option<bool> {
+    cx.update_window(window, |_, window, _| window.find(id).focused())
+        .unwrap()
+}
+
+#[gpui_kit::test]
+async fn enter_moves_the_focus_to_the_reader_and_escape_back_to_the_list(cx: &mut TestAppContext) {
+    let Opened { window, inbox, .. } = &open_inbox(cx).await;
+    press(cx, *window, "enter");
+    let reader_focused = focused(cx, *window, ("message-body", NEWEST_NEWSLETTER));
+    press(cx, *window, "j");
+    let row_in_reader = selected_row(cx, inbox);
+    press(cx, *window, "escape");
+    press(cx, *window, "j");
+    assert_eq!(
+        (reader_focused, row_in_reader, selected_row(cx, inbox)),
+        (Some(true), Some(0), Some(1))
+    );
+}
+
+fn first_link_top(cx: &mut TestAppContext, window: AnyWindowHandle) -> f32 {
+    cx.update_window(window, |_, window, _| {
+        f32::from(window.find(("link", 0usize)).bounds().top())
+    })
+    .unwrap()
+}
+
+/// How far each key scrolls the body, measured by the first link's move up the window.
+fn scrolled_by_each(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &[&str]) -> Vec<f32> {
+    keys.iter()
+        .map(|key| {
+            let before = first_link_top(cx, window);
+            press(cx, window, key);
+            settle(cx, window);
+            before - first_link_top(cx, window)
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+async fn the_arrow_keys_scroll_the_reader_a_line_and_the_page_keys_a_page(cx: &mut TestAppContext) {
+    let window = open_inbox(cx).await.window;
+    press(cx, window, "j");
+    settle(cx, window);
+    press(cx, window, "enter");
+    let moved = scrolled_by_each(
+        cx,
+        window,
+        &["down", "up", "space", "shift-space", "pagedown", "pageup"],
+    );
+    let (line, page) = (moved[0], moved[2]);
+    assert_eq!(
+        (line > 0., page > line, moved),
+        (true, true, vec![line, -line, page, -page, page, -page])
+    );
+}
+
+#[gpui_kit::test]
+async fn the_page_keys_scroll_a_plain_text_body(cx: &mut TestAppContext) {
+    let mut added = Vec::new();
+    let Opened { window, .. } = &open_with(cx, |store| {
+        added = seed_with(store, vec![(100, envelope("Long", SystemTime::now()))]);
+        let long = "A line of the message\r\n".repeat(400);
+        let raw = format!("Content-Type: text/plain\r\n\r\n{long}");
+        store.save_body(added[0], raw.as_bytes()).unwrap();
+    })
+    .await;
+    press(cx, *window, "enter");
+    settle(cx, *window);
+    let text_top = |cx: &mut TestAppContext| {
+        cx.update_window(*window, |_, window, _| {
+            f32::from(window.find(("text-piece", 0usize)).bounds().top())
+        })
+        .unwrap()
+    };
+    let before = text_top(cx);
+    press(cx, *window, "pagedown");
+    settle(cx, *window);
+    assert!(text_top(cx) < before);
+}
+
+#[gpui_kit::test]
+async fn tab_and_shift_tab_move_through_the_links_and_enter_opens_one(cx: &mut TestAppContext) {
+    let window = open_inbox(cx).await.window;
+    press(cx, window, "enter");
+    press(cx, window, "tab");
+    let first = focused(cx, window, ("link", 0));
+    press(cx, window, "tab");
+    let second = focused(cx, window, ("link", 0));
+    press(cx, window, "shift-tab");
+    let back = focused(cx, window, ("link", 0));
+    press(cx, window, "enter");
+    assert_eq!(
+        (first, second, back, cx.opened_url().as_deref()),
+        (
+            Some(true),
+            Some(false),
+            Some(true),
+            Some("https://click.example-news.com/?u=1&id=abc")
+        )
+    );
+}
+
+#[gpui_kit::test]
+async fn switching_to_simplified_text_from_a_link_keeps_the_keys_working(cx: &mut TestAppContext) {
+    let Opened { window, inbox, .. } = &open_inbox(cx).await;
+    press(cx, *window, "enter");
+    press(cx, *window, "tab");
+    let link_focused = focused(cx, *window, ("link", 0));
+    press(cx, *window, "v");
+    settle(cx, *window);
+    let reader_focused = focused(cx, *window, ("message-body", NEWEST_NEWSLETTER));
+    press(cx, *window, "escape");
+    press(cx, *window, "j");
+    assert_eq!(
+        (link_focused, reader_focused, selected_row(cx, inbox)),
+        (Some(true), Some(true), Some(1))
+    );
+}

@@ -8,7 +8,7 @@ use engine::{
     Uid, UidValidity,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::base::actions::{SelectDown, SelectUp};
+use gpui_kit::base::actions::{Confirm, SelectDown, SelectUp};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::list::{List, ListEvent, ListState};
 use gpui_kit::component::sidebar::{Sidebar, SidebarGroup, SidebarMenu, SidebarMenuItem};
@@ -25,8 +25,8 @@ use crate::components::{MailboxRow, ToolbarButton};
 use crate::mail::{BodyState, Mail, MailEvent};
 use crate::palette::{self, Entry, Run};
 use crate::reader::{
-    Body, NextInThread, OpenMessage, PreviousInThread, Reader, ReaderEvent, ThreadEntry, ToggleRemoteContent,
-    ToggleSimplified,
+    self, Body, LineDown, LineUp, NextInThread, OpenMessage, PageDown, PageUp, PreviousInThread, Reader,
+    ReaderEvent, ThreadEntry, ToggleRemoteContent, ToggleSimplified,
 };
 use crate::setup::{AccountSetup, SetupEvent};
 use crate::theme::{self, StyledText as _, TextRole};
@@ -44,7 +44,8 @@ actions!(
         ToggleRead,
         FocusSearch,
         OpenPalette,
-        AddAccount
+        AddAccount,
+        FocusMessageList
     ]
 );
 
@@ -75,6 +76,13 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("u", ToggleRead, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("/", FocusSearch, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new(PALETTE_KEY, OpenPalette, Some(WINDOW_KEY_CONTEXT)),
+        KeyBinding::new("escape", FocusMessageList, Some(WINDOW_KEY_CONTEXT)),
+        KeyBinding::new("up", LineUp, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("down", LineDown, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("pageup", PageUp, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("shift-space", PageUp, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("pagedown", PageDown, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("space", PageDown, Some(reader::KEY_CONTEXT)),
     ]);
 }
 
@@ -149,7 +157,7 @@ pub struct Inbox {
 impl Inbox {
     pub fn new(mail: Entity<Mail>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let list = cx.new(|cx| ListState::new(ThreadList::new(mail.clone()), window, cx));
-        let reader = cx.new(|_| Reader::new());
+        let reader = cx.new(Reader::new);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search mail"));
         let subscriptions = vec![
             cx.subscribe_in(&mail, window, Self::on_mail_event),
@@ -842,6 +850,11 @@ impl Inbox {
             .child(
                 div()
                     .key_context(LIST_KEY_CONTEXT)
+                    .capture_action(cx.listener(|this, _: &Confirm, window, cx| {
+                        if this.selected_row(cx).is_some() {
+                            this.reader.focus_handle(cx).focus(window, cx);
+                        }
+                    }))
                     .flex_1()
                     .min_h_0()
                     .child(List::new(&self.list).size_full()),
@@ -921,6 +934,9 @@ impl Render for Inbox {
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::add_account))
+            .on_action(cx.listener(|this, _: &FocusMessageList, window, cx| {
+                this.list.update(cx, |list, cx| list.focus(window, cx));
+            }))
             .items_stretch()
             .size_full()
             .bg(background)

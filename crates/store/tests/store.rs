@@ -264,12 +264,18 @@ fn removed_message_is_gone_with_its_body() {
 }
 
 #[test]
-fn same_uid_twice_in_a_mailbox_is_rejected() {
+fn adding_a_uid_the_mailbox_has_keeps_the_first_copy() {
     let mut fixture = open();
-    let result = fixture
+    let first = fixture
         .store
-        .add_messages(fixture.inbox, &[message(1, "a"), message(1, "b")]);
-    assert!(matches!(result, Err(Error::Database(_))));
+        .add_messages(fixture.inbox, &[message(1, "a")])
+        .unwrap();
+    let again = fixture
+        .store
+        .add_messages(fixture.inbox, &[message(1, "a"), message(2, "b")])
+        .unwrap();
+    assert_eq!(again[0], first[0]);
+    assert_eq!(fixture.store.uids(fixture.inbox).unwrap().len(), 2);
 }
 
 #[test]
