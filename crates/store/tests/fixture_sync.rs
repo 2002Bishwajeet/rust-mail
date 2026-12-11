@@ -212,7 +212,9 @@ async fn server_search_widens_local_results_with_body_matches() {
         .await
         .unwrap();
     let on_server = hits.len();
-    store.widen(&mut found, hits).unwrap();
+    store
+        .widen(&Query::parse("body:plain"), &mut found, hits)
+        .unwrap();
     let mut subjects: Vec<String> = found
         .messages
         .iter()

@@ -377,7 +377,7 @@ impl ImapSession for FakeSession {
             mailbox
                 .messages
                 .iter()
-                .filter(|m| query.matches(&searchable(&m.raw, &parse_envelope(&m.raw), &m.flags)))
+                .filter(|m| query.matches(&searchable(&m.raw, parse_envelope(&m.raw), &m.flags)))
                 .map(|m| uid_of(m.uid))
                 .collect()
         })
@@ -521,15 +521,16 @@ fn parse_envelope(raw: &[u8]) -> Envelope {
     }
 }
 
-fn searchable<'a>(raw: &'a [u8], envelope: &'a Envelope, flags: &Flags) -> Searchable<'a> {
+fn searchable(raw: &[u8], envelope: Envelope, flags: &Flags) -> Searchable {
+    let first_email = |addresses: Vec<Address>| addresses.into_iter().next().map(|a| a.email);
     Searchable {
-        from: envelope.from.first().map_or("", |a| a.email.as_str()),
-        to: envelope.to.first().map_or("", |a| a.email.as_str()),
-        subject: envelope.subject.as_deref().unwrap_or(""),
+        from: first_email(envelope.from).unwrap_or_default(),
+        to: first_email(envelope.to).unwrap_or_default(),
+        subject: envelope.subject.unwrap_or_default(),
         body: std::str::from_utf8(raw)
             .ok()
             .and_then(|text| text.split_once("\r\n\r\n"))
-            .map_or("", |(_, body)| body),
+            .map_or_else(String::new, |(_, body)| body.to_owned()),
         unread: !flags.seen,
         starred: flags.flagged,
         has_attachment: false,

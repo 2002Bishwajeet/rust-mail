@@ -1,4 +1,4 @@
-use engine::{Query, ServerHit, Term};
+use engine::{MessageId, Query, ServerHit, Term};
 use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, params, params_from_iter};
 
@@ -49,14 +49,18 @@ impl Store {
         })
     }
 
-    /// Adds the server's `hits` that `found` lacks: as the stored message when the store holds
-    /// it under the same UIDVALIDITY, else as they are. What was found stays, so a server search only widens the results.
-    pub fn widen(&self, found: &mut Found, hits: Vec<ServerHit>) -> Result<()> {
+    /// Adds the server's `hits` for `query` that `found` lacks: as the stored message when the
+    /// store holds it under the same UIDVALIDITY and it could match `query`, else as they are. A
+    /// stored message whose body is fetched is added only if it matches; one whose body is not
+    /// only if what the store knows of it doesn't rule it out. What was found stays, so a server
+    /// search only widens the results.
+    pub fn widen(&self, query: &Query, found: &mut Found, hits: Vec<ServerHit>) -> Result<()> {
         let mut stored = self.conn.prepare_cached(&format!(
             "SELECT {MESSAGE_COLUMNS} FROM mailbox_messages c JOIN messages m ON m.id = c.message_id
              JOIN mailboxes b ON b.id = c.mailbox_id
              WHERE b.account_id = ?1 AND b.name = ?2 AND b.uid_validity = ?3 AND c.uid = ?4"
         ))?;
+        let unfetched = unfetched_body(query, true);
         for hit in hits {
             let message = stored
                 .query_row(
@@ -71,7 +75,13 @@ impl Store {
                 .optional()?;
             match message {
                 Some(message) if !found.messages.iter().any(|m| m.id == message.id) => {
-                    found.messages.push(message);
+                    let possible = match message.body_fetched {
+                        true => query,
+                        false => &unfetched,
+                    };
+                    if self.could_match(possible, message.id)? {
+                        found.messages.push(message);
+                    }
                 }
                 None if !found.server.contains(&hit) => found.server.push(hit),
                 _ => {}
@@ -80,7 +90,21 @@ impl Store {
         Ok(())
     }
 
+    fn could_match(&self, query: &Query, id: MessageId) -> Result<bool> {
+        Ok(!self.select(query, Order::Newest, 1, Some(id))?.is_empty())
+    }
+
     fn matching(&self, query: &Query, order: Order, limit: usize) -> Result<Vec<StoredMessage>> {
+        self.select(query, order, limit, None)
+    }
+
+    fn select(
+        &self,
+        query: &Query,
+        order: Order,
+        limit: usize,
+        only: Option<MessageId>,
+    ) -> Result<Vec<StoredMessage>> {
         let parts = match query {
             Query::And(parts) => parts.as_slice(),
             query => std::slice::from_ref(query),
@@ -99,6 +123,10 @@ impl Store {
             }
         };
         conditions.extend(filters.iter().map(|filter| condition(filter, &mut params)));
+        if let Some(id) = only {
+            params.push(Value::Integer(i64::try_from(id.0).unwrap_or(i64::MAX)));
+            conditions.push("m.id = ?".to_owned());
+        }
         conditions.push("1".to_owned());
         let sort = match (order, ranked.is_empty()) {
             (Order::Relevance, false) => "search.rank",
@@ -111,6 +139,21 @@ impl Store {
         ))?;
         let rows = stmt.query_map(params_from_iter(params), stored_message)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// What `query` asks of a message whose body is not fetched: words that must match may be in the
+/// body and an attachment may be there, so they are taken to match; negated, they must still be
+/// absent from what is stored.
+fn unfetched_body(query: &Query, positive: bool) -> Query {
+    match query {
+        Query::And(parts) => Query::And(parts.iter().map(|p| unfetched_body(p, positive)).collect()),
+        Query::Or(parts) => Query::Or(parts.iter().map(|p| unfetched_body(p, positive)).collect()),
+        Query::Not(inner) => Query::Not(Box::new(unfetched_body(inner, !positive))),
+        Query::Term(Term::Text(_) | Term::Body(_) | Term::HasAttachment) if positive => {
+            Query::And(Vec::new())
+        }
+        Query::Term(_) => query.clone(),
     }
 }
 

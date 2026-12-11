@@ -453,8 +453,9 @@ fn widening_adds_what_only_the_server_found_after_the_local_results() {
         hit("INBOX", 2, "Lunch"),
         hit("INBOX", 9, "Invoice from the server"),
     ];
-    fixture.store.widen(&mut found, hits.clone()).unwrap();
-    fixture.store.widen(&mut found, hits).unwrap();
+    let query = Query::parse("invoice");
+    fixture.store.widen(&query, &mut found, hits.clone()).unwrap();
+    fixture.store.widen(&query, &mut found, hits).unwrap();
     assert_eq!(
         (id_list(&found.messages), found.server.len()),
         (vec![ids[0], ids[1]], 1)
@@ -467,7 +468,7 @@ fn a_server_hit_in_an_unknown_mailbox_is_kept_as_it_came() {
     add(&mut fixture, &[message(1, "Invoice")]);
     let mut found = find(&fixture, "invoice", Order::Relevance);
     let other = hit("Lists/rust", 1, "Invoice");
-    fixture.store.widen(&mut found, vec![other.clone()]).unwrap();
+    widen(&fixture, "invoice", &mut found, vec![other.clone()]);
     assert_eq!(found.server, [other]);
 }
 
@@ -481,11 +482,51 @@ fn a_server_hit_under_another_uid_validity_is_kept_as_it_came() {
         uid_validity: UidValidity::new(2).unwrap(),
         ..hit("INBOX", 5, "Invoice, renumbered")
     };
-    fixture.store.widen(&mut found, vec![renumbered.clone()]).unwrap();
+    widen(&fixture, "invoice", &mut found, vec![renumbered.clone()]);
     assert_eq!(
         (id_list(&found.messages), found.server),
         (local, vec![renumbered])
     );
+}
+
+fn widen(fixture: &Fixture, query: &str, found: &mut Found, hits: Vec<ServerHit>) {
+    fixture.store.widen(&Query::parse(query), found, hits).unwrap();
+}
+
+#[test]
+fn widening_leaves_out_a_stored_hit_that_a_negated_word_excludes() {
+    let mut fixture = synced();
+    add(&mut fixture, &[message(1, "Invoice draft")]);
+    let mut found = find(&fixture, "invoice -draft", Order::Relevance);
+    widen(
+        &fixture,
+        "invoice -draft",
+        &mut found,
+        vec![hit("INBOX", 1, "Invoice draft")],
+    );
+    assert_eq!((found.messages.len(), found.server.len()), (0, 0));
+}
+
+#[test]
+fn widening_leaves_out_a_stored_hit_whose_fetched_body_rules_it_out() {
+    let mut fixture = synced();
+    let ids = add(
+        &mut fixture,
+        &[message(1, "Invoice"), message(2, "Lunch"), message(3, "Notes")],
+    );
+    fixture.store.set_body(ids[0], b"raw", "Paid in full.").unwrap();
+    fixture
+        .store
+        .set_body(ids[1], b"raw", "Noon at the usual place.")
+        .unwrap();
+    let mut found = find(&fixture, "has:attachment OR budget", Order::Relevance);
+    let hits = vec![
+        hit("INBOX", 1, "Invoice"),
+        hit("INBOX", 2, "Lunch"),
+        hit("INBOX", 3, "Notes"),
+    ];
+    widen(&fixture, "has:attachment OR budget", &mut found, hits);
+    assert_eq!(id_list(&found.messages), [ids[2]]);
 }
 
 #[test]

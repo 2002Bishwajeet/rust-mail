@@ -109,12 +109,12 @@ impl Message {
         fake_key(self.uid)
     }
 
-    fn searchable(&self) -> Searchable<'_> {
+    fn searchable(&self) -> Searchable {
         let sent = ANCHOR_UNIX_SECONDS - u64::from(self.minutes_ago) * 60;
         Searchable {
-            from: &self.sender,
-            subject: &self.subject,
-            body: self.snippet,
+            from: self.sender.to_string(),
+            subject: self.subject.to_string(),
+            body: self.snippet.to_owned(),
             unread: self.unread,
             date: Some(UNIX_EPOCH + Duration::from_secs(sent)),
             ..Searchable::default()

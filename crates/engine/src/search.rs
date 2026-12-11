@@ -43,12 +43,12 @@ pub enum Term {
 pub struct Day(Date);
 
 /// What [`Query::matches`] looks at in a message.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Searchable<'a> {
-    pub from: &'a str,
-    pub to: &'a str,
-    pub subject: &'a str,
-    pub body: &'a str,
+#[derive(Debug, Clone, Default)]
+pub struct Searchable {
+    pub from: String,
+    pub to: String,
+    pub subject: String,
+    pub body: String,
     pub unread: bool,
     pub starred: bool,
     pub has_attachment: bool,
@@ -117,13 +117,13 @@ impl Term {
             .and_then(|date| date.duration_since(UNIX_EPOCH).ok())
             .and_then(|since| i64::try_from(since.as_secs()).ok());
         match self {
-            Term::Text(text) => [message.from, message.to, message.subject, message.body]
+            Term::Text(text) => [&message.from, &message.to, &message.subject, &message.body]
                 .iter()
                 .any(|field| contains_words(field, text)),
-            Term::From(text) => contains_words(message.from, text),
-            Term::To(text) => contains_words(message.to, text),
-            Term::Subject(text) => contains_words(message.subject, text),
-            Term::Body(text) => contains_words(message.body, text),
+            Term::From(text) => contains_words(&message.from, text),
+            Term::To(text) => contains_words(&message.to, text),
+            Term::Subject(text) => contains_words(&message.subject, text),
+            Term::Body(text) => contains_words(&message.body, text),
             Term::HasAttachment => message.has_attachment,
             Term::Unread => message.unread,
             Term::Read => !message.unread,
@@ -640,8 +640,8 @@ mod tests {
     #[test]
     fn matches_words_by_prefix_in_any_field() {
         let message = Searchable {
-            from: "Carol Jones <carol@corp.example>",
-            subject: "Quarterly results",
+            from: "Carol Jones <carol@corp.example>".to_owned(),
+            subject: "Quarterly results".to_owned(),
             ..Searchable::default()
         };
         let hits: Vec<bool> = ["quart res", "jon", "corp.ex", "results quarterly x"]
@@ -654,7 +654,7 @@ mod tests {
     #[test]
     fn matches_a_single_letter_only_as_a_whole_word() {
         let message = Searchable {
-            subject: "Plan B budget",
+            subject: "Plan B budget".to_owned(),
             ..Searchable::default()
         };
         let hits = (
@@ -668,7 +668,7 @@ mod tests {
     #[test]
     fn matches_flags_and_negation() {
         let message = Searchable {
-            subject: "Lunch",
+            subject: "Lunch".to_owned(),
             unread: true,
             ..Searchable::default()
         };
