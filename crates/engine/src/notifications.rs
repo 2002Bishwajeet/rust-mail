@@ -1,9 +1,10 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::SystemTime;
 
 use crate::{
     AccountId, Action, Address, FlagUpdate, Mailbox, MailboxId, MailboxRole, MessageId, MessageSummary,
-    Result, SavedDraft, Uid, UidValidity, sync::LocalStore,
+    Result, SavedDraft, Uid, UidValidity, WantedBody, sync::LocalStore,
 };
 
 /// More new messages than this for one account raise one summary instead of one each.
@@ -495,6 +496,22 @@ impl<S: LocalStore, F: FnMut(InboxChange)> LocalStore for InboxChanges<S, F> {
         self.store.save_body(message, raw)
     }
 
+    fn source(&self, message: MessageId) -> Result<Option<Vec<u8>>> {
+        self.store.source(message)
+    }
+
+    fn save_text_parts(&mut self, message: MessageId, readable: &[u8]) -> Result<()> {
+        self.store.save_text_parts(message, readable)
+    }
+
+    fn bodies_wanted(&self, mailbox: MailboxId, now: SystemTime, limit: usize) -> Result<Vec<WantedBody>> {
+        self.store.bodies_wanted(mailbox, now, limit)
+    }
+
+    fn body_failed(&mut self, message: MessageId, failures: u32, retry_at: SystemTime) -> Result<()> {
+        self.store.body_failed(message, failures, retry_at)
+    }
+
     fn next_action(&self, account: AccountId) -> Result<Option<(u64, Action)>> {
         self.store.next_action(account)
     }
@@ -856,6 +873,18 @@ mod tests {
             Ok(None)
         }
         fn save_body(&mut self, _: MessageId, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn source(&self, _: MessageId) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn save_text_parts(&mut self, _: MessageId, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn bodies_wanted(&self, _: MailboxId, _: SystemTime, _: usize) -> Result<Vec<WantedBody>> {
+            Ok(Vec::new())
+        }
+        fn body_failed(&mut self, _: MessageId, _: u32, _: SystemTime) -> Result<()> {
             Ok(())
         }
         fn next_action(&self, _: AccountId) -> Result<Option<(u64, Action)>> {
