@@ -97,7 +97,7 @@ impl ServerSearch {
                 self.found = Some(found);
             }
         }
-        hits.sort_by(|a, b| b.summary.envelope.date.cmp(&a.summary.envelope.date));
+        hits.sort_by_key(|hit| std::cmp::Reverse(hit.summary.envelope.date));
         Ok(hits)
     }
 }

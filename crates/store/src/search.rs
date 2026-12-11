@@ -36,9 +36,10 @@ impl Store {
     pub fn search(&self, query: &Query, order: Order, limit: usize) -> Result<Found> {
         let messages = self.matching(query, order, limit)?;
         if let (true, Some(any_word)) = (messages.is_empty(), query.any_word()) {
+            let messages = self.matching(&any_word, order, limit)?;
             return Ok(Found {
-                messages: self.matching(&any_word, order, limit)?,
-                any_word: true,
+                any_word: !messages.is_empty(),
+                messages,
                 server: Vec::new(),
             });
         }

@@ -407,6 +407,14 @@ fn a_match_on_every_word_is_not_a_fallback() {
     assert!(!find(&fixture, "quarterly lunch", Order::Relevance).any_word);
 }
 
+#[test]
+fn a_fallback_that_finds_nothing_is_not_reported() {
+    let mut fixture = open();
+    add(&mut fixture, &[message(1, "Quarterly report")]);
+    let found = find(&fixture, "zebra quokka", Order::Relevance);
+    assert_eq!((found.any_word, found.messages.len()), (false, 0));
+}
+
 fn hit(mailbox: &str, uid: u32, subject: &str) -> ServerHit {
     ServerHit {
         account: AccountId(1),

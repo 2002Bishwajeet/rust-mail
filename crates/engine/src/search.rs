@@ -373,7 +373,7 @@ fn term(word: &str) -> Option<Query> {
 }
 
 fn text(text: String) -> Option<Query> {
-    has_words(&text).then(|| Query::Term(Term::Text(text)))
+    has_words(&text).then_some(Query::Term(Term::Text(text)))
 }
 
 fn has_words(text: &str) -> bool {
