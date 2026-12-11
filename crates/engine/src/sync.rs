@@ -282,7 +282,8 @@ async fn update(
             let left = local.len() - gone.len();
             let unstored = usize::try_from(state.message_count).map_or(0, |n| n.saturating_sub(left));
             let arrived = state.uid_next.get().saturating_sub(uid_next.get()) as usize;
-            (gone, new_uid_batches(uid_next, state.uid_next), unstored.min(arrived))
+            let new = new_uid_batches(uid_next, state.uid_next);
+            (gone, new, unstored.min(arrived))
         }
         _ => {
             let server = imap.list_uids().await?;
