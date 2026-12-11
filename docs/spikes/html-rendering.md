@@ -18,7 +18,7 @@ Measured on the G14 (Ryzen, 12 threads, 16 GB), Rust 1.100.0, release builds, Me
   - An absolutely positioned `canvas` measures the body's width and scale factor. A render runs on the background executor whenever the message, width, scale or remote setting changes; at most one runs at a time, and when it finishes the next starts if the target moved on.
   - Bands are shown as `img(Arc<RenderImage>)`, and the previous page's images are dropped from GPUI's atlas when it is replaced. Link hotspots are `div`s with `Role::Link`, the link text as their accessible label, a tooltip with the URL and `cx.open_url` on click.
   - `v` or the "Simplified" button switch to the Markdown in GPUI Kit's `TextView::markdown`. If Blitz fails, the reader falls back to it with a note.
-  - `i` or the bar's button loads or blocks remote content. Opening another message blocks it again.
+  - `i` or the bar's button loads or blocks remote content. Opening another message blocks it again. When some of it fails, the bar says why (unreachable, refused by the server, or over the message's limits) and `shift-i` or Retry fetches it again (#90).
   - Scrolling uses the kit's `overflow_y_scrollbar`, keyed by message so each message opens at the top.
 - **Five newsletters** were added to the mime corpus (`crates/mime/tests/corpus/`), with snapshots:
   - `01` (tables, existing)
@@ -136,7 +136,7 @@ To check that switching messages frees the old page, the headless driver went th
 - **Content wider than the pane is clipped.** The page is laid out at the pane's width and never scrolls sideways. Tables shrink to fit, but a fixed-width `div`, an image or an unbreakable string wider than the pane is cut off at the right edge (tested). Horizontal scrolling would need the band images and link boxes to scroll together; "Simplified" shows the text meanwhile.
 - **Dark theme.** Messages are shown on white paper. A message without its own background sits flush against the paper's edge. Adapting colours, as Aviary does, is a design decision for later.
 - **Narrow windows.** DESIGN.md says the reader replaces the list below ~1000 px. That isn't built yet (#11), which is why the 900×700 shots have a 213 px pane.
-- **Fetched resources aren't kept.** Every render with remote content allowed fetches them again, including the one after a resize. They should be cached per message while it is open.
+- **Fetched resources are kept per message** (#90). A `Session` shares what a message's renders fetched, so a resize fetches nothing new; it is cancelled when the message changes, which stops a running render while it waits on the network or between bands and drops its waiting fetches. A page makes at most 64 requests, repeats of a URL included, and a message fetches at most 64 distinct URLs and 16 MiB.
 - **The Markdown fallback flattens data tables** into a paragraph per cell. Joining a row's cells into one line, or emitting GFM tables for small non-layout tables, would read better.
 - Previews and search text should come from `to_markdown` (or `mail_mime::html_to_text`), never from Blitz.
 

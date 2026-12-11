@@ -35,6 +35,7 @@ struct State {
     broken: Vec<(String, Error)>,
     unreadable: Vec<(String, Uid)>,
     fetched: Vec<UidRange>,
+    flags_fetched: Vec<UidRange>,
     section_fetches: Vec<Vec<Uid>>,
     after: Vec<(&'static str, Hook)>,
     opened: Vec<String>,
@@ -73,6 +74,7 @@ impl FakeServer {
                 broken: Vec::new(),
                 unreadable: Vec::new(),
                 fetched: Vec::new(),
+                flags_fetched: Vec::new(),
                 section_fetches: Vec::new(),
                 after: Vec::new(),
                 opened: Vec::new(),
@@ -130,8 +132,8 @@ impl FakeServer {
         std::mem::take(&mut self.lock().section_fetches)
     }
 
-    /// Runs `hook` once, as soon as the next `command` (`"fetch_structures"` or
-    /// `"fetch_sections"`) of any session has answered, as another connection would between two
+    /// Runs `hook` once, as soon as the next `command` (`"fetch_structures"`,
+    /// `"fetch_sections"` or `"append"`) of any session has answered, as another connection would between two
     /// fetches.
     pub fn after_next(&self, command: &'static str, hook: impl FnOnce() + Send + 'static) {
         self.lock().after.push((command, Box::new(hook)));
@@ -153,6 +155,11 @@ impl FakeServer {
         std::mem::take(&mut self.lock().fetched)
     }
 
+    /// The ranges `fetch_flags` was asked for since the last call.
+    pub fn take_flags_fetched(&self) -> Vec<UidRange> {
+        std::mem::take(&mut self.lock().flags_fetched)
+    }
+
     /// The mailboxes sessions selected since the last call, in order.
     pub fn take_opened(&self) -> Vec<String> {
         std::mem::take(&mut self.lock().opened)
@@ -164,6 +171,14 @@ impl FakeServer {
             .lock()
             .mailbox_mut(mailbox)?
             .deliver(raw.to_vec(), Flags::default()))
+    }
+
+    /// Expunges `uid` from `mailbox`, without a session.
+    pub fn expunge(&self, mailbox: &str, uid: Uid) -> Result<()> {
+        self.lock()
+            .mailbox_mut(mailbox)?
+            .expunge_where(|m| m.uid == uid.get());
+        Ok(())
     }
 
     /// Renumbers the mailbox as a server does after a rebuild: new UIDVALIDITY, UIDs from 1.
@@ -430,6 +445,7 @@ impl ImapSession for FakeSession {
 
     async fn fetch_flags(&mut self, uids: UidRange) -> Result<Vec<FlagUpdate>> {
         self.server.injected_failure("fetch_flags")?;
+        self.server.lock().flags_fetched.push(uids);
         self.flag_updates(|m| uids.contains(uid_of(m.uid)))
     }
 
@@ -540,10 +556,11 @@ impl ImapSession for FakeSession {
 
     async fn append(&mut self, mailbox: &str, message: &[u8], flags: &Flags) -> Result<Option<Uid>> {
         self.server.injected_failure("append")?;
-        let mut state = self.authenticated()?;
-        let uid = state
+        let uid = self
+            .authenticated()?
             .mailbox_mut(mailbox)?
             .deliver(message.to_vec(), flags.clone());
+        self.server.run_hook("append");
         Ok(Some(uid))
     }
 

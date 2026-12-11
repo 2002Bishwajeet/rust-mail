@@ -306,7 +306,8 @@ fn parse_queued(line: &str) -> Option<Queued> {
 ///
 /// Mail is new when its UID is at or past the UIDNEXT of the Inbox's last complete sync. The
 /// first sync and a sync after a UIDVALIDITY change report none, and each sync of an Inbox
-/// reports its new mail once, when the sync completes.
+/// reports its new mail once, when the sync completes. So the history of an Inbox, the mail it
+/// held when sync first saw it, never notifies, however long after sync stores it.
 pub struct InboxChanges<S, F> {
     store: S,
     on_change: F,
@@ -430,6 +431,14 @@ impl<S: LocalStore, F: FnMut(InboxChange)> LocalStore for InboxChanges<S, F> {
         self.store.known_uids(mailbox)
     }
 
+    fn history_below(&self, mailbox: MailboxId) -> Result<Option<Uid>> {
+        self.store.history_below(mailbox)
+    }
+
+    fn set_history_below(&mut self, mailbox: MailboxId, below: Option<Uid>) -> Result<()> {
+        self.store.set_history_below(mailbox, below)
+    }
+
     fn add_messages(&mut self, mailbox: MailboxId, messages: &[MessageSummary]) -> Result<()> {
         self.store.add_messages(mailbox, messages)?;
         let mut inboxes = self.inboxes.borrow_mut();
@@ -517,8 +526,16 @@ impl<S: LocalStore, F: FnMut(InboxChange)> LocalStore for InboxChanges<S, F> {
         id: u64,
         draft: u64,
         versions: &[SavedDraft],
-    ) -> Result<()> {
+    ) -> Result<Vec<SavedDraft>> {
         self.store.draft_saved(account, id, draft, versions)
+    }
+
+    fn cancel_draft(&mut self, account: AccountId, draft: u64) -> Result<Vec<SavedDraft>> {
+        self.store.cancel_draft(account, draft)
+    }
+
+    fn forget_draft(&mut self, account: AccountId, draft: u64) -> Result<()> {
+        self.store.forget_draft(account, draft)
     }
 }
 
@@ -526,7 +543,9 @@ impl<S: LocalStore, F: FnMut(InboxChange)> LocalStore for InboxChanges<S, F> {
 mod tests {
     use super::*;
     use crate::testing::FakeServer;
-    use crate::{Envelope, Flags, ImapSession as _, sync_account};
+    use std::future::{pending, ready};
+
+    use crate::{Envelope, Error, Flags, ImapSession as _, SyncEvent, sync_account, watch_inbox};
 
     const ADA: AccountId = AccountId(1);
     const BOB: AccountId = AccountId(2);
@@ -788,6 +807,7 @@ mod tests {
     #[derive(Default)]
     struct Memory {
         mailboxes: Vec<(Mailbox, Vec<Uid>)>,
+        history_below: HashMap<MailboxId, Uid>,
     }
 
     fn id(index: usize) -> MailboxId {
@@ -827,6 +847,16 @@ mod tests {
         }
         fn known_uids(&self, mailbox: MailboxId) -> Result<Vec<Uid>> {
             Ok(self.mailboxes[(mailbox.0 - INBOX.0) as usize].1.clone())
+        }
+        fn history_below(&self, mailbox: MailboxId) -> Result<Option<Uid>> {
+            Ok(self.history_below.get(&mailbox).copied())
+        }
+        fn set_history_below(&mut self, mailbox: MailboxId, below: Option<Uid>) -> Result<()> {
+            match below {
+                Some(below) => self.history_below.insert(mailbox, below),
+                None => self.history_below.remove(&mailbox),
+            };
+            Ok(())
         }
         fn add_messages(&mut self, mailbox: MailboxId, messages: &[MessageSummary]) -> Result<()> {
             let uids = uids(self, mailbox);
@@ -871,7 +901,13 @@ mod tests {
         fn dequeue(&mut self, _: u64) -> Result<()> {
             Ok(())
         }
-        fn draft_saved(&mut self, _: AccountId, _: u64, _: u64, _: &[SavedDraft]) -> Result<()> {
+        fn draft_saved(&mut self, _: AccountId, _: u64, _: u64, _: &[SavedDraft]) -> Result<Vec<SavedDraft>> {
+            Ok(Vec::new())
+        }
+        fn cancel_draft(&mut self, _: AccountId, _: u64) -> Result<Vec<SavedDraft>> {
+            Ok(Vec::new())
+        }
+        fn forget_draft(&mut self, _: AccountId, _: u64) -> Result<()> {
             Ok(())
         }
     }
@@ -907,6 +943,7 @@ mod tests {
         let mut record = |c| changes.push(c);
         let inbox_holding = |uids: Vec<Uid>| Memory {
             mailboxes: vec![(inbox(), uids)],
+            ..Memory::default()
         };
         let three = (1..=3).filter_map(Uid::new).collect();
         let mut store = InboxChanges::new(inbox_holding(three), &mut record as &mut dyn FnMut(InboxChange));
@@ -1004,6 +1041,52 @@ mod tests {
             sync(&server, &mut store).await,
             [InboxChange::Gone(vec![key(ADA, 1)])]
         );
+    }
+
+    #[tokio::test]
+    async fn inbox_history_never_notifies_while_mail_arriving_during_its_backfill_does() {
+        let server = FakeServer::new("ada", "secret");
+        for _ in 0..450 {
+            server.deliver("INBOX", LUNCH).unwrap();
+        }
+        let mut attempts = 0;
+        let connect = || {
+            attempts += 1;
+            let mut imap = server.session();
+            async move {
+                match attempts {
+                    1 => imap.login("ada", "secret").await.map(|()| imap),
+                    _ => Err(Error::Auth("stop the test".into())),
+                }
+            }
+        };
+        let on_event = |event: SyncEvent| match event {
+            SyncEvent::Progress { done: 200, .. } => {
+                server.deliver("INBOX", LUNCH).unwrap();
+            }
+            SyncEvent::Watching => server.fail_next("idle", Error::Network("reset".into())),
+            _ => {}
+        };
+        let mut changes = Vec::new();
+        let mut inbox = InboxChanges::new(Memory::default(), |c| changes.push(c));
+        watch_inbox(connect, |_| ready(()), pending, &mut inbox, ADA, on_event).await;
+        drop(inbox);
+        assert_eq!(arrived(&changes), [vec![Uid::new(451).unwrap()]]);
+    }
+
+    #[tokio::test]
+    async fn inbox_history_left_by_an_interrupted_first_sync_never_notifies() {
+        let server = FakeServer::new("ada", "secret");
+        for _ in 0..450 {
+            server.deliver("INBOX", LUNCH).unwrap();
+        }
+        let mut imap = server.session();
+        imap.login("ada", "secret").await.unwrap();
+        let mut store = Memory::default();
+        let interrupt = |_| server.fail_next("fetch_summaries", Error::Network("reset".into()));
+        let interrupted = sync_account(&mut imap, &mut store, ADA, interrupt).await;
+        assert!(interrupted.is_err());
+        assert_eq!(sync(&server, &mut store).await, []);
     }
 
     #[test]

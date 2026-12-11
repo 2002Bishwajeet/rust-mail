@@ -13,7 +13,8 @@ use engine::MailKey;
 use crate::components::{MailboxRow, MessageRow};
 use crate::messages::{FAKE_INBOX, Message, fake_messages, newsletters};
 use crate::reader::{
-    self, LineDown, LineUp, PageDown, PageUp, Reader, ToggleRemoteContent, ToggleSimplified,
+    self, LineDown, LineUp, PageDown, PageUp, Reader, RetryRemoteContent, ToggleRemoteContent,
+    ToggleSimplified,
 };
 use crate::theme::{self, StyledText as _, TextRole};
 
@@ -32,6 +33,7 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("j", SelectDown, Some(LIST_KEY_CONTEXT)),
         KeyBinding::new("k", SelectUp, Some(LIST_KEY_CONTEXT)),
         KeyBinding::new("i", ToggleRemoteContent, Some(TYPING_FREE_CONTEXT)),
+        KeyBinding::new("shift-i", RetryRemoteContent, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("v", ToggleSimplified, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("escape", FocusMessageList, Some(WINDOW_KEY_CONTEXT)),
         KeyBinding::new("up", LineUp, Some(reader::KEY_CONTEXT)),
@@ -151,6 +153,10 @@ impl Render for Inbox {
             .on_action(cx.listener(|this, _: &ToggleRemoteContent, _, cx| {
                 this.reader
                     .update(cx, |reader, cx| reader.toggle_remote_content(cx));
+            }))
+            .on_action(cx.listener(|this, _: &RetryRemoteContent, _, cx| {
+                this.reader
+                    .update(cx, |reader, cx| reader.retry_remote_content(cx));
             }))
             .on_action(cx.listener(|this, _: &ToggleSimplified, _, cx| {
                 this.reader.update(cx, |reader, cx| reader.toggle_simplified(cx));

@@ -219,6 +219,23 @@ impl Store {
         Ok(uids)
     }
 
+    pub(crate) fn history_below(&self, mailbox: MailboxId) -> Result<Option<Uid>> {
+        let below: Option<u32> = self.conn.query_row(
+            "SELECT history_below FROM mailboxes WHERE id = ?1",
+            [mailbox.0],
+            |row| row.get(0),
+        )?;
+        Ok(below.and_then(Uid::new))
+    }
+
+    pub(crate) fn set_history_below(&mut self, mailbox: MailboxId, below: Option<Uid>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE mailboxes SET history_below = ?2 WHERE id = ?1",
+            params![mailbox.0, below.map(Uid::get)],
+        )?;
+        Ok(())
+    }
+
     /// Sets the flags of the stored copies among `updates`, with the flag changes still queued
     /// for them made again on top; other UIDs are skipped.
     pub fn update_flags(&mut self, mailbox: MailboxId, updates: &[FlagUpdate]) -> Result<()> {
@@ -269,9 +286,10 @@ impl Store {
         Ok(copy.optional()?)
     }
 
-    /// Stores new messages of one mailbox. A message whose Message-ID the account already has
-    /// becomes another copy of that message and keeps its id, replacing the copy a queued move put
-    /// in the mailbox; any other is threaded and added to the search index.
+    /// Stores new messages of one mailbox. A UID the mailbox already has is skipped: a
+    /// concurrent sync may have stored it first. A message whose Message-ID the account already
+    /// has becomes another copy of that message, replacing the copy a queued move put in the
+    /// mailbox; any other is threaded and added to the search index.
     pub fn add_messages(
         &mut self,
         mailbox: MailboxId,
@@ -289,6 +307,10 @@ impl Store {
         let mut ids = Vec::with_capacity(messages.len());
         for message in messages {
             let envelope = &message.envelope;
+            if let Some(id) = copy_at(&tx, mailbox, message.uid)? {
+                ids.push(MessageId(id));
+                continue;
+            }
             let id = match existing(&tx, account, envelope)? {
                 Some(id) => {
                     tx.prepare_cached(
@@ -473,6 +495,13 @@ fn existing(tx: &Transaction, account: AccountId, envelope: &Envelope) -> Result
     Ok(tx
         .prepare_cached("SELECT id FROM messages WHERE account_id = ?1 AND message_id = ?2")?
         .query_row(params![account.0, message_id], |row| row.get(0))
+        .optional()?)
+}
+
+fn copy_at(tx: &Transaction, mailbox: MailboxId, uid: Uid) -> Result<Option<u64>> {
+    Ok(tx
+        .prepare_cached("SELECT message_id FROM mailbox_messages WHERE mailbox_id = ?1 AND uid = ?2")?
+        .query_row(params![mailbox.0, uid.get()], |row| row.get(0))
         .optional()?)
 }
 
