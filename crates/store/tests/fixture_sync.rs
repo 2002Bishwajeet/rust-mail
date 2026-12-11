@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::{key, open};
 use engine::{
@@ -53,6 +53,7 @@ with_and_without_condstore!(
     offline_actions_replay_in_order_once_the_server_is_back,
     action_queued_while_the_watcher_idles_reaches_the_server_once_woken,
     syncing_2000_messages_grows_peak_rss_by_less_than_50_mb,
+    inbox_mail_arrives_within_5_s_during_a_10000_message_first_sync,
 );
 
 /// Which fixture sync talks to. Stalwart can't turn CONDSTORE and QRESYNC off, so `Plain` hides
@@ -768,6 +769,39 @@ fn multiappend(account: &Account, messages: impl Iterator<Item = Vec<u8>>) {
     conn.write(&command).unwrap();
     let status = reply(&mut conn, "b ");
     assert!(status.starts_with("OK"), "{status}");
+}
+
+async fn inbox_mail_arrives_within_5_s_during_a_10000_message_first_sync(server: Server) {
+    const HISTORY: usize = 10_000;
+    if !fresh_fixture() {
+        return;
+    }
+    multiappend(&BOB, (0..HISTORY).map(message));
+    let mut store = open().store;
+    let mut backfilled = 0;
+    let mut waited = Duration::MAX;
+    watching(BOB, server, &mut store, async |events, _| {
+        let progress = |e: &SyncEvent| matches!(e, SyncEvent::Progress { .. });
+        wait_for(events, progress).await;
+        let mut writer = login(BOB).await.unwrap();
+        writer
+            .append("INBOX", &message(HISTORY), &Flags::default())
+            .await
+            .unwrap();
+        let delivered = Instant::now();
+        while let SyncEvent::Progress {
+            done, total: HISTORY, ..
+        } = wait_for(events, progress).await
+        {
+            backfilled = done;
+        }
+        waited = delivered.elapsed();
+    })
+    .await;
+    assert!(
+        waited < Duration::from_secs(5) && backfilled < HISTORY,
+        "new mail took {waited:?}, after {backfilled} of {HISTORY} history messages"
+    );
 }
 
 async fn syncing_2000_messages_grows_peak_rss_by_less_than_50_mb(server: Server) {
