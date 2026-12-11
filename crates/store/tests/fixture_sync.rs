@@ -4,13 +4,14 @@
 
 mod common;
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::{key, open};
 use engine::{
     AccountId, Action, ByteBudget, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxId,
-    MailboxRole, MessageStructure, MessageSummary, Messages, ModSeq, Result, Section, StoreMode, SyncEvent,
-    SyncState, Uid, UidRange, UidValidity, fetch_bodies, fetch_body, fetch_source, sync_account, watch_inbox,
+    MailboxRole, MessageStructure, MessageSummary, Messages, ModSeq, Pacing, Result, Section, StoreMode,
+    SyncEvent, SyncState, Uid, UidRange, UidValidity, fetch_bodies, fetch_body, fetch_source, sync_account,
+    watch_inbox,
 };
 use fixture::{ALICE, Account, BOB};
 use imap::Session;
@@ -53,6 +54,7 @@ with_and_without_condstore!(
     offline_actions_replay_in_order_once_the_server_is_back,
     action_queued_while_the_watcher_idles_reaches_the_server_once_woken,
     syncing_2000_messages_grows_peak_rss_by_less_than_50_mb,
+    inbox_mail_arrives_within_5_s_during_a_10000_message_first_sync,
 );
 
 /// Which fixture sync talks to. Stalwart can't turn CONDSTORE and QRESYNC off, so `Plain` hides
@@ -173,10 +175,12 @@ async fn watching(
 ) {
     let (sender, mut events) = unbounded_channel();
     let wake = Notify::new();
+    let mut pacing = Pacing::default();
     let watcher = watch_inbox(
         || connect(account, server),
         tokio::time::sleep,
         || wake.notified(),
+        &mut pacing,
         store,
         ACCOUNT,
         move |event| drop(sender.send(event)),
@@ -613,9 +617,14 @@ async fn watcher_reconnects_with_backoff_when_the_server_comes_back(server: Serv
         .await;
     })
     .await;
+    let jittered = |pause: Duration, base: u128| (base * 1000..=base * 1250).contains(&pause.as_millis());
     assert_eq!(
-        (pauses, uids(&store, "INBOX")),
-        (vec![Duration::from_secs(1), Duration::from_secs(2)], vec![1])
+        (
+            jittered(pauses[0], 1) && jittered(pauses[1], 2),
+            uids(&store, "INBOX")
+        ),
+        (true, vec![1]),
+        "{pauses:?}"
     );
 }
 
@@ -768,6 +777,39 @@ fn multiappend(account: &Account, messages: impl Iterator<Item = Vec<u8>>) {
     conn.write(&command).unwrap();
     let status = reply(&mut conn, "b ");
     assert!(status.starts_with("OK"), "{status}");
+}
+
+async fn inbox_mail_arrives_within_5_s_during_a_10000_message_first_sync(server: Server) {
+    const HISTORY: usize = 10_000;
+    if !fresh_fixture() {
+        return;
+    }
+    multiappend(&BOB, (0..HISTORY).map(message));
+    let mut store = open().store;
+    let mut backfilled = 0;
+    let mut waited = Duration::MAX;
+    watching(BOB, server, &mut store, async |events, _| {
+        let progress = |e: &SyncEvent| matches!(e, SyncEvent::Progress { .. });
+        wait_for(events, progress).await;
+        let mut writer = login(BOB).await.unwrap();
+        writer
+            .append("INBOX", &message(HISTORY), &Flags::default())
+            .await
+            .unwrap();
+        let delivered = Instant::now();
+        while let SyncEvent::Progress {
+            done, total: HISTORY, ..
+        } = wait_for(events, progress).await
+        {
+            backfilled = done;
+        }
+        waited = delivered.elapsed();
+    })
+    .await;
+    assert!(
+        waited < Duration::from_secs(5) && backfilled < HISTORY,
+        "new mail took {waited:?}, after {backfilled} of {HISTORY} history messages"
+    );
 }
 
 async fn syncing_2000_messages_grows_peak_rss_by_less_than_50_mb(server: Server) {

@@ -25,7 +25,7 @@ use gpui_kit::{
 };
 use image::{Frame, RgbaImage};
 use mail_mime::SanitizedHtml;
-use mail_render::{Link, Remote};
+use mail_render::{FailedRemote, Link, Remote, Session};
 
 use crate::components::{BodyNotice, Density, EmptyState, MessageRow, ReaderHeader};
 use crate::theme::{self, StyledText as _, TextRole};
@@ -34,6 +34,7 @@ actions!(
     reader,
     [
         ToggleRemoteContent,
+        RetryRemoteContent,
         ToggleSimplified,
         /// Opens the message after the shown one in its thread.
         NextInThread,
@@ -124,6 +125,12 @@ pub struct OpenMessage {
     pub thread: Vec<ThreadEntry>,
 }
 
+impl OpenMessage {
+    fn id(&self) -> (MailKey, MessageId) {
+        (self.key, self.message)
+    }
+}
+
 /// A message of the shown thread, as the reader lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadEntry {
@@ -162,7 +169,7 @@ struct Page {
     bands: Vec<Band>,
     truncated: bool,
     links: Vec<Link>,
-    failed_remote: usize,
+    failed_remote: FailedRemote,
 }
 
 struct Band {
@@ -175,7 +182,7 @@ enum RemoteState {
     Blocked,
     Loading,
     Loaded,
-    Failed(usize),
+    Failed(FailedRemote),
 }
 
 struct PlainText {
@@ -206,6 +213,7 @@ pub struct Reader {
     thread_scroll: ScrollHandle,
     render_in_flight: Option<Target>,
     _render: Option<Task<()>>,
+    session: Session,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
     link_focus: Vec<FocusHandle>,
@@ -229,6 +237,7 @@ impl Reader {
             thread_scroll: ScrollHandle::new(),
             render_in_flight: None,
             _render: None,
+            session: Session::default(),
             focus_handle: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
             link_focus: Vec::new(),
@@ -236,10 +245,15 @@ impl Reader {
         }
     }
 
-    /// Shows `message`, with its remote content blocked. Shown again under the same key, its
-    /// thread is updated, and its body only if that was still on its way.
+    /// Shows `message`, with its remote content blocked. Shown again, its thread is updated, and
+    /// its body only if that was still on its way. A UID names one message only within one
+    /// UIDVALIDITY, so a message under the same key but with another id is another message.
     pub fn show(&mut self, message: OpenMessage, cx: &mut Context<Self>) {
-        if let Some(current) = self.message.as_mut().filter(|current| current.key == message.key) {
+        if let Some(current) = self
+            .message
+            .as_mut()
+            .filter(|current| current.id() == message.id())
+        {
             current.thread = message.thread;
             cx.notify();
             if current.body.waiting() {
@@ -257,6 +271,9 @@ impl Reader {
         }
         self.message = Some(message);
         self.remote = Remote::Blocked;
+        self.restart_session();
+        self._render = None;
+        self.render_in_flight = None;
         self.failure = None;
         self.markdown = None;
         self.plain_text = None;
@@ -266,10 +283,10 @@ impl Reader {
         self.update_body(cx);
     }
 
-    /// Puts `body` in place of the body of the message under `key`, if that is still shown and
-    /// its body still on its way.
-    pub fn set_body(&mut self, key: MailKey, body: Body, cx: &mut Context<Self>) {
-        let shown = self.message.as_mut().filter(|message| message.key == key);
+    /// Puts `body` in place of the body of `message` under `key`, if that is still shown and its
+    /// body still on its way.
+    pub fn set_body(&mut self, key: MailKey, message: MessageId, body: Body, cx: &mut Context<Self>) {
+        let shown = self.message.as_mut().filter(|shown| shown.id() == (key, message));
         if let Some(message) = shown.filter(|message| message.body.waiting()) {
             message.body = body;
             self.update_body(cx);
@@ -312,6 +329,11 @@ impl Reader {
         self.message.as_ref().map(|message| message.key)
     }
 
+    /// The message on screen, by key and id.
+    pub fn shown(&self) -> Option<(MailKey, MessageId)> {
+        self.message.as_ref().map(OpenMessage::id)
+    }
+
     /// Whether the shown message's body is still on its way.
     pub fn waits_for_body(&self) -> bool {
         self.message
@@ -333,13 +355,26 @@ impl Reader {
             Remote::Blocked => Remote::Allowed,
             Remote::Allowed => Remote::Blocked,
         };
+        self.restart_session();
         self.update_body(cx);
     }
 
-    fn retry_remote_content(&mut self, cx: &mut Context<Self>) {
-        if self.remote_bar_shown() && self.remote == Remote::Allowed {
+    fn restart_session(&mut self) {
+        self.session.cancel();
+        self.session = Session::default();
+    }
+
+    /// Fetches the page's remote content again, after some of it failed to load.
+    pub fn retry_remote_content(&mut self, cx: &mut Context<Self>) {
+        if self.remote_bar_shown() && self.can_retry() {
+            self.restart_session();
             self.update_body_with(true, cx);
         }
+    }
+
+    /// Some remote content failed for a reason other than the message's limits.
+    fn can_retry(&self) -> bool {
+        matches!(self.remote_content_state(), RemoteState::Failed(failed) if failed.over_limit < failed.total())
     }
 
     fn remote_bar_shown(&self) -> bool {
@@ -356,10 +391,12 @@ impl Reader {
         match (self.remote, loaded) {
             (Remote::Blocked, _) => RemoteState::Blocked,
             (Remote::Allowed, None) => RemoteState::Loading,
-            (Remote::Allowed, Some(page)) if page.failed_remote > 0 && self.render_in_flight.is_some() => {
+            (Remote::Allowed, Some(page))
+                if page.failed_remote.total() > 0 && self.render_in_flight.is_some() =>
+            {
                 RemoteState::Loading
             }
-            (Remote::Allowed, Some(page)) if page.failed_remote > 0 => {
+            (Remote::Allowed, Some(page)) if page.failed_remote.total() > 0 => {
                 RemoteState::Failed(page.failed_remote)
             }
             (Remote::Allowed, Some(_)) => RemoteState::Loaded,
@@ -455,29 +492,36 @@ impl Reader {
             return;
         }
         self.render_in_flight = Some(target);
+        let session = self.session.clone();
         let render = cx
             .background_executor()
-            .spawn(async move { render_page(&html, target) });
+            .spawn(async move { render_page(&html, target, &session) });
         self._render = Some(cx.spawn(async move |this, cx| {
             let page = render.await;
             this.update(cx, |this, cx| this.rendered(target, page, cx)).ok();
         }));
     }
 
-    fn rendered(&mut self, target: Target, page: Result<Page, mail_render::Error>, cx: &mut Context<Self>) {
+    fn rendered(
+        &mut self,
+        target: Target,
+        page: Result<Option<Page>, mail_render::Error>,
+        cx: &mut Context<Self>,
+    ) {
         self.render_in_flight = None;
         let shows_this_content = self
             .target()
             .is_some_and(|now| (now.key, now.remote) == (target.key, target.remote));
         if shows_this_content {
             match page {
-                Ok(page) => {
+                Ok(Some(page)) => {
                     self.drop_page(cx);
                     let handles = self.link_focus.len().max(page.links.len());
                     self.link_focus
                         .resize_with(handles, || cx.focus_handle().tab_stop(true));
                     self.page = Some(page);
                 }
+                Ok(None) => {}
                 Err(error) => self.failure = Some(error),
             }
         }
@@ -626,8 +670,7 @@ impl Reader {
             RemoteState::Blocked => "Remote images and styles are blocked.".into(),
             RemoteState::Loading => "Loading remote content…".into(),
             RemoteState::Loaded => "Remote images and styles are loaded.".into(),
-            RemoteState::Failed(1) => "1 remote item did not load.".into(),
-            RemoteState::Failed(count) => format!("{count} remote items did not load.").into(),
+            RemoteState::Failed(failed) => failed_text(failed).into(),
         };
         let action = match state {
             RemoteState::Blocked => "Load remote content",
@@ -650,12 +693,17 @@ impl Reader {
                 .text_color(theme.muted_foreground)
                 .child(Icon::new(IconName::ImageOff).small())
                 .child(div().flex_1().min_w(theme::reader_wrap_width()).child(text))
-                .when(matches!(state, RemoteState::Failed(_)), |bar| {
+                .when(self.can_retry(), |bar| {
                     bar.child(
                         Button::new("retry-remote-content")
                             .ghost()
                             .small()
                             .label("Retry")
+                            .tooltip_with_action(
+                                "Retry loading remote content",
+                                &RetryRemoteContent,
+                                Some(crate::inbox::WINDOW_KEY_CONTEXT),
+                            )
                             .on_click(cx.listener(|this, _, _, cx| this.retry_remote_content(cx))),
                     )
                 })
@@ -977,9 +1025,49 @@ fn render_page_element(
         .children(hotspots)
 }
 
-fn render_page(html: &SanitizedHtml, target: Target) -> Result<Page, mail_render::Error> {
+fn failed_text(failed: FailedRemote) -> String {
+    let total = failed.total();
+    let items = match total {
+        1 => "1 remote item".to_owned(),
+        _ => format!("{total} remote items"),
+    };
+    let were = if total == 1 { "was" } else { "were" };
+    match failed {
+        FailedRemote { unreachable, .. } if unreachable == total => {
+            format!("{items} could not be reached. Check your connection, then retry.")
+        }
+        FailedRemote { refused, .. } if refused == total => format!("The server refused {items}."),
+        FailedRemote { over_limit, .. } if over_limit == total => {
+            format!("{items} {were} over this message's limits and {were} not loaded.")
+        }
+        FailedRemote {
+            unreachable,
+            refused,
+            over_limit,
+        } => {
+            let reasons: Vec<String> = [
+                (unreachable, "unreachable"),
+                (refused, "refused"),
+                (over_limit, "over the limits"),
+            ]
+            .into_iter()
+            .filter(|&(count, _)| count > 0)
+            .map(|(count, why)| format!("{count} {why}"))
+            .collect();
+            format!("{items} did not load: {}.", reasons.join(", "))
+        }
+    }
+}
+
+fn render_page(
+    html: &SanitizedHtml,
+    target: Target,
+    session: &Session,
+) -> Result<Option<Page>, mail_render::Error> {
     let Viewport { width, scale } = target.viewport;
-    let page = mail_render::render(html, width, scale, target.remote)?;
+    let Some(page) = mail_render::render(html, width, scale, target.remote, session)? else {
+        return Ok(None);
+    };
     let mut top = 0.;
     let bands = page
         .bands
@@ -993,7 +1081,7 @@ fn render_page(html: &SanitizedHtml, target: Target) -> Result<Page, mail_render
         })
         .collect::<Option<_>>()
         .ok_or_else(|| mail_render::Error("a band's pixels don't match its size".into()))?;
-    Ok(Page {
+    Ok(Some(Page {
         target,
         width: page.width,
         height: page.height,
@@ -1001,7 +1089,7 @@ fn render_page(html: &SanitizedHtml, target: Target) -> Result<Page, mail_render
         truncated: page.truncated,
         links: page.links,
         failed_remote: page.failed_remote,
-    })
+    }))
 }
 
 /// GPUI's images are BGRA.
@@ -1104,49 +1192,82 @@ mod tests {
         (window, reader)
     }
 
-    #[gpui_kit::test]
-    async fn pressing_i_toggles_remote_content_when_the_bar_is_shown(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::init(cx);
-        });
-        let directory = tempfile::tempdir().unwrap();
-        let profile = crate::Profile::scratch(directory.path());
-        let mut store = mail_store::Store::open(&profile.database, &profile.key).unwrap();
-        crate::demo::seed(&mut store, 0).unwrap();
-        drop(store);
-        let mail = cx.update(|cx| crate::Mail::open(profile, cx)).unwrap();
-        let opening = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| crate::Inbox::new(mail, window, cx))
-            })
-        });
-        let (window, inbox) = opening.await.expect("open the inbox window");
-        cx.run_until_parked();
-        let (url, _) = missing_image_server();
-        let reader = cx.update(|cx| inbox.read(cx).reader().clone());
-        reader.update(cx, |reader, cx| {
-            reader.show(
-                html(
-                    999_999,
-                    r#"<img src="remote:0" width="40" height="40">"#,
-                    vec![url],
-                ),
-                cx,
-            )
-        });
-        let press_i = |cx: &mut TestAppContext| {
-            cx.update_window(window, |_, window, cx| {
+    struct InboxWindow {
+        _directory: tempfile::TempDir,
+        window: AnyWindowHandle,
+        reader: Entity<Reader>,
+        requests: Arc<AtomicUsize>,
+    }
+
+    impl InboxWindow {
+        /// The demo Inbox, its reader showing a message whose one remote image fails to load.
+        async fn open(cx: &mut TestAppContext) -> InboxWindow {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::init(cx);
+            });
+            let directory = tempfile::tempdir().unwrap();
+            let profile = crate::Profile::scratch(directory.path());
+            let mut store = mail_store::Store::open(&profile.database, &profile.key).unwrap();
+            crate::demo::seed(&mut store, 0).unwrap();
+            drop(store);
+            let mail = cx.update(|cx| crate::Mail::open(profile, cx)).unwrap();
+            let opening = cx.update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| crate::Inbox::new(mail, window, cx))
+                })
+            });
+            let (window, inbox) = opening.await.expect("open the inbox window");
+            cx.run_until_parked();
+            let (url, requests) = missing_image_server();
+            let reader = cx.update(|cx| inbox.read(cx).reader().clone());
+            reader.update(cx, |reader, cx| {
+                reader.show(
+                    html(
+                        999_999,
+                        r#"<img src="remote:0" width="40" height="40">"#,
+                        vec![url],
+                    ),
+                    cx,
+                )
+            });
+            InboxWindow {
+                _directory: directory,
+                window,
+                reader,
+                requests,
+            }
+        }
+
+        fn press(&self, key: &str, cx: &mut TestAppContext) -> Remote {
+            cx.update_window(self.window, |_, window, cx| {
                 window.render_frame(cx);
-                window.press("i", cx);
+                window.press(key, cx);
             })
             .unwrap();
             cx.run_until_parked();
-            cx.update(|cx| reader.read(cx).remote())
-        };
-        let allowed = press_i(cx);
-        let blocked = press_i(cx);
+            cx.update(|cx| self.reader.read(cx).remote())
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn pressing_i_toggles_remote_content_when_the_bar_is_shown(cx: &mut TestAppContext) {
+        let inbox = InboxWindow::open(cx).await;
+        let allowed = inbox.press("i", cx);
+        let blocked = inbox.press("i", cx);
         assert_eq!((allowed, blocked), (Remote::Allowed, Remote::Blocked));
+    }
+
+    #[gpui_kit::test]
+    async fn pressing_shift_i_retries_remote_content_that_failed(cx: &mut TestAppContext) {
+        let inbox = InboxWindow::open(cx).await;
+        inbox.press("i", cx);
+        let failed = inbox.requests.load(Ordering::SeqCst);
+        let remote = inbox.press("shift-i", cx);
+        assert_eq!(
+            (failed, inbox.requests.load(Ordering::SeqCst), remote),
+            (1, 2, Remote::Allowed)
+        );
     }
 
     async fn click_simplified_link(cx: &mut TestAppContext, href: &str) -> Option<String> {
@@ -1283,7 +1404,10 @@ mod tests {
                 viewport: Viewport { width: 300., scale },
                 remote: Remote::Blocked,
             };
-            render_page(&html, target).unwrap().truncated
+            render_page(&html, target, &Session::default())
+                .unwrap()
+                .unwrap()
+                .truncated
         };
         assert_eq!((truncated(1.), truncated(2.)), (true, true));
     }
@@ -1366,13 +1490,48 @@ mod tests {
         let reader = cx.new(Reader::new);
         let notices = reader.update(cx, |reader, cx| {
             reader.show(message(1, Body::Preparing), cx);
-            reader.set_body(key(1), Body::Text("Hello".into()), cx);
+            reader.set_body(key(1), MessageId(1), Body::Text("Hello".into()), cx);
             let arrived = reader.notice();
-            reader.set_body(key(1), Body::Empty, cx);
-            reader.set_body(key(2), Body::Empty, cx);
+            reader.set_body(key(1), MessageId(1), Body::Empty, cx);
+            reader.set_body(key(2), MessageId(2), Body::Empty, cx);
             (arrived, reader.notice())
         });
         assert_eq!(notices, (None, None));
+    }
+
+    /// After a UIDVALIDITY change the server may give its UIDs to other messages.
+    fn renumbered(uid: u32, stored: u64, subject: &str, body: Body) -> OpenMessage {
+        OpenMessage {
+            message: MessageId(stored),
+            subject: subject.to_owned().into(),
+            ..message(uid, body)
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn another_message_under_the_uid_on_screen_replaces_it(cx: &mut TestAppContext) {
+        let reader = cx.new(Reader::new);
+        reader.update(cx, |reader, cx| {
+            reader.show(renumbered(1, 1, "Lunch", Body::Text("Noon?".into())), cx);
+            reader.show(renumbered(1, 2, "Invoice", Body::Fetching), cx);
+        });
+        let shown = cx.update(|cx| {
+            let reader = reader.read(cx);
+            let message = reader.message.as_ref().unwrap();
+            (message.message, message.subject.clone(), reader.waits_for_body())
+        });
+        assert_eq!(shown, (MessageId(2), "Invoice".into(), true));
+    }
+
+    #[gpui_kit::test]
+    async fn a_body_parsed_for_another_message_under_the_same_uid_is_dropped(cx: &mut TestAppContext) {
+        let reader = cx.new(Reader::new);
+        let waiting = reader.update(cx, |reader, cx| {
+            reader.show(renumbered(1, 2, "Invoice", Body::Preparing), cx);
+            reader.set_body(key(1), MessageId(1), Body::Text("Noon?".into()), cx);
+            reader.waits_for_body()
+        });
+        assert!(waiting);
     }
 
     fn entry(uid: u32, unread: bool) -> ThreadEntry {
@@ -1677,9 +1836,9 @@ mod tests {
             bands: Vec::new(),
             truncated: false,
             links: Vec::new(),
-            failed_remote: 0,
+            failed_remote: FailedRemote::default(),
         };
-        reader.update(cx, |reader, cx| reader.rendered(target, Ok(page), cx));
+        reader.update(cx, |reader, cx| reader.rendered(target, Ok(Some(page)), cx));
         assert_eq!(shown(cx, &reader), None);
     }
 
@@ -1755,7 +1914,7 @@ mod tests {
         let (reader, requests) = reader_with_remote_image(cx);
         reader.update(cx, |reader, cx| reader.toggle_remote_content(cx));
         cx.run_until_parked();
-        let failed = cx.update(|cx| matches!(reader.read(cx).remote_content_state(), RemoteState::Failed(1)));
+        let failed = cx.update(|cx| matches!(reader.read(cx).remote_content_state(), RemoteState::Failed(failed) if failed.refused == 1));
         let first = requests.load(Ordering::SeqCst);
         reader.update(cx, |reader, cx| reader.retry_remote_content(cx));
         let page_kept = cx.update(|cx| reader.read(cx).page.is_some());
@@ -1789,5 +1948,75 @@ mod tests {
         reader.update(cx, |reader, cx| reader.toggle_remote_content(cx));
         reader.update(cx, |reader, cx| reader.show(newsletter(1), cx));
         assert_eq!(cx.update(|cx| reader.read(cx).remote()), Remote::Blocked);
+    }
+
+    #[gpui_kit::test]
+    async fn resizing_lays_the_page_out_again_without_fetching_again(cx: &mut TestAppContext) {
+        let (reader, requests) = reader_with_remote_image(cx);
+        reader.update(cx, |reader, cx| reader.toggle_remote_content(cx));
+        cx.run_until_parked();
+        reader.update(cx, |reader, cx| {
+            reader.set_viewport(
+                Viewport {
+                    width: 400.,
+                    scale: 1.,
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            (
+                shown(cx, &reader).map(|target| target.viewport.width),
+                requests.load(Ordering::SeqCst)
+            ),
+            (Some(400.), 1)
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn showing_another_message_cancels_the_renders_of_the_last(cx: &mut TestAppContext) {
+        let reader = cx.new(Reader::new);
+        let first_session = reader.update(cx, |reader, cx| {
+            reader.show(newsletter(0), cx);
+            reader.session.clone()
+        });
+        reader.update(cx, |reader, cx| {
+            reader.show(newsletter(1), cx);
+            reader.set_viewport(VIEWPORT, cx);
+        });
+        cx.run_until_parked();
+        let html = SanitizedHtml {
+            html: "<p>Hello</p>".to_owned(),
+            remote_resources: Vec::new(),
+        };
+        let first_renders = mail_render::render(&html, 100., 1., Remote::Blocked, &first_session);
+        assert_eq!(
+            (
+                matches!(first_renders, Ok(None)),
+                shown(cx, &reader).map(|target| target.key)
+            ),
+            (true, Some(key(2)))
+        );
+    }
+
+    #[test]
+    fn the_bar_says_why_remote_content_did_not_load() {
+        let failed = |unreachable, refused, over_limit| {
+            failed_text(FailedRemote {
+                unreachable,
+                refused,
+                over_limit,
+            })
+        };
+        assert_eq!(
+            [failed(1, 0, 0), failed(0, 2, 0), failed(0, 0, 3), failed(1, 2, 0)],
+            [
+                "1 remote item could not be reached. Check your connection, then retry.",
+                "The server refused 2 remote items.",
+                "3 remote items were over this message's limits and were not loaded.",
+                "3 remote items did not load: 1 unreachable, 2 refused."
+            ]
+        );
     }
 }

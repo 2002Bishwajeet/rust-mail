@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 /// Engine errors. Messages are owned strings so the enum crosses FFI unchanged (ADR-0005).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -5,6 +7,12 @@ pub enum Error {
     Network(String),
     #[error("authentication failed: {0}")]
     Auth(String),
+    /// The server asked to be left alone for a while: for `wait` when it named how long.
+    #[error("server busy: {reason}")]
+    Busy { reason: String, wait: Option<Duration> },
+    /// The server turned the connection away because the account has too many open.
+    #[error("too many connections: {0}")]
+    TooManyConnections(String),
     #[error("protocol error: {0}")]
     Protocol(String),
     #[error("not found: {0}")]
@@ -22,6 +30,16 @@ pub enum Error {
     /// The local store failed to read or write.
     #[error("store: {0}")]
     Store(String),
+}
+
+impl Error {
+    pub(crate) fn is_busy(&self) -> bool {
+        matches!(self, Self::Busy { .. } | Self::TooManyConnections(_))
+    }
+
+    pub(crate) fn ends_session(&self) -> bool {
+        matches!(self, Self::Network(_) | Self::Auth(_)) || self.is_busy()
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

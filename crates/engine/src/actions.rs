@@ -75,9 +75,9 @@ pub struct Replay {
 }
 
 /// Makes the actions queued for `account` on the server, oldest first, dequeuing each once
-/// made. Stops at the first `Network` or `Auth` error, or store error. An action the server
-/// refuses is dropped and reported. The store already shows the action as made, so its mailbox
-/// needs a full compare: with CONDSTORE any later sync makes one, without it only
+/// made. Stops at the first `Network`, `Auth`, `Busy` or `TooManyConnections` error, or store
+/// error. An action the server refuses is dropped and reported. The store already shows the
+/// action as made, so its mailbox needs a full compare: with CONDSTORE any later sync makes one, without it only
 /// [`sync_account`](crate::sync_account) and the next pass of
 /// [`watch_inbox`](crate::watch_inbox) do.
 ///
@@ -99,7 +99,7 @@ async fn replay_into(
     while let Some((id, action)) = store.next_action(account)? {
         let saved = match perform(imap, &action).await {
             Ok(saved) => saved,
-            Err(error @ (Error::Network(_) | Error::Auth(_))) => return Err(error),
+            Err(error) if error.ends_session() => return Err(error),
             Err(error) => {
                 if let Some(messages) = action.messages() {
                     forget_sync_state(store, account, &messages.mailbox)?;

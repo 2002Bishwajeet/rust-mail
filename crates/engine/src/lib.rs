@@ -7,6 +7,7 @@ mod error;
 mod identity;
 mod imap;
 mod notifications;
+mod pacing;
 mod send;
 mod sync;
 #[cfg(any(test, feature = "testing"))]
@@ -22,6 +23,7 @@ pub use imap::{IdleEvent, ImapSession};
 pub use notifications::{
     Alert, AlertId, AlertKind, InboxChange, InboxChanges, MailKey, NewMail, Notifier, SUMMARY_OVER,
 };
+pub use pacing::{Check, Pacing, server_busy};
 pub use send::{Delivery, Outbox, Outgoing, Rejected, Transport};
 pub use sync::{LocalStore, SyncEvent, sync_account, sync_mailbox, watch_inbox};
 pub use types::{

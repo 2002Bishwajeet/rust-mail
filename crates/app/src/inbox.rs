@@ -26,7 +26,7 @@ use crate::mail::{BodyState, Mail, MailEvent};
 use crate::palette::{self, Entry, Run};
 use crate::reader::{
     self, Body, LineDown, LineUp, NextInThread, OpenMessage, PageDown, PageUp, PreviousInThread, Reader,
-    ReaderEvent, ThreadEntry, ToggleRemoteContent, ToggleSimplified,
+    ReaderEvent, RetryRemoteContent, ThreadEntry, ToggleRemoteContent, ToggleSimplified,
 };
 use crate::setup::{AccountSetup, SetupEvent};
 use crate::theme::{self, StyledText as _, TextRole};
@@ -68,6 +68,7 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("j", SelectDown, Some(LIST_KEY_CONTEXT)),
         KeyBinding::new("k", SelectUp, Some(LIST_KEY_CONTEXT)),
         KeyBinding::new("i", ToggleRemoteContent, Some(TYPING_FREE_CONTEXT)),
+        KeyBinding::new("shift-i", RetryRemoteContent, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("v", ToggleSimplified, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("n", NextInThread, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("p", PreviousInThread, Some(TYPING_FREE_CONTEXT)),
@@ -148,7 +149,7 @@ pub struct Inbox {
     search: Entity<InputState>,
     setup: Option<Entity<AccountSetup>>,
     zone: TimeZone,
-    parsing: Option<(MailKey, Task<()>)>,
+    parsing: Option<((MailKey, MessageId), Task<()>)>,
     /// The message of the selected thread the reader shows. It stays there when newer mail joins
     /// the thread, until the user opens another.
     opened: Option<MessageId>,
@@ -368,9 +369,10 @@ impl Inbox {
             body: Body::Preparing,
             thread: self.thread_entries(&messages),
         };
+        let id = (key, shown.message);
         let reader = self.reader.read(cx);
-        let parsing = self.parsing.as_ref().is_some_and(|(parsing, _)| *parsing == key);
-        let needs_body = reader.key() != Some(key) || (reader.waits_for_body() && !parsing);
+        let parsing = self.parsing.as_ref().is_some_and(|(parsing, _)| *parsing == id);
+        let needs_body = reader.shown() != Some(id) || (reader.waits_for_body() && !parsing);
         if needs_body {
             message.body = match self.mail.update(cx, |mail, _| mail.body(account, shown.message)) {
                 BodyState::Downloaded => {
@@ -423,11 +425,11 @@ impl Inbox {
             this.update(cx, |this, cx| {
                 this.parsing = None;
                 this.reader
-                    .update(cx, |reader, cx| reader.set_body(key, body, cx));
+                    .update(cx, |reader, cx| reader.set_body(key, message, body, cx));
             })
             .ok();
         });
-        self.parsing = Some((key, task));
+        self.parsing = Some(((key, message), task));
     }
 
     /// Shows the message at `key` in its mailbox's list and in the reader, and marks it read, as a
@@ -680,14 +682,14 @@ impl Inbox {
     }
 
     fn mark_shown_read_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(key) = self.reader.read(cx).key() else {
+        let Some(shown) = self.reader.read(cx).shown() else {
             return;
         };
         let marking = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(MARK_READ_AFTER).await;
             this.update_in(cx, |this, window, cx| {
                 this.marking_read = None;
-                if this.reader.read(cx).key() == Some(key) {
+                if this.reader.read(cx).shown() == Some(shown) {
                     this.mark_shown_read(window, cx);
                 }
             })
@@ -941,6 +943,10 @@ impl Render for Inbox {
             .on_action(cx.listener(|this, _: &ToggleRemoteContent, _, cx| {
                 this.reader
                     .update(cx, |reader, cx| reader.toggle_remote_content(cx));
+            }))
+            .on_action(cx.listener(|this, _: &RetryRemoteContent, _, cx| {
+                this.reader
+                    .update(cx, |reader, cx| reader.retry_remote_content(cx));
             }))
             .on_action(cx.listener(|this, _: &ToggleSimplified, _, cx| {
                 this.reader.update(cx, |reader, cx| reader.toggle_simplified(cx));

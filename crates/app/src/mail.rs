@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use engine::{
     Account, AccountId, Action, Error, Identities, Identity, ImapSession as _, InboxChange, InboxChanges,
-    MailboxRole, MessageId, Messages, StoreMode, SyncEvent, TlsMode, fetch_body, watch_inbox,
+    MailboxRole, MessageId, Messages, Pacing, StoreMode, SyncEvent, TlsMode, fetch_body, watch_inbox,
 };
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Task};
 use imap::Session;
@@ -118,7 +118,7 @@ enum Fetch {
 
 enum Report {
     Sync(AccountId, SyncEvent),
-    Stopped(AccountId, Error),
+    Stopped(AccountId, Status),
     Body(AccountId, MessageId, engine::Result<()>),
     Inbox(InboxChange),
     /// A newer request came in before the download started, so it never did.
@@ -461,12 +461,8 @@ impl Mail {
                     }
                     self.set_status(account, status);
                 }
-                Report::Stopped(account, error) => {
+                Report::Stopped(account, status) => {
                     changed = true;
-                    let status = match error {
-                        Error::Auth(_) => Status::LoginRefused,
-                        other => Status::Stopped(other.to_string()),
-                    };
                     self.set_status(account, status);
                 }
                 Report::Body(account, message, result) => {
@@ -623,26 +619,37 @@ async fn run(
         let store = match Store::open(&database, &key) {
             Ok(store) => store,
             Err(error) => {
-                drop(reports.send(Report::Stopped(account, error.into())));
+                drop(reports.send(Report::Stopped(account, Status::Stopped(error.to_string()))));
                 return;
             }
         };
         let mut store = InboxChanges::new(store, |change| drop(reports.send(Report::Inbox(change))));
+        let mut pacing = Pacing::default();
         let error = watch_inbox(
             || login.connect(),
             tokio::time::sleep,
             || wake.notified(),
+            &mut pacing,
             &mut store,
             account,
             |event| drop(reports.send(Report::Sync(account, event))),
         )
         .await;
-        drop(reports.send(Report::Stopped(account, error)));
+        drop(reports.send(Report::Stopped(account, stopped(error, &pacing))));
     };
     tokio::join!(
         sync,
         fetch_bodies(account, &login, &database, &key, requests, &reports)
     );
+}
+
+/// Where an account stands once `watch_inbox` gave up with `error`.
+fn stopped(error: Error, pacing: &Pacing) -> Status {
+    if pacing.needs_password() {
+        Status::LoginRefused
+    } else {
+        Status::Stopped(error.to_string())
+    }
 }
 
 async fn fetch_bodies(
@@ -1045,6 +1052,18 @@ mod tests {
         assert_eq!(
             explain(&Error::Auth("NO [AUTHENTICATIONFAILED]".into()), &account),
             "The server refused the login. Check the username and app password."
+        );
+    }
+
+    #[test]
+    fn sync_stopped_by_a_refused_password_asks_for_the_password_again() {
+        let refused = Error::Auth("NO [AUTHENTICATIONFAILED]".into());
+        let mut pacing = Pacing::default();
+        pacing.failed(&refused, std::time::Instant::now());
+        let other = Error::Store("disk full".into());
+        assert_eq!(
+            [stopped(refused, &pacing), stopped(other, &Pacing::default())],
+            [Status::LoginRefused, Status::Stopped("store: disk full".into())]
         );
     }
 }

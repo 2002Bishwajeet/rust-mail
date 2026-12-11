@@ -17,16 +17,19 @@ pub struct Outgoing {
 /// Submits mail. Implementations sit behind this trait like [`ImapSession`].
 pub trait Transport: Send {
     /// `Network`: the server can't be reached now. `Deferred`: it turned this message away for
-    /// now. `Rejected`: it refused this message for good. Any other error, such as `Auth`, is
-    /// about the account rather than the message.
+    /// now. `Rejected`: it refused this message for good. Any other error, such as `Auth` or
+    /// `Busy`, is about the account rather than the message.
     fn send(&mut self, message: &Outgoing) -> impl Future<Output = Result<()>> + Send;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivery {
     Sent,
     /// Waiting in the outbox for [`Outbox::flush`].
     Queued,
+    /// Waiting in the outbox because the SMTP server is busy; report the error to its
+    /// [`Pacing`](crate::Pacing) before the next [`Outbox::flush`].
+    Held(Error),
 }
 
 /// A message the outbox gave up on. It has left the outbox.
@@ -54,6 +57,13 @@ struct Pending {
     message: Outgoing,
     delivered: bool,
     deferrals: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SentCopies {
+    Due,
+    ServerSaves,
+    HeldUntilNextFlush,
 }
 
 enum Step {
@@ -89,9 +99,9 @@ impl Outbox {
         std::mem::take(&mut self.rejected)
     }
 
-    /// Sends `message` and appends it to Sent, or queues it when offline, deferred or behind
-    /// earlier queued mail. On an error, such as a refused login or a refused message, nothing
-    /// is queued.
+    /// Sends `message` and appends it to Sent, or queues it when offline, deferred, turned away
+    /// by a busy server ([`Delivery::Held`]) or behind earlier queued mail. On an error, such as
+    /// a refused login or a refused message, nothing is queued.
     pub async fn send(
         &mut self,
         imap: &mut impl ImapSession,
@@ -108,9 +118,13 @@ impl Outbox {
             return Ok(Delivery::Queued);
         }
         let earlier_rejections = self.rejected.len();
-        if let Err(error) = self.flush(imap, smtp).await {
-            self.pending.pop_back();
-            return Err(error);
+        match self.flush(imap, smtp).await {
+            Err(error) if error.is_busy() => return Ok(Delivery::Held(error)),
+            Err(error) => {
+                self.pending.pop_back();
+                return Err(error);
+            }
+            Ok(()) => {}
         }
         if let Some(i) = (earlier_rejections..self.rejected.len()).find(|&i| !self.rejected[i].sent) {
             return Err(self.rejected.remove(i).error);
@@ -123,13 +137,20 @@ impl Outbox {
     }
 
     /// Sends the queue in order, skipping deferred messages, then appends each sent message to
-    /// Sent. Stops sending when the server can't be reached; Sent copies that fail for that
-    /// reason stay queued. Messages given up on go to [`Outbox::take_rejected`]. An error, such
-    /// as a refused login, stops the flush and leaves the rest queued.
+    /// Sent. Stops sending when the server can't be reached. Once a Sent copy fails because the
+    /// IMAP server can't be reached or is busy, it and the rest of the Sent copies stay queued
+    /// for the next flush. Messages given up on go to [`Outbox::take_rejected`]. An error, such
+    /// as a refused login or a busy SMTP server, stops the flush and leaves the rest queued;
+    /// report it to the SMTP server's [`Pacing`](crate::Pacing).
     pub async fn flush(&mut self, imap: &mut impl ImapSession, smtp: &mut impl Transport) -> Result<()> {
+        let mut sent_copies = if self.server_saves_sent {
+            SentCopies::ServerSaves
+        } else {
+            SentCopies::Due
+        };
         let mut i = 0;
         while let Some(entry) = self.pending.get_mut(i) {
-            match attempt(imap, smtp, self.server_saves_sent, entry).await {
+            match attempt(imap, smtp, &mut sent_copies, entry).await {
                 Step::Done => {
                     self.pending.remove(i);
                 }
@@ -158,7 +179,7 @@ impl Outbox {
 async fn attempt(
     imap: &mut impl ImapSession,
     smtp: &mut impl Transport,
-    server_saves_sent: bool,
+    sent_copies: &mut SentCopies,
     entry: &mut Pending,
 ) -> Step {
     if !entry.delivered {
@@ -177,12 +198,17 @@ async fn attempt(
             Err(error) => return Step::Stop(error),
         }
     }
-    if server_saves_sent {
-        return Step::Done;
+    match sent_copies {
+        SentCopies::ServerSaves => return Step::Done,
+        SentCopies::HeldUntilNextFlush => return Step::Keep,
+        SentCopies::Due => {}
     }
     match copy_to_sent(imap, &entry.message.message).await {
         Ok(()) => Step::Done,
-        Err(Error::Network(_)) => Step::Keep,
+        Err(error) if matches!(error, Error::Network(_)) || error.is_busy() => {
+            *sent_copies = SentCopies::HeldUntilNextFlush;
+            Step::Keep
+        }
         Err(error) => Step::GiveUp(error),
     }
 }
@@ -532,6 +558,98 @@ mod tests {
             (smtp.sent.len(), outbox.len(), sent_folder(&server).await),
             (1, 0, vec![message("a").message])
         );
+    }
+
+    #[tokio::test]
+    async fn sent_copy_turned_away_by_a_busy_server_stays_queued() {
+        let busy = [
+            Error::TooManyConnections("* BYE Too many simultaneous connections".into()),
+            Error::Busy {
+                reason: "NO [ALERT] Account exceeded command or bandwidth limits.".into(),
+                wait: None,
+            },
+        ];
+        for error in busy {
+            let server = server();
+            let mut imap = session(&server).await;
+            let mut outbox = Outbox::new(false);
+            server.fail_next("append", error);
+            let delivery = outbox
+                .send(&mut imap, &mut FakeSmtp::default(), message("a"))
+                .await
+                .unwrap();
+            assert_eq!(
+                (delivery, outbox.len(), outbox.take_rejected()),
+                (Delivery::Sent, 1, vec![])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_server_gets_no_more_sent_copies_in_that_flush() {
+        let server = server();
+        let mut imap = session(&server).await;
+        let mut outbox = queued(&mut imap, vec![message("a"), message("b")]).await;
+        let mut smtp = FakeSmtp::default();
+        server.fail_next(
+            "append",
+            Error::Busy {
+                reason: "NO [ALERT] Account exceeded command or bandwidth limits.".into(),
+                wait: None,
+            },
+        );
+        outbox.flush(&mut imap, &mut smtp).await.unwrap();
+        assert_eq!(
+            (smtp.sent.len(), outbox.len(), sent_folder(&server).await),
+            (2, 2, vec![])
+        );
+
+        outbox.flush(&mut imap, &mut smtp).await.unwrap();
+        assert_eq!(
+            (smtp.sent.len(), outbox.len(), sent_folder(&server).await),
+            (2, 0, vec![message("a").message, message("b").message])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_smtp_server_stops_the_flush_and_keeps_the_queue() {
+        let server = server();
+        let mut imap = session(&server).await;
+        let mut outbox = queued(&mut imap, vec![message("a"), message("b")]).await;
+        let busy = Error::TooManyConnections("421 4.7.0 Too many concurrent SMTP connections".into());
+        let mut smtp = FakeSmtp {
+            failing: Some(busy.clone()),
+            ..FakeSmtp::default()
+        };
+        let err = outbox.flush(&mut imap, &mut smtp).await.unwrap_err();
+        assert_eq!((err, outbox.len(), outbox.take_rejected()), (busy, 2, vec![]));
+    }
+
+    #[tokio::test]
+    async fn sending_to_a_busy_smtp_server_queues_the_message() {
+        let busy = [
+            Error::TooManyConnections("421 4.7.0 Too many concurrent SMTP connections".into()),
+            Error::Busy {
+                reason: "421 4.7.0 Try again later, closing connection.".into(),
+                wait: None,
+            },
+        ];
+        for error in busy {
+            let server = server();
+            let mut smtp = FakeSmtp {
+                failing: Some(error.clone()),
+                ..FakeSmtp::default()
+            };
+            let mut outbox = Outbox::new(false);
+            let delivery = outbox
+                .send(&mut session(&server).await, &mut smtp, message("a"))
+                .await;
+            assert_eq!(
+                (delivery, outbox.len(), outbox.take_rejected()),
+                (Ok(Delivery::Held(error.clone())), 1, vec![]),
+                "{error:?}"
+            );
+        }
     }
 
     #[tokio::test]

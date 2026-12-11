@@ -110,8 +110,8 @@ impl Drop for Reservation<'_> {
 /// failures, 15 minutes up to 20, then daily; [`fetch_body`] doesn't wait. A mailbox renumbered
 /// with a new UIDVALIDITY meanwhile is left for the next fetch. A mailbox that fails, or whose
 /// FETCH the server refuses ([`Error::Deferred`]), is reported as [`SyncEvent::Failed`] and
-/// skipped without counting against its messages; only a lost connection or a refused login
-/// stops the fetch.
+/// skipped without counting against its messages; only a lost connection, a refused login or a
+/// busy server stops the fetch.
 pub async fn fetch_bodies(
     imap: &mut impl ImapSession,
     store: &mut impl LocalStore,
