@@ -119,12 +119,15 @@ fn engine_error(error: lettre::transport::smtp::Error) -> Error {
     match error.status().map(u16::from) {
         Some(530 | 534 | 535) => Error::Auth(reply),
         _ if error.is_permanent() => Error::Rejected(reply),
-        Some(status @ (421 | 454)) => engine::server_busy(&reply).unwrap_or_else(|| {
-            match status == 421 && reply.contains(" 4.7.") {
-                true => Error::Busy { reason: reply, wait: None },
+        Some(status @ (421 | 454)) => {
+            engine::server_busy(&reply).unwrap_or_else(|| match status == 421 && reply.contains(" 4.7.") {
+                true => Error::Busy {
+                    reason: reply,
+                    wait: None,
+                },
                 false => Error::Network(reply),
-            }
-        }),
+            })
+        }
         _ if error.is_transient() => Error::Deferred(reply),
         _ if error.is_client() || error.is_response() || error.is_tls() || failed_tls(&error) => {
             Error::Protocol(reply)
@@ -367,7 +370,10 @@ mod tests {
     #[tokio::test]
     async fn a_policy_refusal_of_one_message_defers_only_that_message() {
         for (verb, reply) in [
-            ("RCPT", "450 4.7.1 <bob@example.org>: Recipient address rejected: Greylisted"),
+            (
+                "RCPT",
+                "450 4.7.1 <bob@example.org>: Recipient address rejected: Greylisted",
+            ),
             ("MAIL", "450 4.7.1 Error: too much mail from 192.0.2.7"),
         ] {
             let (port, _seen) = scripted(&[(verb, reply)]);

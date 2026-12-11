@@ -1361,7 +1361,16 @@ async fn opened_per_pass(
         }
     };
     let mut pacing = Pacing::default();
-    watch_inbox(connect, |_| ready(()), pending, &mut pacing, store, ACCOUNT, on_event).await;
+    watch_inbox(
+        connect,
+        |_| ready(()),
+        pending,
+        &mut pacing,
+        store,
+        ACCOUNT,
+        on_event,
+    )
+    .await;
     opened
 }
 
@@ -1475,7 +1484,16 @@ async fn watcher_without_condstore_leaves_an_unchanged_inbox_alone() {
         events.push(event);
     };
     let mut pacing = Pacing::default();
-    watch_inbox(connect, |_| ready(()), pending, &mut pacing, &mut store, ACCOUNT, on_event).await;
+    watch_inbox(
+        connect,
+        |_| ready(()),
+        pending,
+        &mut pacing,
+        &mut store,
+        ACCOUNT,
+        on_event,
+    )
+    .await;
     let failed = events
         .iter()
         .filter(|e| matches!(e, SyncEvent::Failed { .. }))
