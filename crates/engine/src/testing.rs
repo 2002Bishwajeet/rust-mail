@@ -8,7 +8,7 @@ use mail_parser::{MessageParser, MessagePart};
 use crate::{
     Address, BodyPart, Envelope, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxRole,
     MessageStructure, MessageSummary, ModSeq, Query, Result, Searchable, Section, StoreMode, SyncState, Uid,
-    UidRange, UidValidity,
+    UidRange, UidValidity, header_fields, sent_in_bulk,
 };
 
 const DELIMITER: char = '/';
@@ -633,21 +633,7 @@ impl ImapSession for FakeSession {
 }
 
 fn parse_envelope(raw: &[u8]) -> Envelope {
-    let text = String::from_utf8_lossy(raw);
-    let mut headers: Vec<(String, String)> = Vec::new();
-    for line in text.lines().take_while(|l| !l.is_empty()) {
-        match (line.starts_with([' ', '\t']), headers.last_mut()) {
-            (true, Some((_, value))) => {
-                value.push(' ');
-                value.push_str(line.trim());
-            }
-            _ => {
-                if let Some((name, value)) = line.split_once(':') {
-                    headers.push((name.trim().to_owned(), value.trim().to_owned()));
-                }
-            }
-        }
-    }
+    let headers = header_fields(raw);
     let header = |name: &str| {
         headers
             .iter()
@@ -665,6 +651,7 @@ fn parse_envelope(raw: &[u8]) -> Envelope {
         references: header("References")
             .map(|v| v.split_whitespace().map(bare_id).collect())
             .unwrap_or_default(),
+        bulk: sent_in_bulk(&headers),
     }
 }
 
@@ -901,6 +888,7 @@ Hello.\r\n";
             message_id: Some("1@example.org".into()),
             in_reply_to: Some("0@example.org".into()),
             references: vec!["a@example.org".into(), "0@example.org".into()],
+            bulk: false,
         };
         assert_eq!(
             summaries.iter().map(|s| &s.envelope).collect::<Vec<_>>(),

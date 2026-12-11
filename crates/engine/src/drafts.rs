@@ -1,5 +1,5 @@
 use crate::imap::{delete_messages, mailbox_with_role};
-use crate::{Error, Flags, ImapSession, MailboxRole, Result, Uid, UidValidity};
+use crate::{Error, Flags, ImapSession, MailboxRole, Result, Uid, UidValidity, header_fields};
 
 /// Where a saved draft lives on the server, so the next save can replace it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,31 +96,12 @@ async fn already_saved(
     Ok(None)
 }
 
-fn message_id(message: &[u8]) -> Option<String> {
-    let mut headers: Vec<String> = Vec::new();
-    let lines = message
-        .split(|&b| b == b'\n')
-        .take_while(|l| !l.trim_ascii().is_empty());
-    for line in lines {
-        let line = String::from_utf8_lossy(line);
-        let line = line.trim_end_matches('\r');
-        match headers.last_mut() {
-            Some(last) if line.starts_with([' ', '\t']) => last.push_str(line),
-            _ => headers.push(line.to_owned()),
-        }
-    }
-    headers
-        .iter()
-        .filter_map(|header| {
-            let (name, value) = header.split_once(':')?;
-            name.eq_ignore_ascii_case("message-id").then(|| {
-                value
-                    .trim()
-                    .trim_start_matches('<')
-                    .trim_end_matches('>')
-                    .to_owned()
-            })
-        })
+/// The Message-ID of a raw message, without angle brackets, read from its header alone.
+pub fn message_id(message: &[u8]) -> Option<String> {
+    header_fields(message)
+        .into_iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("message-id"))
+        .map(|(_, value)| value.trim_start_matches('<').trim_end_matches('>').to_owned())
         .find(|id| !id.is_empty())
 }
 

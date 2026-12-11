@@ -1,12 +1,18 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use engine::{Address, Envelope, MailboxRole};
-use rusqlite::{Transaction, params};
+use engine::{Address, Envelope, MailboxRole, is_automated};
+use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 
+use crate::messages::{FIRST_COPY, decode_addresses, parse_role, unix_seconds};
 use crate::{Result, Store};
 
 const COUNTED_KEY_LEN: usize = 16;
+/// How fast a sighting of a contact fades from its rank: it counts half as much after this long,
+/// so the people written to lately come before those written to often long ago.
+const HALF_LIFE_SECS: f64 = 30.0 * 24.0 * 3600.0;
+/// A message sent to a contact counts for this many received from it.
+const SENT_WEIGHT: f64 = 2.0;
 
 #[derive(Clone, Copy)]
 enum Direction {
@@ -15,15 +21,19 @@ enum Direction {
 }
 
 impl Store {
-    /// Counts `recipients` of the sent message `message_id` as sent-to at `at`. A message is
-    /// counted once however often it is recorded or synced, so the copy that later arrives in
-    /// Sent does not count again. `message_id` may be given with or without angle brackets,
-    /// and matches the synced copy either way.
+    /// Counts `recipients` of the sent message `message_id` as sent-to at `at`, and suggests
+    /// them again if they were forgotten. A message is counted once however often it is recorded
+    /// or synced, so the copy that later arrives in Sent does not count again. `message_id` may
+    /// be given with or without angle brackets, and matches the synced copy either way.
     pub fn record_sent(&mut self, message_id: &str, recipients: &[Address], at: SystemTime) -> Result<()> {
         let tx = self.write()?;
+        for recipient in distinct(recipients) {
+            tx.prepare_cached("DELETE FROM forgotten_contacts WHERE address = ?1")?
+                .execute([recipient.email.trim().to_lowercase()])?;
+        }
         if first_count(&tx, Direction::Sent, Some(message_id), &Envelope::default())? {
             for recipient in distinct(recipients) {
-                record(&tx, recipient, Direction::Sent, at)?;
+                record(&tx, recipient, Direction::Sent, at, false)?;
             }
         }
         tx.commit()?;
@@ -31,16 +41,18 @@ impl Store {
     }
 
     /// Up to `limit` known addresses whose address or any word of whose name starts with
-    /// `prefix`, ignoring case. Addresses sent to come first, most often first, then the most
-    /// recently seen.
+    /// `prefix`, ignoring case. Addresses sent to come first, then those only received from;
+    /// within each, the more often and the more lately seen first ([`rank`]). Senders seen only
+    /// in bulk or no-reply mail come up only once sent to.
     pub fn suggest(&self, prefix: &str, limit: usize) -> Result<Vec<Address>> {
         let prefix = prefix.trim().to_lowercase();
         if prefix.is_empty() {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT name, address FROM contacts WHERE words GLOB ?1
-             ORDER BY sent_count DESC, last_seen DESC, received_count DESC, address LIMIT ?2",
+            "SELECT name, address FROM contacts
+             WHERE words GLOB ?1 AND (sent_count > 0 OR bulk = 0)
+             ORDER BY sent_count > 0 DESC, rank DESC, address LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![glob_containing_word_start(&prefix), limit], |row| {
             Ok(Address {
@@ -50,6 +62,63 @@ impl Store {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    /// Stops suggesting `email`. Mail synced later doesn't bring it back; sending to it does.
+    pub fn forget_contact(&mut self, email: &str) -> Result<()> {
+        let email = email.trim().to_lowercase();
+        let tx = self.write()?;
+        tx.execute("DELETE FROM contacts WHERE address = ?1", [&email])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO forgotten_contacts (address) VALUES (?1)",
+            [&email],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// Brings the contacts of a store from before their [`rank`] and bulk mark up to date: ranks
+/// each from its counts as if every sighting were its last, then counts every stored message as
+/// sync would have, since messages stored before contacts were counted at all never were. A
+/// message already counted is not counted again.
+pub(crate) fn backfill(tx: &Transaction) -> Result<()> {
+    let ranked: Vec<(String, u64, u32, u32)> = tx
+        .prepare("SELECT address, last_seen, sent_count, received_count FROM contacts")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (address, last_seen, sent, received) in ranked {
+        let sightings = f64::from(sent) * SENT_WEIGHT + f64::from(received);
+        let rank = last_seen as f64 / HALF_LIFE_SECS + sightings.max(1.0).log2();
+        let automated = is_automated(&Address {
+            name: None,
+            email: address.clone(),
+        });
+        tx.execute(
+            "UPDATE contacts SET rank = ?2, bulk = ?3 WHERE address = ?1",
+            params![address, rank, automated],
+        )?;
+    }
+    let mut stmt = tx.prepare(&format!(
+        "SELECT m.sender, m.recipients, m.cc, m.subject, m.date, m.message_id, b.role
+         FROM messages m {FIRST_COPY} JOIN mailboxes b ON b.id = c.mailbox_id"
+    ))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let envelope = Envelope {
+            from: decode_addresses(&row.get::<_, String>(0)?),
+            to: decode_addresses(&row.get::<_, String>(1)?),
+            cc: decode_addresses(&row.get::<_, String>(2)?),
+            subject: row.get(3)?,
+            date: row
+                .get::<_, Option<u64>>(4)?
+                .map(|secs| UNIX_EPOCH + std::time::Duration::from_secs(secs)),
+            message_id: row.get(5)?,
+            ..Envelope::default()
+        };
+        let role = row.get::<_, Option<String>>(6)?;
+        record_envelope(tx, role.as_deref().and_then(parse_role), &envelope)?;
+    }
+    Ok(())
 }
 
 fn glob_containing_word_start(prefix: &str) -> String {
@@ -80,14 +149,15 @@ pub(crate) fn record_envelope(
         _ if role == Some(MailboxRole::Sent) || sent_by_own_identity(tx, envelope)? => {
             if first_count(tx, Direction::Sent, message_id, envelope)? {
                 for recipient in distinct(envelope.to.iter().chain(&envelope.cc)) {
-                    record(tx, recipient, Direction::Sent, at)?;
+                    record(tx, recipient, Direction::Sent, at, false)?;
                 }
             }
         }
         _ => {
             if first_count(tx, Direction::Received, message_id, envelope)? {
                 for sender in &envelope.from {
-                    record(tx, sender, Direction::Received, at)?;
+                    let bulk = envelope.bulk || is_automated(sender);
+                    record(tx, sender, Direction::Received, at, bulk)?;
                 }
             }
         }
@@ -152,6 +222,12 @@ fn is_own_address(tx: &Transaction, email: &str) -> Result<bool> {
         .query_row([email], |row| row.get(0))?)
 }
 
+fn is_forgotten(tx: &Transaction, email: &str) -> Result<bool> {
+    Ok(tx
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM forgotten_contacts WHERE address = ?1)")?
+        .query_row([email], |row| row.get(0))?)
+}
+
 fn sent_by_own_identity(tx: &Transaction, envelope: &Envelope) -> Result<bool> {
     for sender in &envelope.from {
         if is_own_address(tx, &sender.email.trim().to_lowercase())? {
@@ -161,30 +237,68 @@ fn sent_by_own_identity(tx: &Transaction, envelope: &Envelope) -> Result<bool> {
     Ok(false)
 }
 
-fn record(tx: &Transaction, address: &Address, direction: Direction, at: SystemTime) -> Result<()> {
+/// A sighting at `at`, which counts no later than now: a Date in the future would otherwise keep
+/// a contact on top, and its name in place, for good. `bulk`: seen in mailing-list, bulk or
+/// no-reply mail; a contact stays bulk until mail comes from it that isn't, or it is sent to.
+fn record(
+    tx: &Transaction,
+    address: &Address,
+    direction: Direction,
+    at: SystemTime,
+    bulk: bool,
+) -> Result<()> {
     let email = address.email.trim().to_lowercase();
-    if email.is_empty() || is_own_address(tx, &email)? {
+    if email.is_empty() || is_own_address(tx, &email)? || is_forgotten(tx, &email)? {
         return Ok(());
     }
     let name = address.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
     let words = format!(" {} {email}", name.map(str::to_lowercase).unwrap_or_default());
-    let at = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let (sent, received) = match direction {
-        Direction::Sent => (1, 0),
-        Direction::Received => (0, 1),
+    let at = unix_seconds(at.min(SystemTime::now()));
+    let (sent, received, weight) = match direction {
+        Direction::Sent => (1, 0, SENT_WEIGHT),
+        Direction::Received => (0, 1, 1.0),
     };
+    let sighting = at as f64 / HALF_LIFE_SECS + weight.log2();
+    let earlier: Option<f64> = tx
+        .prepare_cached("SELECT rank FROM contacts WHERE address = ?1")?
+        .query_row([&email], |row| row.get(0))
+        .optional()?;
     tx.prepare_cached(
-        "INSERT INTO contacts (address, name, words, last_seen, sent_count, received_count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO contacts (address, name, words, last_seen, sent_count, received_count, bulk, rank)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (address) DO UPDATE SET
              name = IIF(?2 IS NOT NULL AND (name IS NULL OR ?4 >= last_seen), ?2, name),
              words = IIF(?2 IS NOT NULL AND (name IS NULL OR ?4 >= last_seen), ?3, words),
              last_seen = max(last_seen, ?4),
              sent_count = sent_count + ?5,
-             received_count = received_count + ?6",
+             received_count = received_count + ?6,
+             bulk = min(bulk, ?7),
+             rank = ?8",
     )?
-    .execute(params![email, name, words, at, sent, received])?;
+    .execute(params![
+        email,
+        name,
+        words,
+        at,
+        sent,
+        received,
+        bulk,
+        earlier.map_or(sighting, |earlier| rank(earlier, sighting))
+    ])?;
     Ok(())
+}
+
+/// A contact's rank with one more sighting: the base-2 log of the sum of `2^(t / half-life)`
+/// over its sightings at times `t`, each sent-to counting [`SENT_WEIGHT`] times. Ordering by it
+/// orders by frequency faded by age, whatever the time now, so the order can be indexed. Kept
+/// as a log so it doesn't overflow.
+fn rank(earlier: f64, sighting: f64) -> f64 {
+    let (high, low) = if earlier > sighting {
+        (earlier, sighting)
+    } else {
+        (sighting, earlier)
+    };
+    high + (low - high).exp2().ln_1p() / std::f64::consts::LN_2
 }
 
 #[cfg(test)]
@@ -591,6 +705,106 @@ mod tests {
         again.uid = Uid::new(9).unwrap();
         store.add_messages(inbox, &[again]).unwrap();
         assert_eq!(count(&store, "received_count", "a@example.com"), 1);
+    }
+
+    #[test]
+    fn a_forgotten_contact_stays_forgotten_through_a_resync() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let inbox = mailbox(&mut store, "INBOX", Some(MailboxRole::Inbox));
+        let me = person("", "me@example.com");
+        let first = message(1, person("Sam", "sam@example.com"), vec![me.clone()], 10);
+        store.add_messages(inbox, &[first]).unwrap();
+        store.forget_contact(" Sam@Example.com ").unwrap();
+        let later = message(2, person("Sam", "sam@example.com"), vec![me], 20);
+        store.add_messages(inbox, &[later]).unwrap();
+        assert!(store.suggest("sam", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sending_to_a_forgotten_contact_suggests_it_again() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let sam = person("Sam", "sam@example.com");
+        store.record_sent("1", std::slice::from_ref(&sam), at(1)).unwrap();
+        store.forget_contact("sam@example.com").unwrap();
+        store.record_sent("2", std::slice::from_ref(&sam), at(2)).unwrap();
+        assert_eq!(emails(store.suggest("sam", 5).unwrap()), ["sam@example.com"]);
+    }
+
+    #[test]
+    fn bulk_and_no_reply_senders_are_suggested_only_once_sent_to() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let inbox = mailbox(&mut store, "INBOX", Some(MailboxRole::Inbox));
+        let me = person("", "me@example.com");
+        let mut list = message(1, person("", "x-list@example.com"), vec![me.clone()], 10);
+        list.envelope.bulk = true;
+        let no_reply = message(2, person("X Robot", "no-reply@example.com"), vec![me.clone()], 10);
+        let person_mail = message(3, person("", "x-person@example.com"), vec![me], 10);
+        store.add_messages(inbox, &[list, no_reply, person_mail]).unwrap();
+        let before = emails(store.suggest("x", 5).unwrap());
+        store
+            .record_sent("1", &[person("", "x-list@example.com")], at(20))
+            .unwrap();
+        assert_eq!(
+            (before, emails(store.suggest("x", 5).unwrap())),
+            (
+                vec!["x-person@example.com".to_owned()],
+                vec!["x-list@example.com".to_owned(), "x-person@example.com".to_owned()]
+            )
+        );
+    }
+
+    #[test]
+    fn personal_mail_from_a_list_sender_makes_it_suggested() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let inbox = mailbox(&mut store, "INBOX", Some(MailboxRole::Inbox));
+        let me = person("", "me@example.com");
+        let mut list = message(1, person("", "ann@example.com"), vec![me.clone()], 10);
+        list.envelope.bulk = true;
+        let personal = message(2, person("", "ann@example.com"), vec![me], 20);
+        store.add_messages(inbox, &[list, personal]).unwrap();
+        assert_eq!(emails(store.suggest("ann", 5).unwrap()), ["ann@example.com"]);
+    }
+
+    #[test]
+    fn written_to_lately_ranks_above_written_to_often_long_ago() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let now = SystemTime::now();
+        let years_ago = now - Duration::from_secs(2 * 365 * 24 * 3600);
+        let often = person("", "x-often@example.com");
+        for i in 0..10 {
+            store
+                .record_sent(&format!("old{i}"), std::slice::from_ref(&often), years_ago)
+                .unwrap();
+        }
+        let lately = person("", "x-lately@example.com");
+        store.record_sent("new1", std::slice::from_ref(&lately), now).unwrap();
+        store.record_sent("new2", &[lately], now).unwrap();
+        assert_eq!(
+            emails(store.suggest("x", 5).unwrap()),
+            ["x-lately@example.com", "x-often@example.com"]
+        );
+    }
+
+    #[test]
+    fn a_future_date_does_not_keep_its_name_from_later_mail() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir);
+        let inbox = mailbox(&mut store, "INBOX", Some(MailboxRole::Inbox));
+        let me = person("", "me@example.com");
+        let future = unix_seconds(SystemTime::now()) + 10 * 365 * 24 * 3600;
+        let spoofed = message(1, person("Spoof", "x-a@example.com"), vec![me.clone()], future);
+        store.add_messages(inbox, &[spoofed]).unwrap();
+        let now = unix_seconds(SystemTime::now()) + 1;
+        let genuine = message(2, person("Real Name", "x-a@example.com"), vec![me.clone()], now);
+        let other = message(3, person("", "x-b@example.com"), vec![me], now);
+        store.add_messages(inbox, &[genuine, other]).unwrap();
+        let found = store.suggest("x", 5).unwrap();
+        assert_eq!(found[0], person("Real Name", "x-a@example.com"));
     }
 
     #[test]

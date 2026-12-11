@@ -274,7 +274,8 @@ pub(crate) fn first_free_draft_id(conn: &Connection) -> Result<u64> {
     Ok(conn.query_row(
         "SELECT 1 + MAX(0, COALESCE((SELECT MAX(draft) FROM outbox WHERE action = 'draft'), 0),
                           COALESCE((SELECT MAX(draft) FROM draft_versions), 0),
-                          COALESCE((SELECT MAX(draft) FROM draft_cancelled), 0))",
+                          COALESCE((SELECT MAX(draft) FROM draft_cancelled), 0),
+                          COALESCE((SELECT MAX(id) FROM drafts), 0))",
         [],
         |row| row.get(0),
     )?)

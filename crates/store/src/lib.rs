@@ -2,6 +2,7 @@
 
 mod agent_log;
 mod contacts;
+mod drafts;
 mod key;
 mod listing;
 mod local;
@@ -59,7 +60,12 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0006_history_below.sql"),
     include_str!("../migrations/0007_synced_at.sql"),
     include_str!("../migrations/0008_outbox_refusals.sql"),
+    include_str!("../migrations/0009_drafts_and_contacts.sql"),
 ];
+
+/// Stores older than this schema version hold messages whose senders and recipients were never
+/// counted as contacts.
+const CONTACTS_BACKFILLED: usize = 9;
 
 /// One profile's database. Not `Sync`: give each thread its own `Store`.
 pub struct Store {
@@ -116,6 +122,9 @@ impl Store {
                 tx.execute_batch(sql)?;
             }
             tx.pragma_update(None, "user_version", MIGRATIONS.len())?;
+        }
+        if applied < CONTACTS_BACKFILLED {
+            contacts::backfill(&tx)?;
         }
         tx.commit()?;
         Ok(())
@@ -272,6 +281,37 @@ mod tests {
     }
 
     #[test]
+    fn a_store_from_before_contact_counting_counts_its_messages_on_upgrade() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("mail.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", test_key().hex()))
+            .unwrap();
+        for sql in &MIGRATIONS[..CONTACTS_BACKFILLED - 1] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", CONTACTS_BACKFILLED - 1)
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, host, port, tls, username) VALUES (1, 'h', 993, 'implicit', 'u');
+             INSERT INTO mailboxes (id, account_id, name, role) VALUES (1, 1, 'INBOX', 'inbox');
+             INSERT INTO messages (id, account_id, sender, recipients, cc, refs, date, message_id)
+                 VALUES (1, 1, 'Sam\u{1f}sam@example.com', '', '', '', 10, 'm@example.com');
+             INSERT INTO mailbox_messages (message_id, mailbox_id, uid, flags, keywords)
+                 VALUES (1, 1, 7, 0, '');",
+        )
+        .unwrap();
+        drop(conn);
+        drop(Store::open(&path, &test_key()).unwrap());
+        let store = Store::open(&path, &test_key()).unwrap();
+        let counted: u32 = store
+            .conn
+            .query_row("SELECT received_count FROM contacts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((store.suggest("sam", 5).unwrap().len(), counted), (1, 1));
+    }
+
+    #[test]
     fn schema_has_every_table() {
         let dir = TempDir::new().unwrap();
         let store = Store::open(&dir.path().join("mail.db"), &test_key()).unwrap();
@@ -291,6 +331,8 @@ mod tests {
             "bodies",
             "contacts",
             "counted_messages",
+            "drafts",
+            "forgotten_contacts",
             "identities",
             "mailbox_messages",
             "mailboxes",

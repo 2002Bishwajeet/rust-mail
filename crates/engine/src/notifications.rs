@@ -136,7 +136,7 @@ impl Notifier {
             }
         }
         if let Some(first) = alerts.first_mut() {
-            first.sound = fresh.iter().any(|m| m.from.as_ref().is_some_and(from_person));
+            first.sound = fresh.iter().any(|m| m.from.as_ref().is_some_and(|from| !is_automated(from)));
         }
         alerts
     }
@@ -270,14 +270,16 @@ fn message(mail: &NewMail) -> AlertKind {
     }
 }
 
-fn from_person(address: &Address) -> bool {
+/// Whether `address` belongs to a machine rather than a person, such as `no-reply@` or
+/// `newsletter@`, judged by its local part.
+pub fn is_automated(address: &Address) -> bool {
     let local_part = address.email.split('@').next().unwrap_or_default();
     let letters: String = local_part
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    !AUTOMATED_SENDERS
+    AUTOMATED_SENDERS
         .iter()
         .any(|automated| letters.starts_with(automated))
 }
