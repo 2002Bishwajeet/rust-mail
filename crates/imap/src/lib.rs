@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use engine::{
-    Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MessageSummary, ModSeq, Result, StoreMode,
-    SyncState, Uid, UidRange, UidValidity,
+    Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MessageStructure, MessageSummary, ModSeq,
+    Result, Section, StoreMode, SyncState, Uid, UidRange, UidValidity,
 };
 use io_imap::client::{ImapClientAsync, ImapClientError};
 use io_imap::codec::fragmentizer::Fragmentizer;
@@ -33,7 +33,9 @@ use io_imap::send::ImapFetchPartial;
 use io_imap::types::command::{FetchModifier, SelectParameter};
 use io_imap::types::core::{AString, Atom, TagGenerator, Vec1};
 use io_imap::types::extensions::enable::CapabilityEnable;
-use io_imap::types::fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName, Section};
+use io_imap::types::fetch::{
+    MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName, Section as ImapSection,
+};
 use io_imap::types::flag::StoreType;
 use io_imap::types::mailbox::Mailbox as ImapMailbox;
 use io_imap::types::response::{Capability, StatusKind};
@@ -240,7 +242,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
             MessageDataItemName::Flags,
             MessageDataItemName::Envelope,
             MessageDataItemName::BodyExt {
-                section: Some(Section::HeaderFields(None, Vec1::from(references))),
+                section: Some(ImapSection::HeaderFields(None, Vec1::from(references))),
                 partial: None,
                 peek: true,
             },
@@ -309,6 +311,59 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
             .find(|f| f.uid == Some(uid))
             .and_then(|f| f.body.map(<[u8]>::to_vec))
             .ok_or_else(|| Error::NotFound(uid_label(uid)))
+    }
+
+    async fn fetch_structures(&mut self, uids: &[Uid]) -> Result<Vec<MessageStructure>> {
+        let Some(set) = convert::uid_set(uids) else {
+            return Ok(Vec::new());
+        };
+        let items = vec![
+            MessageDataItemName::Uid,
+            MessageDataItemName::Rfc822Size,
+            MessageDataItemName::BodyStructure,
+        ];
+        let fetched = self.fetch(set, items, Vec::new()).await?;
+        Ok(fetched
+            .iter()
+            .filter_map(|items| Fetched::new(items.as_ref()).structure())
+            .filter(|structure| uids.contains(&structure.uid))
+            .collect())
+    }
+
+    async fn fetch_sections(
+        &mut self,
+        uids: &[Uid],
+        sections: &[Section],
+    ) -> Result<Vec<(Uid, Vec<Vec<u8>>)>> {
+        let Some(set) = convert::uid_set(uids) else {
+            return Ok(Vec::new());
+        };
+        let wanted = sections
+            .iter()
+            .map(convert::imap_section)
+            .collect::<Result<Vec<_>>>()?;
+        let items = [MessageDataItemName::Uid]
+            .into_iter()
+            .chain(wanted.iter().map(|section| MessageDataItemName::BodyExt {
+                section: section.clone(),
+                partial: None,
+                peek: true,
+            }))
+            .collect();
+        let fetched = self.fetch(set, items, Vec::new()).await?;
+        let mut messages = Vec::new();
+        for fetched in fetched.iter().map(|items| Fetched::new(items.as_ref())) {
+            let Some(uid) = fetched.uid.filter(|uid| uids.contains(uid)) else {
+                continue;
+            };
+            let parts = wanted
+                .iter()
+                .map(|section| fetched.section(section.as_ref()).map(<[u8]>::to_vec))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| Error::Protocol(format!("FETCH of {} lacks a section", uid_label(uid))))?;
+            messages.push((uid, parts));
+        }
+        Ok(messages)
     }
 
     async fn store_flags(&mut self, uids: &[Uid], mode: StoreMode, flags: &Flags) -> Result<()> {

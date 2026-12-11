@@ -1,0 +1,802 @@
+use std::cmp::Reverse;
+use std::future::poll_fn;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::task::{Poll, Waker};
+use std::time::{Duration, SystemTime};
+
+use crate::sync::report_failure;
+use crate::{
+    AccountId, BodyPart, Error, ImapSession, LocalStore, Mailbox, MailboxId, MailboxRole, MessageId,
+    MessageStructure, Result, Section, SyncEvent, Uid,
+};
+
+/// Messages up to this size are fetched whole.
+const WHOLE_UP_TO: u64 = 2 * 1024 * 1024;
+/// Estimated bytes of planned messages that share one FETCH.
+const BATCH_BYTES: u64 = 8 * 1024 * 1024;
+/// Messages planned at once; bounds what a page of structures holds in memory.
+const PAGE: usize = 200;
+/// Estimate for a header section, whose size BODYSTRUCTURE doesn't give.
+const HEADER_BYTES: u64 = 2 * 1024;
+const BODY_CHUNK: u32 = 1024 * 1024;
+const MIME_FIELDS: [&str; 4] = [
+    "Content-Type",
+    "Content-Transfer-Encoding",
+    "Content-Disposition",
+    "MIME-Version",
+];
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// Bytes that background body downloads may hold at once. Share one budget between the
+/// [`fetch_bodies`] of every account, e.g. in a `static`.
+pub struct ByteBudget {
+    limit: u64,
+    held: Mutex<Held>,
+}
+
+struct Held {
+    bytes: u64,
+    waiting: Vec<Waker>,
+}
+
+/// Bytes held in a [`ByteBudget`] until it drops.
+pub struct Reservation<'a> {
+    budget: &'a ByteBudget,
+    bytes: u64,
+}
+
+impl ByteBudget {
+    pub const fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            held: Mutex::new(Held {
+                bytes: 0,
+                waiting: Vec::new(),
+            }),
+        }
+    }
+
+    /// Waits until `bytes` fit beside what others hold, then holds them until the reservation
+    /// drops. A request over the whole budget waits until it can have all of it.
+    pub async fn reserve(&self, bytes: u64) -> Reservation<'_> {
+        let bytes = bytes.min(self.limit);
+        poll_fn(|cx| {
+            let mut held = self.lock();
+            if held.bytes + bytes <= self.limit {
+                held.bytes += bytes;
+                return Poll::Ready(());
+            }
+            if !held.waiting.iter().any(|w| w.will_wake(cx.waker())) {
+                held.waiting.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await;
+        Reservation { budget: self, bytes }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let waiting = {
+            let mut held = self.budget.lock();
+            held.bytes -= self.bytes;
+            std::mem::take(&mut held.waiting)
+        };
+        waiting.into_iter().for_each(Waker::wake);
+    }
+}
+
+/// Downloads the bodies the store lacks for `account`, the Inbox first and in each mailbox the
+/// newest first. Run it on a connection of its own, so the Inbox watcher stays free.
+///
+/// Each message is planned from its BODYSTRUCTURE. One up to 2 MiB, or signed or encrypted with
+/// OpenPGP (RFC 3156), which needs every byte, is fetched whole; a larger one only its header and
+/// text parts, its attachments left for [`fetch_source`]. Messages with the same plan share a
+/// FETCH of up to 8 MiB, which first waits for its bytes in `budget`.
+///
+/// A FETCH whose answer can't be read is split in halves until the messages that break it are
+/// alone. Those keep their headers only and are tried again after a minute for the first 3
+/// failures, 15 minutes up to 20, then daily; [`fetch_body`] doesn't wait. A mailbox that fails
+/// is reported as [`SyncEvent::Failed`] and skipped; only a lost connection or a refused login
+/// stops the fetch.
+pub async fn fetch_bodies(
+    imap: &mut impl ImapSession,
+    store: &mut impl LocalStore,
+    budget: &ByteBudget,
+    account: AccountId,
+    now: SystemTime,
+    mut on_event: impl FnMut(SyncEvent),
+) -> Result<()> {
+    let mut mailboxes = store.mailboxes(account)?;
+    mailboxes.sort_by_key(|(_, m)| m.role != Some(MailboxRole::Inbox));
+    for (id, mailbox) in mailboxes {
+        let result = mailbox_bodies(imap, store, budget, id, &mailbox, now).await;
+        report_failure(result, mailbox.name, &mut on_event)?;
+    }
+    Ok(())
+}
+
+async fn mailbox_bodies(
+    imap: &mut impl ImapSession,
+    store: &mut impl LocalStore,
+    budget: &ByteBudget,
+    id: MailboxId,
+    mailbox: &Mailbox,
+    now: SystemTime,
+) -> Result<()> {
+    let mut wanted = store.bodies_wanted(id, now, PAGE)?;
+    let Some(stored) = mailbox.sync.filter(|_| !wanted.is_empty()) else {
+        return Ok(());
+    };
+    if imap.select(&mailbox.name).await?.uid_validity != stored.uid_validity {
+        return Ok(());
+    }
+    while !wanted.is_empty() {
+        let uids: Vec<Uid> = wanted.iter().map(|w| w.uid).collect();
+        let mut structures = isolating(&uids, async |uids| imap.fetch_structures(uids).await).await?;
+        structures.sort_by_key(|s| Reverse(s.uid));
+        let mut stored = Vec::new();
+        for batch in batches(&structures) {
+            let _held = budget.reserve(batch.bytes).await;
+            let uids: Vec<Uid> = batch.messages.iter().map(|s| s.uid).collect();
+            let fetched = isolating(&uids, async |uids| imap.fetch_sections(uids, &batch.plan).await).await?;
+            for (uid, sections) in fetched {
+                let message = wanted.iter().find(|w| w.uid == uid).map(|w| w.message);
+                let structure = batch.messages.iter().find(|s| s.uid == uid);
+                if let (Some(message), Some(structure)) = (message, structure) {
+                    save(store, message, structure, &batch.plan, &sections)?;
+                    stored.push(uid);
+                }
+            }
+        }
+        for failed in wanted.iter().filter(|w| !stored.contains(&w.uid)) {
+            let failures = failed.failures + 1;
+            store.body_failed(failed.message, failures, now + retry_after(failures))?;
+        }
+        wanted = store.bodies_wanted(id, now, PAGE)?;
+    }
+    Ok(())
+}
+
+fn save(
+    store: &mut impl LocalStore,
+    message: MessageId,
+    structure: &MessageStructure,
+    plan: &[Section],
+    sections: &[Vec<u8>],
+) -> Result<()> {
+    match plan {
+        [Section::Full] => store.save_body(message, sections.first().map_or(&[], Vec::as_slice)),
+        _ => store.save_text_parts(message, &readable(&structure.body, plan, sections)),
+    }
+}
+
+/// The message to read: from the store, or else fetched and stored. A message over 2 MiB comes
+/// with its text parts only, its attachments left on the server for [`fetch_source`], unless it
+/// is signed or encrypted with OpenPGP. Unlike [`fetch_bodies`] it tries at once, however often
+/// the message failed before, and fetches the whole message when its structure can't be read.
+pub async fn fetch_body(
+    imap: &mut impl ImapSession,
+    store: &mut impl LocalStore,
+    message: MessageId,
+) -> Result<Vec<u8>> {
+    if let Some(body) = store.body(message)? {
+        return Ok(body);
+    }
+    let uid = select_copy(imap, store, message).await?;
+    match text_parts(imap, uid).await {
+        Ok(Some(readable)) => {
+            store.save_text_parts(message, &readable)?;
+            return Ok(readable);
+        }
+        Ok(None) | Err(Error::Protocol(_)) => {}
+        Err(error) => return Err(error),
+    }
+    let raw = fetch_whole(imap, uid).await?;
+    store.save_body(message, &raw)?;
+    Ok(raw)
+}
+
+/// The whole raw message, for View source, saving attachments and verifying a signature again:
+/// from the store, or else fetched and stored in place of the text parts [`fetch_body`] or
+/// [`fetch_bodies`] stored.
+pub async fn fetch_source(
+    imap: &mut impl ImapSession,
+    store: &mut impl LocalStore,
+    message: MessageId,
+) -> Result<Vec<u8>> {
+    if let Some(raw) = store.source(message)? {
+        return Ok(raw);
+    }
+    let uid = select_copy(imap, store, message).await?;
+    let raw = fetch_whole(imap, uid).await?;
+    store.save_body(message, &raw)?;
+    Ok(raw)
+}
+
+async fn select_copy(
+    imap: &mut impl ImapSession,
+    store: &impl LocalStore,
+    message: MessageId,
+) -> Result<Uid> {
+    let (mailbox, uid) = store
+        .copy_of(message)?
+        .ok_or_else(|| Error::NotFound(format!("message {}", message.0)))?;
+    let state = imap.select(&mailbox.name).await?;
+    if mailbox.sync.map(|s| s.uid_validity) != Some(state.uid_validity) {
+        return Err(Error::UidValidityChanged {
+            mailbox: mailbox.name,
+        });
+    }
+    Ok(uid)
+}
+
+/// The readable message when its plan leaves attachments out; `None` when it is fetched whole.
+async fn text_parts(imap: &mut impl ImapSession, uid: Uid) -> Result<Option<Vec<u8>>> {
+    let Some(structure) = imap.fetch_structures(&[uid]).await?.pop() else {
+        return Ok(None);
+    };
+    let plan = plan(&structure);
+    if plan == [Section::Full] {
+        return Ok(None);
+    }
+    let fetched = imap.fetch_sections(&[uid], &plan).await?.pop();
+    Ok(fetched.map(|(_, sections)| readable(&structure.body, &plan, &sections)))
+}
+
+async fn fetch_whole(imap: &mut impl ImapSession, uid: Uid) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    loop {
+        let chunk = imap.fetch_body_chunk(uid, raw.len() as u64, BODY_CHUNK).await?;
+        let last = chunk.len() < BODY_CHUNK as usize;
+        raw.extend_from_slice(&chunk);
+        if last {
+            return Ok(raw);
+        }
+    }
+}
+
+/// Runs `fetch` on `uids`. When the answer can't be read, splits the batch in halves, down to
+/// single messages, and leaves out those that still fail alone.
+async fn isolating<T>(uids: &[Uid], mut fetch: impl AsyncFnMut(&[Uid]) -> Result<Vec<T>>) -> Result<Vec<T>> {
+    let mut fetched = Vec::new();
+    let mut pending = vec![uids];
+    while let Some(batch) = pending.pop() {
+        match fetch(batch).await {
+            Ok(found) => fetched.extend(found),
+            Err(Error::Protocol(_)) if batch.len() > 1 => {
+                let (first, second) = batch.split_at(batch.len() / 2);
+                pending.extend([second, first]);
+            }
+            Err(Error::Protocol(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(fetched)
+}
+
+/// How long a message whose body failed `failures` times waits for the next background attempt.
+fn retry_after(failures: u32) -> Duration {
+    match failures {
+        0..=3 => MINUTE,
+        4..=20 => 15 * MINUTE,
+        _ => 24 * 60 * MINUTE,
+    }
+}
+
+/// What to fetch of a message: all of it, or its header and text parts.
+fn plan(structure: &MessageStructure) -> Vec<Section> {
+    let body = &structure.body;
+    let pgp = matches!(
+        body.content_type.as_str(),
+        "multipart/signed" | "multipart/encrypted"
+    );
+    if structure.size <= WHOLE_UP_TO || pgp {
+        return vec![Section::Full];
+    }
+    let mut plan = vec![Section::Header];
+    if is_text(body) {
+        plan.push(Section::Text);
+    }
+    text_sections(body, &mut Vec::new(), &mut plan);
+    plan
+}
+
+fn text_sections(part: &BodyPart, path: &mut Vec<u32>, plan: &mut Vec<Section>) {
+    for (n, child) in (1..).zip(&part.parts) {
+        path.push(n);
+        if is_text(child) {
+            plan.extend([Section::Mime(path.clone()), Section::Part(path.clone())]);
+        }
+        text_sections(child, path, plan);
+        path.pop();
+    }
+}
+
+fn is_text(part: &BodyPart) -> bool {
+    part.parts.is_empty() && part.content_type.starts_with("text/") && !part.attachment
+}
+
+fn is_readable(part: &BodyPart) -> bool {
+    is_text(part) || part.parts.iter().any(is_readable)
+}
+
+struct Batch<'a> {
+    plan: Vec<Section>,
+    messages: Vec<&'a MessageStructure>,
+    bytes: u64,
+}
+
+/// `structures` in the order given, grouped by plan into FETCHes of up to [`BATCH_BYTES`]; a
+/// message over that goes alone.
+fn batches(structures: &[MessageStructure]) -> Vec<Batch<'_>> {
+    let mut batches: Vec<Batch> = Vec::new();
+    for structure in structures {
+        let plan = plan(structure);
+        let bytes = estimate(structure, &plan);
+        match batches
+            .iter_mut()
+            .find(|b| b.plan == plan && b.bytes + bytes <= BATCH_BYTES)
+        {
+            Some(batch) => {
+                batch.messages.push(structure);
+                batch.bytes += bytes;
+            }
+            None => batches.push(Batch {
+                plan,
+                messages: vec![structure],
+                bytes,
+            }),
+        }
+    }
+    batches
+}
+
+fn estimate(structure: &MessageStructure, plan: &[Section]) -> u64 {
+    plan.iter()
+        .map(|section| match section {
+            Section::Full => structure.size,
+            Section::Header | Section::Mime(_) => HEADER_BYTES,
+            Section::Text => structure.body.size,
+            Section::Part(path) => part_at(&structure.body, path).map_or(0, |p| p.size),
+        })
+        .sum()
+}
+
+fn part_at<'a>(body: &'a BodyPart, path: &[u32]) -> Option<&'a BodyPart> {
+    path.iter().try_fold(body, |part, &n| {
+        part.parts.get(usize::try_from(n).ok()?.checked_sub(1)?)
+    })
+}
+
+/// The message as read without its attachments, from `sections` fetched by `plan`: its header
+/// without the MIME fields, then its text parts inside the multiparts that held them, under
+/// boundaries that occur nowhere in the fetched bytes.
+fn readable(body: &BodyPart, plan: &[Section], sections: &[Vec<u8>]) -> Vec<u8> {
+    let fetched = |wanted: &Section| {
+        plan.iter()
+            .position(|s| s == wanted)
+            .and_then(|i| sections.get(i))
+            .map_or(&[][..], Vec::as_slice)
+    };
+    let header = fetched(&Section::Header);
+    if plan.contains(&Section::Text) {
+        return [header, fetched(&Section::Text)].concat();
+    }
+    let mut out = without_mime_fields(header);
+    if is_readable(body) {
+        out.extend_from_slice(b"MIME-Version: 1.0\r\n");
+        let boundary = unused_boundary(sections);
+        write_multipart(body, &mut Vec::new(), &fetched, &boundary, &mut out);
+    } else {
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+fn write_multipart<'a>(
+    part: &BodyPart,
+    path: &mut Vec<u32>,
+    fetched: &impl Fn(&Section) -> &'a [u8],
+    base: &str,
+    out: &mut Vec<u8>,
+) {
+    let suffix: String = path.iter().map(|n| format!(".{n}")).collect();
+    let boundary = format!("{base}{suffix}=");
+    out.extend_from_slice(
+        format!(
+            "Content-Type: {}; boundary=\"{boundary}\"\r\n\r\n",
+            part.content_type
+        )
+        .as_bytes(),
+    );
+    for (n, child) in (1..).zip(&part.parts).filter(|(_, c)| is_readable(c)) {
+        path.push(n);
+        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        if is_text(child) {
+            let mime = fetched(&Section::Mime(path.clone())).trim_ascii_end();
+            out.extend_from_slice(mime);
+            out.extend_from_slice(if mime.is_empty() { b"\r\n" } else { b"\r\n\r\n" });
+            out.extend_from_slice(fetched(&Section::Part(path.clone())));
+        } else {
+            write_multipart(child, path, fetched, base, out);
+        }
+        out.extend_from_slice(b"\r\n");
+        path.pop();
+    }
+    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+}
+
+fn unused_boundary(sections: &[Vec<u8>]) -> String {
+    let mut n = 0u32;
+    loop {
+        let boundary = format!("=_rust-mail-{n}");
+        let needle = boundary.as_bytes();
+        if !sections
+            .iter()
+            .any(|s| s.windows(needle.len()).any(|w| w == needle))
+        {
+            return boundary;
+        }
+        n += 1;
+    }
+}
+
+/// The header fields up to the blank line, without those that describe the body's MIME type.
+fn without_mime_fields(header: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut skipping = false;
+    for line in header.split_inclusive(|&b| b == b'\n') {
+        if line.trim_ascii().is_empty() {
+            break;
+        }
+        if !line.starts_with(b" ") && !line.starts_with(b"\t") {
+            let name = line.split(|&b| b == b':').next().unwrap_or_default().trim_ascii();
+            skipping = MIME_FIELDS
+                .iter()
+                .any(|f| name.eq_ignore_ascii_case(f.as_bytes()));
+        }
+        if !skipping {
+            out.extend_from_slice(line);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Wake};
+
+    use mail_parser::MessageParser;
+
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn uid(n: u32) -> Uid {
+        Uid::new(n).unwrap()
+    }
+
+    fn leaf(content_type: &str, size: u64) -> BodyPart {
+        BodyPart {
+            content_type: content_type.into(),
+            size,
+            attachment: false,
+            parts: Vec::new(),
+        }
+    }
+
+    fn attachment(content_type: &str, size: u64) -> BodyPart {
+        BodyPart {
+            attachment: true,
+            ..leaf(content_type, size)
+        }
+    }
+
+    fn multipart(subtype: &str, parts: Vec<BodyPart>) -> BodyPart {
+        BodyPart {
+            content_type: format!("multipart/{subtype}"),
+            size: 0,
+            attachment: false,
+            parts,
+        }
+    }
+
+    fn structure(n: u32, size: u64, body: BodyPart) -> MessageStructure {
+        MessageStructure {
+            uid: uid(n),
+            size,
+            body,
+        }
+    }
+
+    /// multipart/mixed: an alternative of text and HTML, then a 5 MiB PDF.
+    fn report() -> BodyPart {
+        multipart(
+            "mixed",
+            vec![
+                multipart("alternative", vec![leaf("text/plain", 10), leaf("text/html", 20)]),
+                attachment("application/pdf", 5 * MIB),
+            ],
+        )
+    }
+
+    fn report_sections() -> (Vec<Section>, Vec<Vec<u8>>) {
+        let plan = plan(&structure(1, 6 * MIB, report()));
+        let sections = vec![
+            b"From: ada@example.org\r\nSubject: Report\r\nMIME-Version: 1.0\r\n\
+              Content-Type: multipart/mixed;\r\n boundary=\"outer\"\r\n\r\n"
+                .to_vec(),
+            b"Content-Type: text/plain; charset=utf-8\r\n\
+              Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+                .to_vec(),
+            b"Caf=C3=A9".to_vec(),
+            b"Content-Type: text/html; charset=utf-8\r\n\r\n".to_vec(),
+            b"<p>Caf\xc3\xa9</p>".to_vec(),
+        ];
+        (plan, sections)
+    }
+
+    fn html_of(raw: &[u8]) -> Option<String> {
+        let message = MessageParser::new().parse(raw)?;
+        message.body_html(0).map(|t| t.into_owned())
+    }
+
+    #[test]
+    fn message_up_to_two_mib_is_fetched_whole() {
+        assert_eq!(plan(&structure(1, 2 * MIB, report())), [Section::Full]);
+    }
+
+    #[test]
+    fn large_message_fetches_its_header_and_text_parts_only() {
+        assert_eq!(
+            plan(&structure(1, 6 * MIB, report())),
+            [
+                Section::Header,
+                Section::Mime(vec![1, 1]),
+                Section::Part(vec![1, 1]),
+                Section::Mime(vec![1, 2]),
+                Section::Part(vec![1, 2]),
+            ]
+        );
+    }
+
+    #[test]
+    fn large_text_attachment_is_left_out() {
+        let body = multipart(
+            "mixed",
+            vec![leaf("text/plain", 10), attachment("text/csv", 3 * MIB)],
+        );
+        let plan = plan(&structure(1, 3 * MIB, body));
+        assert!(!plan.contains(&Section::Part(vec![2])), "{plan:?}");
+    }
+
+    #[test]
+    fn large_single_part_text_fetches_header_and_text() {
+        let plan = plan(&structure(1, 3 * MIB, leaf("text/plain", 3 * MIB)));
+        assert_eq!(plan, [Section::Header, Section::Text]);
+    }
+
+    #[test]
+    fn large_single_part_attachment_fetches_the_header_only() {
+        let plan = plan(&structure(1, 3 * MIB, attachment("application/zip", 3 * MIB)));
+        assert_eq!(plan, [Section::Header]);
+    }
+
+    #[test]
+    fn large_pgp_messages_are_fetched_whole() {
+        let signed = multipart("signed", vec![report(), leaf("application/pgp-signature", 1)]);
+        let encrypted = multipart(
+            "encrypted",
+            vec![
+                leaf("application/pgp-encrypted", 1),
+                leaf("application/octet-stream", 6 * MIB),
+            ],
+        );
+        let plans = [
+            plan(&structure(1, 6 * MIB, signed)),
+            plan(&structure(2, 6 * MIB, encrypted)),
+        ];
+        assert_eq!(plans, [[Section::Full], [Section::Full]]);
+    }
+
+    #[test]
+    fn readable_message_keeps_the_text_parts_and_their_alternative() {
+        let (plan, sections) = report_sections();
+        let readable = readable(&report(), &plan, &sections);
+        let message = MessageParser::new().parse(&readable).unwrap();
+        let read = (
+            message.body_text(0).map(|t| t.into_owned()),
+            message.body_html(0).map(|t| t.into_owned()),
+            message.subject().map(str::to_owned),
+            message.attachments().count(),
+        );
+        assert_eq!(
+            read,
+            (
+                Some("Café".to_owned()),
+                Some("<p>Café</p>".to_owned()),
+                Some("Report".to_owned()),
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn readable_message_drops_the_original_mime_header_fields() {
+        let (plan, sections) = report_sections();
+        let readable = String::from_utf8(readable(&report(), &plan, &sections)).unwrap();
+        assert!(!readable.contains("outer"), "{readable}");
+    }
+
+    #[test]
+    fn readable_boundary_occurs_in_no_part() {
+        let (plan, mut sections) = report_sections();
+        sections[2] = b"--=_rust-mail-0.1=\r\nContent-Type: text/html\r\n\r\n<script>".to_vec();
+        let readable = readable(&report(), &plan, &sections);
+        assert_eq!(html_of(&readable), Some("<p>Café</p>".to_owned()));
+    }
+
+    #[test]
+    fn readable_single_part_is_its_header_and_text() {
+        let header = b"Subject: Long\r\nContent-Type: text/plain\r\n\r\n".to_vec();
+        let readable = readable(
+            &leaf("text/plain", 5),
+            &[Section::Header, Section::Text],
+            &[header, b"hello".to_vec()],
+        );
+        assert_eq!(
+            readable,
+            b"Subject: Long\r\nContent-Type: text/plain\r\n\r\nhello"
+        );
+    }
+
+    #[test]
+    fn readable_message_without_text_is_its_header() {
+        let header = b"Subject: Zip\r\nContent-Type: application/zip\r\n\r\n".to_vec();
+        let readable = readable(&attachment("application/zip", 9), &[Section::Header], &[header]);
+        assert_eq!(readable, b"Subject: Zip\r\n\r\n");
+    }
+
+    #[test]
+    fn messages_with_the_same_plan_share_a_batch() {
+        let small = |n| structure(n, 1000, leaf("text/plain", 900));
+        let structures = [small(1), structure(3, 6 * MIB, report()), small(2)];
+        let grouped: Vec<Vec<u32>> = batches(&structures)
+            .iter()
+            .map(|b| b.messages.iter().map(|s| s.uid.get()).collect())
+            .collect();
+        assert_eq!(grouped, [vec![1, 2], vec![3]]);
+    }
+
+    #[test]
+    fn batches_stop_at_eight_mib() {
+        let whole = |n| structure(n, 2 * MIB, leaf("text/plain", 2 * MIB));
+        let structures: Vec<MessageStructure> = (1..=5).map(whole).collect();
+        let sizes: Vec<usize> = batches(&structures).iter().map(|b| b.messages.len()).collect();
+        assert_eq!(sizes, [4, 1]);
+    }
+
+    #[test]
+    fn message_over_a_batch_goes_alone() {
+        let text = |n| structure(n, 9 * MIB, leaf("text/plain", 9 * MIB));
+        let structures = [text(1), text(2)];
+        let sizes: Vec<usize> = batches(&structures).iter().map(|b| b.messages.len()).collect();
+        assert_eq!(sizes, [1, 1]);
+    }
+
+    #[test]
+    fn retries_widen_from_a_minute_to_a_day() {
+        let waits: Vec<u64> = [1, 3, 4, 20, 21, 100]
+            .into_iter()
+            .map(|n| retry_after(n).as_secs() / 60)
+            .collect();
+        assert_eq!(waits, [1, 1, 15, 15, 1440, 1440]);
+    }
+
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("future is pending"),
+        }
+    }
+
+    fn all_but(broken: u32, calls: &mut Vec<Vec<u32>>, uids: &[Uid]) -> Result<Vec<u32>> {
+        let numbers: Vec<u32> = uids.iter().map(|u| u.get()).collect();
+        calls.push(numbers.clone());
+        match numbers.contains(&broken) {
+            true => Err(Error::Protocol("unreadable FETCH".into())),
+            false => Ok(numbers),
+        }
+    }
+
+    #[test]
+    fn unreadable_message_is_isolated_by_splitting_its_batch() {
+        let uids: Vec<Uid> = (1..=8).map(uid).collect();
+        let mut calls = Vec::new();
+        let mut fetched = ready(isolating(&uids, async |uids| all_but(6, &mut calls, uids))).unwrap();
+        fetched.sort_unstable();
+        assert_eq!(fetched, [1, 2, 3, 4, 5, 7, 8]);
+    }
+
+    #[test]
+    fn splitting_refetches_only_the_halves_that_failed() {
+        let uids: Vec<Uid> = (1..=8).map(uid).collect();
+        let mut calls = Vec::new();
+        ready(isolating(&uids, async |uids| all_but(6, &mut calls, uids))).unwrap();
+        let expected: [&[u32]; 7] = [
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &[1, 2, 3, 4],
+            &[5, 6, 7, 8],
+            &[5, 6],
+            &[5],
+            &[6],
+            &[7, 8],
+        ];
+        assert_eq!(calls, expected);
+    }
+
+    #[test]
+    fn lost_connection_is_not_split() {
+        let uids: Vec<Uid> = (1..=4).map(uid).collect();
+        let mut calls = 0;
+        let result: Result<Vec<u32>> = ready(isolating(&uids, async |_| {
+            calls += 1;
+            Err(Error::Network("reset".into()))
+        }));
+        assert_eq!((result, calls), (Err(Error::Network("reset".into())), 1));
+    }
+
+    #[test]
+    fn reservation_waits_until_the_bytes_fit() {
+        let budget = ByteBudget::new(16);
+        let first = ready(budget.reserve(10));
+        let mut second = pin!(budget.reserve(10));
+        let mut cx = Context::from_waker(Waker::noop());
+        let before = second.as_mut().poll(&mut cx).is_pending();
+        drop(first);
+        let after = second.as_mut().poll(&mut cx).is_ready();
+        assert_eq!((before, after), (true, true));
+    }
+
+    #[test]
+    fn reservation_over_the_budget_takes_all_of_it() {
+        let budget = ByteBudget::new(16);
+        let large = ready(budget.reserve(100));
+        let mut small = pin!(budget.reserve(1));
+        let blocked = small
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending();
+        drop(large);
+        assert!(blocked);
+    }
+
+    struct Woken(AtomicBool);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn released_reservation_wakes_the_waiting_one() {
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(woken.clone());
+        let budget = ByteBudget::new(16);
+        let held = ready(budget.reserve(16));
+        let mut waiting = pin!(budget.reserve(1));
+        let _ = waiting.as_mut().poll(&mut Context::from_waker(&waker));
+        drop(held);
+        assert!(woken.0.load(Ordering::SeqCst));
+    }
+}

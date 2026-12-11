@@ -3,9 +3,12 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use mail_parser::{MessageParser, MessagePart};
+
 use crate::{
-    Address, Envelope, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxRole,
-    MessageSummary, ModSeq, Result, StoreMode, SyncState, Uid, UidRange, UidValidity,
+    Address, BodyPart, Envelope, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxRole,
+    MessageStructure, MessageSummary, ModSeq, Result, Section, StoreMode, SyncState, Uid, UidRange,
+    UidValidity,
 };
 
 const DELIMITER: char = '/';
@@ -16,7 +19,7 @@ const DELIMITER: char = '/';
 /// Envelopes are parsed from the appended bytes, From/To/Cc/Subject/Message-ID/
 /// In-Reply-To/References only, with `date` left `None`. `idle` never waits, so `wake` goes
 /// unused: it reports `Changed` if the selected mailbox changed since the last `select` or
-/// `idle`, else `TimedOut`.
+/// `idle`, else `TimedOut`. BODYSTRUCTURE and sections come from parsing the appended bytes.
 #[derive(Clone)]
 pub struct FakeServer {
     state: Arc<Mutex<State>>,
@@ -28,7 +31,9 @@ struct State {
     mailboxes: Vec<FakeMailbox>,
     failures: Vec<(&'static str, Error)>,
     broken: Vec<(String, Error)>,
+    unreadable: Vec<(String, Uid)>,
     fetched: Vec<UidRange>,
+    section_fetches: Vec<Vec<Uid>>,
     condstore: bool,
     qresync: bool,
     idle: bool,
@@ -62,7 +67,9 @@ impl FakeServer {
                 mailboxes: Vec::new(),
                 failures: Vec::new(),
                 broken: Vec::new(),
+                unreadable: Vec::new(),
                 fetched: Vec::new(),
+                section_fetches: Vec::new(),
                 condstore: true,
                 qresync: true,
                 idle: true,
@@ -104,6 +111,17 @@ impl FakeServer {
     /// Makes every select of `mailbox` fail with `error`, as for a mailbox the server can't open.
     pub fn break_mailbox(&self, mailbox: &str, error: Error) {
         self.lock().broken.push((mailbox.to_owned(), error));
+    }
+
+    /// Makes every `fetch_structures` and `fetch_sections` that includes `uid` of `mailbox`
+    /// fail as an answer that can't be read would; `fetch_body_chunk` still works.
+    pub fn break_message(&self, mailbox: &str, uid: Uid) {
+        self.lock().unreadable.push((mailbox.to_owned(), uid));
+    }
+
+    /// The UIDs of each `fetch_sections` since the last call.
+    pub fn take_section_fetches(&self) -> Vec<Vec<Uid>> {
+        std::mem::take(&mut self.lock().section_fetches)
     }
 
     /// The ranges `fetch_summaries` was asked for since the last call.
@@ -245,6 +263,28 @@ impl FakeSession {
         Ok(f(state.mailbox_mut(name)?))
     }
 
+    /// The raw messages among `uids`, after failing if one of them is unreadable.
+    fn raw_messages(&self, uids: &[Uid]) -> Result<Vec<(Uid, Vec<u8>)>> {
+        let selected = self.selected.clone().unwrap_or_default();
+        let unreadable = self
+            .server
+            .lock()
+            .unreadable
+            .iter()
+            .any(|(mailbox, uid)| *mailbox == selected && uids.contains(uid));
+        if unreadable {
+            return Err(Error::Protocol("FETCH response did not decode".into()));
+        }
+        self.with_selected(|mailbox| {
+            mailbox
+                .messages
+                .iter()
+                .filter(|m| uids.contains(&uid_of(m.uid)))
+                .map(|m| (uid_of(m.uid), m.raw.clone()))
+                .collect()
+        })
+    }
+
     fn flag_updates(&self, wanted: impl Fn(&FakeMessage) -> bool) -> Result<Vec<FlagUpdate>> {
         let condstore = self.server.lock().condstore;
         self.with_selected(|mailbox| {
@@ -381,6 +421,40 @@ impl ImapSession for FakeSession {
         .ok_or_else(|| Error::NotFound(format!("UID {}", uid.get())))
     }
 
+    async fn fetch_structures(&mut self, uids: &[Uid]) -> Result<Vec<MessageStructure>> {
+        self.server.injected_failure("fetch_structures")?;
+        Ok(self
+            .raw_messages(uids)?
+            .into_iter()
+            .map(|(uid, raw)| MessageStructure {
+                uid,
+                size: raw.len() as u64,
+                body: MessageParser::new()
+                    .parse(&raw)
+                    .map_or_else(|| text_part(raw.len()), |m| body_part(m.root_part())),
+            })
+            .collect())
+    }
+
+    async fn fetch_sections(
+        &mut self,
+        uids: &[Uid],
+        sections: &[Section],
+    ) -> Result<Vec<(Uid, Vec<Vec<u8>>)>> {
+        self.server.injected_failure("fetch_sections")?;
+        self.server.lock().section_fetches.push(uids.to_vec());
+        self.raw_messages(uids)?
+            .into_iter()
+            .map(|(uid, raw)| {
+                let parts = sections.iter().map(|s| section(&raw, s)).collect::<Option<_>>();
+                Ok((
+                    uid,
+                    parts.ok_or_else(|| Error::Protocol("no such section".into()))?,
+                ))
+            })
+            .collect()
+    }
+
     async fn store_flags(&mut self, uids: &[Uid], mode: StoreMode, flags: &Flags) -> Result<()> {
         self.server.injected_failure("store_flags")?;
         self.with_selected(|mailbox| {
@@ -487,6 +561,55 @@ fn parse_envelope(raw: &[u8]) -> Envelope {
             .map(|v| v.split_whitespace().map(bare_id).collect())
             .unwrap_or_default(),
     }
+}
+
+fn text_part(size: usize) -> BodyPart {
+    BodyPart {
+        content_type: "text/plain".into(),
+        size: size as u64,
+        attachment: false,
+        parts: Vec::new(),
+    }
+}
+
+fn body_part(part: MessagePart) -> BodyPart {
+    let content_type = part.content_type().map_or_else(
+        || "text/plain".to_owned(),
+        |t| format!("{}/{}", t.ctype(), t.subtype().unwrap_or_default()).to_ascii_lowercase(),
+    );
+    let attachment = part.attachment_name().is_some()
+        || part
+            .content_disposition()
+            .is_some_and(|d| d.ctype().eq_ignore_ascii_case("attachment"));
+    let parts: Vec<BodyPart> = part.children().map(body_part).collect();
+    BodyPart {
+        content_type,
+        size: if parts.is_empty() {
+            part.raw_body().len() as u64
+        } else {
+            0
+        },
+        attachment,
+        parts,
+    }
+}
+
+fn section(raw: &[u8], section: &Section) -> Option<Vec<u8>> {
+    let message = MessageParser::new().parse(raw)?;
+    let root = message.root_part();
+    let at = |path: &[u32]| match (root.is_multipart(), path) {
+        (false, [1]) => Some(root),
+        _ => path
+            .iter()
+            .try_fold(root, |part, &n| part.children().nth(n.checked_sub(1)? as usize)),
+    };
+    Some(match section {
+        Section::Full => raw.to_vec(),
+        Section::Header => root.raw_headers().to_vec(),
+        Section::Text => root.raw_body().to_vec(),
+        Section::Part(path) => at(path)?.raw_body().to_vec(),
+        Section::Mime(path) => at(path)?.raw_headers().to_vec(),
+    })
 }
 
 fn bare_id(id: &str) -> String {
