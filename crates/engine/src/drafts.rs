@@ -59,6 +59,7 @@ pub async fn save_draft(
 }
 
 const RETRY_SCAN: usize = 20;
+const HEADER_BYTES: u32 = 8 * 1024;
 
 fn newest_replaced_uid(uid_validity: UidValidity, replaces: &[SavedDraft]) -> Option<Uid> {
     current_versions(uid_validity, replaces)
@@ -67,27 +68,28 @@ fn newest_replaced_uid(uid_validity: UidValidity, replaces: &[SavedDraft]) -> Op
         .max()
 }
 
+/// A save replayed after a dropped connection may have appended already. Finds that copy by
+/// Message-ID among the newest drafts, reading only the first [`HEADER_BYTES`] of each.
 async fn already_saved(
     imap: &mut impl ImapSession,
     message: &[u8],
     newest_replaced_uid: Option<Uid>,
 ) -> Result<Option<Uid>> {
-    if message_id(message).is_none() {
+    let Some(wanted) = message_id(message) else {
         return Ok(None);
-    }
-    let length = u32::try_from(message.len() + 1).unwrap_or(u32::MAX);
+    };
     let uids = imap.list_uids().await?;
     let start = uids.len().saturating_sub(RETRY_SCAN);
     for &uid in &uids[start..] {
         if newest_replaced_uid.is_some_and(|known| uid <= known) {
             continue;
         }
-        let head = match imap.fetch_body_chunk(uid, 0, length).await {
+        let head = match imap.fetch_body_chunk(uid, 0, HEADER_BYTES).await {
             Ok(head) => head,
             Err(Error::NotFound(_)) => continue,
             Err(e) => return Err(e),
         };
-        if head == message {
+        if message_id(&head).as_deref() == Some(wanted.as_str()) {
             return Ok(Some(uid));
         }
     }
@@ -287,14 +289,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_version_reusing_a_message_id_is_still_appended() {
+    async fn a_retry_finds_its_copy_of_a_message_bigger_than_the_header_chunk() {
         let server = server();
         let mut imap = session(&server).await;
-        let v1 = b"Message-ID: <a@example.org>\r\n\r\nv1";
-        let v2 = b"Message-ID: <a@example.org>\r\n\r\nv2 edited";
-        save_draft(&mut imap, v1, &[]).await.unwrap();
-        let second = save_draft(&mut imap, v2, &[]).await.unwrap().saved.unwrap();
-        assert!(drafts(&mut imap).await.contains(&(second.uid.get(), v2.to_vec())));
+        let mut message = b"Message-ID: <a@example.org>\r\n\r\n".to_vec();
+        message.resize(message.len() + 4 * HEADER_BYTES as usize, b'x');
+        let first = save_draft(&mut imap, &message, &[]).await.unwrap().saved.unwrap();
+        let again = save_draft(&mut imap, &message, &[]).await.unwrap().saved.unwrap();
+        assert_eq!(again, first);
     }
 
     #[tokio::test]

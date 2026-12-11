@@ -12,10 +12,10 @@ use common::{key, open};
 use engine::testing::{FakeServer, FakeSession};
 use engine::{
     AccountId, Action, Error, Flags, ImapSession, MailboxId, MailboxRole, MessageId, Messages, Replay,
-    SavedDraft, StoreMode, SyncEvent, Uid, UidRange, UidValidity, fetch_body, replay, save_draft,
-    sync_account, sync_mailbox, watch_inbox,
+    SavedDraft, StoreMode, SyncEvent, Uid, UidRange, UidValidity, cancel_draft, fetch_body, replay,
+    save_draft, sync_account, sync_mailbox, watch_inbox,
 };
-use mail_store::{Key, KeySource, Store, StoredMessage};
+use mail_store::{Store, StoredMessage};
 use tokio::sync::Notify;
 
 const ACCOUNT: AccountId = AccountId(1);
@@ -1466,6 +1466,8 @@ async fn cancelled_draft_saves_are_not_replayed_and_its_versions_are_handed_back
     let versions = store.cancel_draft(ACCOUNT, 1).unwrap();
     assert_eq!(store.next_action(ACCOUNT).unwrap(), None);
     assert_eq!(versions.len(), 1);
+    assert_eq!(store.cancel_draft(ACCOUNT, 1).unwrap(), versions);
+    store.forget_draft(ACCOUNT, 1).unwrap();
     assert_eq!(store.cancel_draft(ACCOUNT, 1).unwrap(), []);
 }
 
@@ -1481,7 +1483,7 @@ async fn a_save_finishing_after_its_draft_was_cancelled_hands_its_versions_back(
     };
     let orphans = store.draft_saved(ACCOUNT, on_its_way, 1, &[saved]).unwrap();
     assert_eq!(orphans, [saved]);
-    assert_eq!(store.cancel_draft(ACCOUNT, 1).unwrap(), []);
+    assert_eq!(store.cancel_draft(ACCOUNT, 1).unwrap(), [saved]);
 }
 
 #[tokio::test]
@@ -1497,26 +1499,50 @@ async fn replaying_a_save_that_already_reached_the_server_leaves_one_copy() {
     assert_eq!(drafts_on_server(&server).await, [raw(1)]);
 }
 
-struct FixedKey;
-
-impl KeySource for FixedKey {
-    fn key(&self) -> mail_store::Result<Key> {
-        Ok(Key::from_bytes([0x11; 32]))
-    }
-}
-
 #[tokio::test]
-async fn opening_the_app_store_detaches_the_saves_of_the_last_run() {
+async fn cancelling_a_draft_deletes_its_versions_from_drafts() {
     let server = server();
-    let fixture = open();
-    let (path, _dir) = (fixture.path.clone(), fixture.dir);
-    let mut store = fixture.store;
+    let mut store = open().store;
     sync(&server, &mut store).await;
     store.queue(ACCOUNT, &draft_save(1)).unwrap();
     replay(&mut session(&server).await, &mut store, ACCOUNT).await;
-    drop(store);
-    let mut store = Store::open_with(&path, &FixedKey).unwrap();
     store.queue(ACCOUNT, &draft_save(2)).unwrap();
+    cancel_draft(&mut session(&server).await, &mut store, ACCOUNT, 1)
+        .await
+        .unwrap();
     replay(&mut session(&server).await, &mut store, ACCOUNT).await;
-    assert_eq!(drafts_on_server(&server).await, [raw(1), raw(2)]);
+    assert_eq!(drafts_on_server(&server).await, Vec::<Vec<u8>>::new());
+}
+
+#[tokio::test]
+async fn cancelling_a_draft_whose_delete_failed_can_be_retried() {
+    let server = server();
+    let mut store = open().store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    server.fail_next("expunge", Error::Network("connection reset".into()));
+    let failed = cancel_draft(&mut session(&server).await, &mut store, ACCOUNT, 1).await;
+    assert!(failed.is_err());
+    cancel_draft(&mut session(&server).await, &mut store, ACCOUNT, 1)
+        .await
+        .unwrap();
+    assert_eq!(drafts_on_server(&server).await, Vec::<Vec<u8>>::new());
+}
+
+#[tokio::test]
+async fn replay_deletes_the_version_a_save_appended_while_its_draft_was_cancelled() {
+    let server = server();
+    let fixture = open();
+    let path = fixture.path.clone();
+    let mut store = fixture.store;
+    sync(&server, &mut store).await;
+    store.queue(ACCOUNT, &draft_save(1)).unwrap();
+    server.after_next("append", move || {
+        let mut app = Store::open(&path, &key()).unwrap();
+        app.cancel_draft(ACCOUNT, 1).unwrap();
+    });
+    let done = replay(&mut session(&server).await, &mut store, ACCOUNT).await;
+    assert_eq!(done.stopped, None);
+    assert_eq!(drafts_on_server(&server).await, Vec::<Vec<u8>>::new());
 }

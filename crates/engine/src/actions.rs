@@ -37,6 +37,8 @@ pub enum Action {
         /// while an earlier one still waits takes its place, and each version replaces the ones
         /// saved before it.
         draft: u64,
+        /// Each version needs its own Message-ID: a replayed save recognises the copy it
+        /// appended before the connection dropped by that header.
         message: Vec<u8>,
         /// Versions saved some other way that this one supersedes, such as the draft being
         /// edited.
@@ -107,9 +109,7 @@ async fn replay_into(
         match (action, saved) {
             (Action::AppendDraft { draft, .. }, Some(saved)) => {
                 let orphans = store.draft_saved(account, id, draft, &saved.versions())?;
-                for orphan in orphans {
-                    delete_draft(imap, orphan).await?;
-                }
+                delete_all(imap, store, account, draft, orphans).await?;
             }
             (Action::Move { to, .. }, _) => {
                 store.dequeue(id)?;
@@ -124,17 +124,32 @@ async fn replay_into(
 }
 
 /// Cancels the saves of `draft` still queued, e.g. once it has been sent, and deletes the
-/// versions of it already in the Drafts mailbox.
+/// versions of it already in the Drafts mailbox. If a delete fails the versions stay recorded:
+/// call it again to retry.
 pub async fn cancel_draft(
     imap: &mut impl ImapSession,
     store: &mut impl LocalStore,
     account: AccountId,
     draft: u64,
 ) -> Result<()> {
-    for version in store.cancel_draft(account, draft)? {
+    let versions = store.cancel_draft(account, draft)?;
+    delete_all(imap, store, account, draft, versions).await
+}
+
+async fn delete_all(
+    imap: &mut impl ImapSession,
+    store: &mut impl LocalStore,
+    account: AccountId,
+    draft: u64,
+    versions: Vec<SavedDraft>,
+) -> Result<()> {
+    if versions.is_empty() {
+        return Ok(());
+    }
+    for version in versions {
         delete_draft(imap, version).await?;
     }
-    Ok(())
+    store.forget_draft(account, draft)
 }
 
 async fn perform(imap: &mut impl ImapSession, action: &Action) -> Result<Option<DraftSave>> {

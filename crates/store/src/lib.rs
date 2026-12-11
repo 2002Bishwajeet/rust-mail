@@ -89,17 +89,12 @@ impl Store {
     /// `<path>.lock` throughout. A key source that creates its key on first use (`KeyringKey`)
     /// is check-then-act: two processes or threads opening a new profile at once would each
     /// create a key, and the database would end up encrypted with the one that was overwritten.
-    ///
-    /// This is the app's way in: it also detaches the draft saves of an earlier run
-    /// ([`Store::detach_drafts`]), so don't use it for a second handle on a running app's store.
     pub fn open_with(path: &Path, keys: &dyn KeySource) -> Result<Store> {
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
         let lock = File::create(&lock_path).map_err(lock_error)?;
         lock.lock().map_err(lock_error)?;
-        let mut store = Store::open(path, &keys.key()?)?;
-        store.detach_drafts()?;
-        Ok(store)
+        Store::open(path, &keys.key()?)
     }
 
     fn migrate(&mut self) -> Result<()> {

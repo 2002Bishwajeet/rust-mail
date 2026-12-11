@@ -60,8 +60,9 @@ impl Store {
         Ok(())
     }
 
-    /// Forgets the draft saves queued for `draft`, e.g. once it has been sent, and returns the
+    /// Drops the draft saves queued for `draft`, e.g. once it has been sent, and returns the
     /// versions of it known to be on the server, which the caller should delete from Drafts.
+    /// They stay recorded until [`Store::forget_draft`], so a delete that fails can be retried.
     pub fn cancel_draft(&mut self, account: AccountId, draft: u64) -> Result<Vec<SavedDraft>> {
         let tx = self.write()?;
         tx.execute(
@@ -69,16 +70,25 @@ impl Store {
             params![account.0, draft],
         )?;
         let versions = draft_versions(&tx, account, draft)?;
+        tx.commit()?;
+        Ok(versions)
+    }
+
+    /// Forgets the versions of `draft`, once they are deleted from Drafts.
+    pub fn forget_draft(&mut self, account: AccountId, draft: u64) -> Result<()> {
+        let tx = self.write()?;
         tx.execute(
             "DELETE FROM draft_versions WHERE account_id = ?1 AND draft = ?2",
             params![account.0, draft],
         )?;
         tx.commit()?;
-        Ok(versions)
+        Ok(())
     }
 
-    /// Detaches the saves of an earlier run from the draft ids handed out afresh. [`Store::open_with`]
-    /// calls it, so it belongs to the one handle of the running app.
+    /// Detaches the saves of an earlier run from the draft ids handed out afresh. The app calls it
+    /// once at start, on its one handle: a second handle calling it would detach the running
+    /// app's own saves. Versions with no save queued stop being tracked and stay in Drafts as
+    /// ordinary drafts.
     pub fn detach_drafts(&mut self) -> Result<()> {
         let tx = self.write()?;
         tx.execute(
@@ -126,7 +136,7 @@ impl Store {
 
     /// Dequeues `id`, a save of `draft` that left `versions` in the Drafts mailbox, and records
     /// them as the versions the next save of `draft` replaces. When the draft was cancelled
-    /// meanwhile, nothing is recorded and `versions` come back for the caller to delete.
+    /// meanwhile, `versions` come back for the caller to delete, then [`Store::forget_draft`].
     pub fn draft_saved(
         &mut self,
         account: AccountId,
@@ -142,16 +152,13 @@ impl Store {
                 params![account.0, draft],
                 |row| row.get::<_, bool>(0),
             )?;
-        if cancelled {
-            return Ok(versions.to_vec());
-        }
         tx.execute(
             "DELETE FROM draft_versions WHERE account_id = ?1 AND draft = ?2",
             params![account.0, draft],
         )?;
         add_draft_versions(&tx, account, draft, versions)?;
         tx.commit()?;
-        Ok(Vec::new())
+        Ok(if cancelled { versions.to_vec() } else { Vec::new() })
     }
 
     /// Drops the copies that queued moves put in `mailbox` ahead of the server, unless a move to

@@ -101,6 +101,10 @@ impl LocalStore for Store {
         Ok(Store::cancel_draft(self, account, draft)?)
     }
 
+    fn forget_draft(&mut self, account: AccountId, draft: u64) -> engine::Result<()> {
+        Ok(Store::forget_draft(self, account, draft)?)
+    }
+
     fn settle_moves(&mut self, mailbox: MailboxId) -> engine::Result<()> {
         Ok(Store::settle_moves(self, mailbox)?)
     }
