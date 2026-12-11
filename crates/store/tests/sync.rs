@@ -994,6 +994,48 @@ async fn watcher_stores_new_inbox_mail_before_the_next_history_batch() {
 }
 
 #[tokio::test]
+async fn watcher_without_condstore_fetches_flags_once_after_the_history() {
+    let server = server();
+    server.without_condstore();
+    deliver(&server, "INBOX", 1..=1000);
+    let mut store = open().store;
+    let mut events = Vec::new();
+    watch_until_idle(&server, &mut store, |event| {
+        if event == progress("INBOX", 200, 1000) {
+            deliver(&server, "INBOX", [1001]);
+        }
+        events.push(event);
+    })
+    .await;
+    assert_eq!(
+        events[..2],
+        [progress("INBOX", 200, 1000), progress("INBOX", 1, 1)]
+    );
+    assert_eq!(
+        server.take_flags_fetched(),
+        [UidRange::new(uid(1), uid(1001)).unwrap()]
+    );
+    assert_eq!(uids(&store, "INBOX"), (1..=1001).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn watcher_without_condstore_applies_an_expunge_during_the_history() {
+    let server = server();
+    server.without_condstore();
+    deliver(&server, "INBOX", 1..=1000);
+    let mut store = open().store;
+    watch_until_idle(&server, &mut store, |event| {
+        if event == progress("INBOX", 200, 1000) {
+            server.expunge("INBOX", uid(1000)).unwrap();
+        }
+    })
+    .await;
+    let range = |first, last| UidRange::new(uid(first), uid(last)).unwrap();
+    assert_eq!(server.take_flags_fetched(), [range(801, 999), range(1, 999)]);
+    assert_eq!(uids(&store, "INBOX"), (1..=999).collect::<Vec<_>>());
+}
+
+#[tokio::test]
 async fn watcher_fetches_history_newest_first_in_batches_inbox_first() {
     let server = server();
     deliver(&server, "Archive", 1..=2);

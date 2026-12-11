@@ -141,7 +141,7 @@ async fn sync_new_mail(
         let id = store.save_mailbox(account, &mailbox)?;
         let name = mailbox.name.clone();
         let mailbox = Mailbox { sync, ..mailbox };
-        let result = update(imap, store, account, id, mailbox, true, on_event).await;
+        let result = update(imap, store, account, id, mailbox, Pass::Plan, on_event).await;
         report_failure(result.map(|left| history.extend(left)), name, on_event)?;
     }
     Ok(history)
@@ -185,7 +185,12 @@ async fn sync_named(
 ) -> Result<()> {
     let (id, mailbox) = stored_mailbox(store, account, name)?
         .ok_or_else(|| Error::NotFound(format!("mailbox {name} is not stored")))?;
-    let Some(left) = update(imap, store, account, id, mailbox, plan, on_event).await? else {
+    let pass = match (plan, history.is_empty()) {
+        (true, _) => Pass::Plan,
+        (false, true) => Pass::Full,
+        (false, false) => Pass::BetweenBatches,
+    };
+    let Some(left) = update(imap, store, account, id, mailbox, pass, on_event).await? else {
         return Ok(());
     };
     history.retain(|h| h.mailbox != left.mailbox);
@@ -264,9 +269,22 @@ async fn backfill(
     Ok(true)
 }
 
+/// What [`update`] does besides storing the new mail of a mailbox.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// Applies the flag changes and deletions, and returns the history left to store.
+    Plan,
+    /// Applies the flag changes and deletions.
+    Full,
+    /// Runs between two batches of history. Without QRESYNC, when mail only arrived since the
+    /// last pass, it fetches that mail alone: listing UIDs and fetching the flags of a large
+    /// mailbox after every batch would make the backfill cost grow with its square.
+    BetweenBatches,
+}
+
 /// Applies the flag changes and deletions in `mailbox` since its last sync and stores the
 /// messages it lacks above its history. The first time sync sees the mailbox under its
-/// UIDVALIDITY, all it holds is history. Returns the mailbox's [`History`] when `plan` is set or
+/// UIDVALIDITY, all it holds is history. Returns the mailbox's [`History`] when `pass` plans or
 /// the mailbox started over, and some of it is not stored.
 async fn update(
     imap: &mut impl ImapSession,
@@ -274,7 +292,7 @@ async fn update(
     account: AccountId,
     id: MailboxId,
     mut mailbox: Mailbox,
-    plan: bool,
+    pass: Pass,
     on_event: &mut impl FnMut(SyncEvent),
 ) -> Result<Option<History>> {
     let cached = mailbox.sync;
@@ -284,7 +302,7 @@ async fn update(
     };
     if state.highest_modseq.is_some() && cached == Some(state) {
         store.settle_moves(id)?;
-        if !plan {
+        if pass != Pass::Plan {
             return Ok(None);
         }
         return history(imap, store, id, mailbox.name, state.uid_validity, None).await;
@@ -302,10 +320,13 @@ async fn update(
         .filter(|_| state.highest_modseq.is_some())
         .and_then(|c| Some((c.uid_next, c.highest_modseq?)));
     let history_below = store.history_below(id)?;
+    let arrived_from = cached
+        .filter(|_| pass == Pass::BetweenBatches && vanished.is_none())
+        .and_then(|c| arrived_alone(c, state));
 
     let mut local = store.known_uids(id)?;
-    let (gone, new, total, listed) = match (since, vanished) {
-        (Some((uid_next, _)), Some(vanished)) => {
+    let (gone, new, total, listed) = match (since, vanished, arrived_from) {
+        (Some((uid_next, _)), Some(vanished), _) => {
             let gone: Vec<Uid> = local
                 .iter()
                 .copied()
@@ -316,6 +337,10 @@ async fn update(
             let new_uids = state.uid_next.get().saturating_sub(uid_next.get()) as usize;
             let new = new_uid_batches(uid_next, state.uid_next);
             (gone, new, unstored.min(new_uids), None)
+        }
+        (_, _, Some(from)) => {
+            let total = state.uid_next.get().saturating_sub(from.get()) as usize;
+            (Vec::new(), new_uid_batches(from, state.uid_next), total, None)
         }
         _ => {
             let server = imap.list_uids().await?;
@@ -332,7 +357,7 @@ async fn update(
 
     let updates = match (since, local.first(), local.last()) {
         (Some((_, modseq)), _, _) => imap.fetch_flags_changed_since(modseq).await?,
-        (None, Some(&first), Some(&last)) => match UidRange::new(first, last) {
+        (None, Some(&first), Some(&last)) if arrived_from.is_none() => match UidRange::new(first, last) {
             Some(range) => imap.fetch_flags(range).await?,
             None => Vec::new(),
         },
@@ -356,7 +381,7 @@ async fn update(
     mailbox.sync = Some(state);
     store.save_mailbox(account, &mailbox)?;
     store.settle_moves(id)?;
-    if !plan && cached.is_some() {
+    if pass != Pass::Plan && cached.is_some() {
         return Ok(None);
     }
     history(imap, store, id, mailbox.name, state.uid_validity, listed).await
@@ -395,6 +420,13 @@ async fn history(
         batches,
         done: 0,
     }))
+}
+
+/// The UIDNEXT of `cached` when mail only arrived since, none expunged: then the message count
+/// grew by as much as UIDNEXT, which only arrivals raise (RFC 3501 §2.3.1.1).
+fn arrived_alone(cached: SyncState, state: SyncState) -> Option<Uid> {
+    let arrived = state.uid_next.get().checked_sub(cached.uid_next.get())?;
+    (state.message_count.checked_sub(cached.message_count) == Some(arrived)).then_some(cached.uid_next)
 }
 
 fn missing_from(sorted: &[Uid], uids: &[Uid]) -> Vec<Uid> {

@@ -29,6 +29,7 @@ struct State {
     failures: Vec<(&'static str, Error)>,
     broken: Vec<(String, Error)>,
     fetched: Vec<UidRange>,
+    flags_fetched: Vec<UidRange>,
     condstore: bool,
     qresync: bool,
     idle: bool,
@@ -63,6 +64,7 @@ impl FakeServer {
                 failures: Vec::new(),
                 broken: Vec::new(),
                 fetched: Vec::new(),
+                flags_fetched: Vec::new(),
                 condstore: true,
                 qresync: true,
                 idle: true,
@@ -111,12 +113,25 @@ impl FakeServer {
         std::mem::take(&mut self.lock().fetched)
     }
 
+    /// The ranges `fetch_flags` was asked for since the last call.
+    pub fn take_flags_fetched(&self) -> Vec<UidRange> {
+        std::mem::take(&mut self.lock().flags_fetched)
+    }
+
     /// Delivers `raw` to `mailbox` as new mail, without a session.
     pub fn deliver(&self, mailbox: &str, raw: &[u8]) -> Result<Uid> {
         Ok(self
             .lock()
             .mailbox_mut(mailbox)?
             .deliver(raw.to_vec(), Flags::default()))
+    }
+
+    /// Expunges `uid` from `mailbox`, without a session.
+    pub fn expunge(&self, mailbox: &str, uid: Uid) -> Result<()> {
+        self.lock()
+            .mailbox_mut(mailbox)?
+            .expunge_where(|m| m.uid == uid.get());
+        Ok(())
     }
 
     /// Renumbers the mailbox as a server does after a rebuild: new UIDVALIDITY, UIDs from 1.
@@ -353,6 +368,7 @@ impl ImapSession for FakeSession {
 
     async fn fetch_flags(&mut self, uids: UidRange) -> Result<Vec<FlagUpdate>> {
         self.server.injected_failure("fetch_flags")?;
+        self.server.lock().flags_fetched.push(uids);
         self.flag_updates(|m| uids.contains(uid_of(m.uid)))
     }
 
