@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant};
 
 use mail_mime::{SanitizedHtml, parse, sanitize_html};
-use mail_render::{Remote, render, to_markdown};
+use mail_render::{Remote, Session, render, to_markdown};
 
 const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../mime/tests/corpus");
 const RUNS: usize = 5;
@@ -27,13 +27,15 @@ fn main() {
         html: "<p>warm-up</p>".to_owned(),
         remote_resources: Vec::new(),
     };
-    render(&tiny, width, scale, Remote::Blocked).expect("renders");
+    render(&tiny, width, scale, Remote::Blocked, &Session::default()).expect("renders");
     let warm_up = started.elapsed();
 
     std::fs::write("/proc/self/clear_refs", "5").expect("reset VmHWM");
     let base = kib("VmRSS");
     let started = Instant::now();
-    let page = render(&html, width, scale, Remote::Blocked).expect("renders");
+    let page = render(&html, width, scale, Remote::Blocked, &Session::default())
+        .expect("renders")
+        .expect("not cancelled");
     let first = started.elapsed();
     let held = kib("VmRSS").saturating_sub(base);
     let peak = kib("VmHWM").saturating_sub(base);
@@ -44,7 +46,7 @@ fn main() {
     let mut warm: Vec<Duration> = (0..RUNS)
         .map(|_| {
             let started = Instant::now();
-            render(&html, width, scale, Remote::Blocked).expect("renders");
+            render(&html, width, scale, Remote::Blocked, &Session::default()).expect("renders");
             started.elapsed()
         })
         .collect();
