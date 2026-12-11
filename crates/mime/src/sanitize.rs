@@ -113,8 +113,6 @@ fn may_nest_too_deep(html: &str) -> bool {
     tokenizer.sink.too_deep.get()
 }
 
-/// Tracks open elements from tokens alone. An end tag pops only the innermost open element of the
-/// same name, never more, so stray or misplaced end tags cannot hide nesting the tree builder keeps.
 #[derive(Default)]
 struct DepthSink {
     open: RefCell<Vec<String>>,
