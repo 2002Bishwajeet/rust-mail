@@ -207,7 +207,10 @@ fn render_page(
             fetches.clone(),
         ))
     });
-    let mut doc = document(&html.html, width_px, scale, net.clone());
+    let mut doc = {
+        let _styles = net.as_deref().map(net::RemoteNet::styles);
+        document(&html.html, width_px, scale, net.clone())
+    };
     if let Some(net) = &net {
         let started = Instant::now();
         while (net.in_flight() > 0 || doc.has_pending_critical_resources())
@@ -215,8 +218,10 @@ fn render_page(
             && !session.cancelled()
         {
             std::thread::sleep(Duration::from_millis(10));
+            let _styles = net.styles();
             doc.resolve_at_time_origin();
         }
+        let _styles = net.styles();
         doc.resolve_at_time_origin();
     }
     if session.cancelled() {
