@@ -116,7 +116,7 @@ impl Outbox {
         }
         let earlier_rejections = self.rejected.len();
         match self.flush(imap, smtp).await {
-            Err(Error::Busy { .. } | Error::TooManyConnections(_)) => return Ok(Delivery::Queued),
+            Err(error) if error.is_busy() => return Ok(Delivery::Queued),
             Err(error) => {
                 self.pending.pop_back();
                 return Err(error);
@@ -202,7 +202,7 @@ async fn attempt(
     }
     match copy_to_sent(imap, &entry.message.message).await {
         Ok(()) => Step::Done,
-        Err(Error::Network(_) | Error::Busy { .. } | Error::TooManyConnections(_)) => {
+        Err(error) if matches!(error, Error::Network(_)) || error.is_busy() => {
             *sent_copies = SentCopies::HeldUntilNextFlush;
             Step::Keep
         }

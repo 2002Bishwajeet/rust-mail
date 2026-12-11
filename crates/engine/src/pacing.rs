@@ -75,7 +75,7 @@ impl Pacing {
     pub fn failed(&mut self, error: &Error, now: Instant) -> Duration {
         let (class, backoff) = match error {
             Error::Auth(_) => (Class::Auth, AUTH),
-            Error::Busy { .. } | Error::TooManyConnections(_) => (Class::Busy, BUSY),
+            _ if error.is_busy() => (Class::Busy, BUSY),
             _ => (Class::Network, NETWORK),
         };
         let failures = self.failures[class as usize];

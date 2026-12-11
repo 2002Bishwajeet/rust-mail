@@ -33,11 +33,12 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn is_busy(&self) -> bool {
+        matches!(self, Self::Busy { .. } | Self::TooManyConnections(_))
+    }
+
     pub(crate) fn ends_session(&self) -> bool {
-        matches!(
-            self,
-            Self::Network(_) | Self::Auth(_) | Self::Busy { .. } | Self::TooManyConnections(_)
-        )
+        matches!(self, Self::Network(_) | Self::Auth(_)) || self.is_busy()
     }
 }
 
