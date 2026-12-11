@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use engine::{Alert, AlertId, AlertKind, InboxChange, MailKey, MailboxId, Notifier};
 use gpui_kit::{App, AppContext as _, Global};
 
+use crate::labels;
+
 /// More notifications than this on screen close the oldest: each one holds a D-Bus connection.
 const MAX_SHOWN: usize = 5;
 const STATE_FILE: &str = "rust-mail/notifications";
@@ -89,9 +91,8 @@ pub fn start(cx: &mut App) {
     show(recovered, cx);
 }
 
-/// Reports what sync changed in an Inbox: new mail notifies, and mail read, moved or deleted
-/// anywhere withdraws its notification. Feed it from [`engine::InboxChanges`] once the app
-/// syncs (#13); until then only `--demo-mail`, in debug builds, calls it.
+/// Reports what sync changed in an Inbox, as [`engine::InboxChanges`] tells it: new mail
+/// notifies, and mail read, moved or deleted anywhere withdraws its notification.
 pub fn mail_changed(change: InboxChange, cx: &mut App) {
     let Some(desktop) = cx.try_global::<Desktop>() else {
         return;
@@ -123,7 +124,10 @@ pub fn set_viewing(mailbox: Option<MailboxId>, cx: &mut App) {
 
 /// The unread count the tray shows.
 pub fn set_unread(count: usize, cx: &mut App) {
-    if cx.has_global::<Desktop>() {
+    if cx
+        .try_global::<Desktop>()
+        .is_some_and(|desktop| desktop.unread != count)
+    {
         cx.global_mut::<Desktop>().unread = count;
         update_tray(cx);
     }
@@ -317,21 +321,12 @@ fn text(alert: &Alert) -> (String, String) {
             encrypted,
             ..
         } => {
-            let sender = from
-                .as_ref()
-                .map(|from| {
-                    from.name
-                        .clone()
-                        .filter(|name| !name.trim().is_empty())
-                        .unwrap_or_else(|| from.email.clone())
-                })
-                .unwrap_or_else(|| "Unknown sender".into());
-            let body = match (encrypted, subject) {
-                (true, _) => "Encrypted message".into(),
-                (false, Some(subject)) if !subject.trim().is_empty() => subject.clone(),
-                (false, _) => "(no subject)".into(),
+            let body = if *encrypted {
+                "Encrypted message".into()
+            } else {
+                labels::subject(subject.as_deref())
             };
-            (sender, body)
+            (labels::sender(from.as_ref()), body)
         }
         AlertKind::Summary { count, .. } => (format!("{count} new messages"), "rust-mail".into()),
     }
@@ -343,17 +338,6 @@ fn target(alert: &Alert) -> Option<MailKey> {
         AlertKind::Message { key, .. } => Some(key),
         AlertKind::Summary { .. } => None,
     }
-}
-
-/// Feeds two messages of the fake Inbox through the notifications after `delay`, so the owner
-/// can check them on a real desktop before sync reaches the app (#13).
-#[cfg(debug_assertions)]
-pub fn demo(delay: std::time::Duration, cx: &mut App) {
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(delay).await;
-        cx.update(|cx| mail_changed(crate::messages::demo_mail(), cx));
-    })
-    .detach();
 }
 
 #[cfg(test)]
@@ -483,6 +467,46 @@ mod tests {
         desktop.notifier.withdraw(&[new_mail(1).key]);
         assert_eq!(desktop.record_shown(alerts[0].id, 7), [7]);
         assert!(desktop.take_on_screen().is_empty());
+    }
+
+    #[gpui_kit::test]
+    async fn the_tray_count_follows_the_unread_inbox_mail_in_the_store(cx: &mut gpui_kit::TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::scratch(directory.path());
+        let mail = cx.update(|cx| {
+            cx.set_global(desktop());
+            let mail = crate::Mail::open(profile, cx).unwrap();
+            crate::keep_mail(mail.clone(), cx);
+            mail
+        });
+        let unread = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| cx.global::<Desktop>().unread);
+        let mut counts = vec![unread(cx)];
+        for _ in 0..2 {
+            mail.update(cx, |mail, cx| {
+                crate::demo::seed(mail.store_mut(), 0).unwrap();
+                mail.reload(cx);
+            });
+            counts.push(unread(cx));
+        }
+        let newsletters = crate::demo::NEWSLETTERS.len();
+        assert_eq!(counts, [0, newsletters, 2 * newsletters]);
+    }
+
+    #[gpui_kit::test]
+    async fn mail_read_elsewhere_withdraws_its_notification(cx: &mut gpui_kit::TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::scratch(directory.path());
+        let (mail, alert) = cx.update(|cx| {
+            cx.set_global(desktop());
+            let mail = crate::Mail::open(profile, cx).unwrap();
+            crate::keep_mail(mail.clone(), cx);
+            let alerts = cx.global_mut::<Desktop>().notifier.arrived(&[new_mail(1)], None);
+            (mail, alerts[0].id)
+        });
+        let gone = InboxChange::Gone(vec![new_mail(1).key]);
+        mail.update(cx, |_, cx| cx.emit(crate::MailEvent::Inbox(gone)));
+        let still_wanted = cx.update(|cx| cx.global_mut::<Desktop>().notifier.shown(alert));
+        assert!(!still_wanted);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 mod agent_log;
 mod contacts;
 mod key;
+mod listing;
 mod local;
 mod messages;
 mod outbox;
@@ -19,6 +20,7 @@ pub use agent_log::AgentCall;
 #[cfg(any(test, feature = "testing"))]
 pub use key::TestKey;
 pub use key::{Key, KeySource, KeyringKey};
+pub use listing::ThreadRow;
 pub use messages::StoredMessage;
 pub use outbox::FailedDraft;
 pub use search::{Found, Order};

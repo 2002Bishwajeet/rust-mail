@@ -273,7 +273,7 @@ pub async fn fetch_source(
 
 async fn select_copy(
     imap: &mut impl ImapSession,
-    store: &impl LocalStore,
+    store: &mut impl LocalStore,
     message: MessageId,
 ) -> Result<Uid> {
     let (mailbox, uid) = store

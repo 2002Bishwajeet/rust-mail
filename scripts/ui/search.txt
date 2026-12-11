@@ -1,25 +1,33 @@
-# Search (#86): "/" focuses the search box and the list narrows as you type. A query no message
-# fully matches falls back to messages with any of its words and says so; Enter opens the first
-# result; Escape clears the search and goes back to the whole Inbox.
+# Search (#86) over a demo account of 200 generated messages (#13): "/" focuses the search box and
+# the list narrows as you type. A query no message fully matches falls back to messages with any
+# of its words and says so; Enter opens the first result; Escape clears the search and goes back
+# to the Inbox; a search that finds nothing offers to clear it.
+seed 200
+wait-idle
 appearance light
 key /
 type from:ada is:unread invoice
+wait-idle
 screenshot search-operators-light.png
 appearance dark
 screenshot search-operators-dark.png
 key escape
 key /
 type invoice shipped
+wait-idle
 screenshot search-any-word-dark.png
 appearance light
 screenshot search-any-word-light.png
 key enter
+wait-idle
 screenshot search-enter-opens-first-light.png
 key /
 key escape
+wait-idle
 screenshot search-cleared-light.png
 key /
 type quarterly zebra
+wait-idle
 screenshot search-nothing-light.png
 appearance dark
 screenshot search-nothing-dark.png

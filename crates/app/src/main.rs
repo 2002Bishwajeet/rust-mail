@@ -1,8 +1,15 @@
-#[cfg(any(debug_assertions, feature = "driver"))]
-use gpui_kit::AppContext as _;
-use gpui_kit::TaskExt as _;
-#[cfg(any(debug_assertions, feature = "driver"))]
+use app::Mail;
+use app::components::EmptyState;
 use gpui_kit::component::Theme;
+use gpui_kit::{AppContext as _, Context, IntoElement, Render, SharedString, TaskExt as _, Window};
+
+struct StartupError(SharedString);
+
+impl Render for StartupError {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        EmptyState::new(self.0.clone())
+    }
+}
 
 fn main() {
     #[cfg(feature = "driver")]
@@ -11,8 +18,13 @@ fn main() {
     }
     #[cfg(any(debug_assertions, feature = "driver"))]
     let gallery = std::env::args().any(|argument| argument == "--gallery");
-    #[cfg(debug_assertions)]
-    let demo_mail = std::env::args().any(|argument| argument == "--demo-mail");
+    #[cfg(feature = "driver")]
+    let (profile, _scratch) = match app::driver::profile() {
+        Ok((profile, scratch)) => (Ok(profile), scratch),
+        Err(error) => (Err(error), None),
+    };
+    #[cfg(not(feature = "driver"))]
+    let profile = app::Profile::user();
 
     gpui_kit::application()
         .with_assets(app::AppAssets)
@@ -34,11 +46,19 @@ fn main() {
                 .detach_and_log_err(cx);
                 return;
             }
-            app::desktop::start(cx);
-            #[cfg(debug_assertions)]
-            if demo_mail {
-                app::desktop::demo(std::time::Duration::from_secs(5), cx);
+            match profile.and_then(|profile| Mail::open(profile, cx)) {
+                Ok(mail) => {
+                    app::desktop::start(cx);
+                    app::keep_mail(mail, cx);
+                    app::open_inbox(None, cx);
+                }
+                Err(error) => {
+                    gpui_kit::open_window(app::window_options(cx), cx, move |window, cx| {
+                        Theme::sync_system_appearance(Some(window), cx);
+                        cx.new(|_| StartupError(format!("rust-mail can't open its mail: {error}").into()))
+                    })
+                    .detach_and_log_err(cx);
+                }
             }
-            app::open_inbox(None, cx);
         });
 }

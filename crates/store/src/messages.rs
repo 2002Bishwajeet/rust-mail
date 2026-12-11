@@ -34,7 +34,7 @@ pub(crate) const MESSAGE_COLUMNS: &str = "m.id, c.mailbox_id, m.thread_id, m.bod
 pub(crate) const FIRST_COPY: &str = "JOIN mailbox_messages c ON c.rowid = \
     (SELECT min(rowid) FROM mailbox_messages WHERE message_id = m.id)";
 
-const MAILBOX_COLUMNS: &str =
+pub(crate) const MAILBOX_COLUMNS: &str =
     "b.id, b.name, b.delimiter, b.role, b.uid_validity, b.uid_next, b.message_count, b.highest_modseq";
 
 impl Store {
@@ -378,6 +378,17 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The messages of `thread` in `mailbox`, oldest first, each with its copy there. Undated
+    /// messages sort first.
+    pub fn thread_messages(&self, mailbox: MailboxId, thread: ThreadId) -> Result<Vec<StoredMessage>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM mailbox_messages c JOIN messages m ON m.id = c.message_id
+             WHERE c.mailbox_id = ?1 AND m.thread_id = ?2 ORDER BY coalesce(m.date, -1), m.id"
+        ))?;
+        let rows = stmt.query_map(params![mailbox.0, thread.0], stored_message)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Deletes the message with every mailbox copy, its body, attachments and search entry.
     pub fn remove_message(&mut self, id: MessageId) -> Result<()> {
         self.conn.execute("DELETE FROM messages WHERE id = ?1", [id.0])?;
@@ -667,7 +678,7 @@ fn index(tx: &Transaction, id: u64, envelope: &Envelope, body: &str) -> Result<(
     Ok(())
 }
 
-fn stored_mailbox(row: &Row) -> rusqlite::Result<(MailboxId, Mailbox)> {
+pub(crate) fn stored_mailbox(row: &Row) -> rusqlite::Result<(MailboxId, Mailbox)> {
     let sync = match (row.get(4)?, row.get(5)?) {
         (Some(validity), Some(next)) => Some(SyncState {
             uid_validity: non_zero(UidValidity::new(validity))?,
@@ -755,7 +766,7 @@ fn encode_addresses(list: &[Address]) -> String {
     records.join(&RECORD.to_string())
 }
 
-fn decode_addresses(text: &str) -> Vec<Address> {
+pub(crate) fn decode_addresses(text: &str) -> Vec<Address> {
     text.split(RECORD)
         .filter_map(|record| record.split_once(FIELD))
         .map(|(name, email)| Address {

@@ -17,7 +17,10 @@ icon_assets!(
         ShieldCheck,
         ShieldAlert,
         ShieldQuestionMark,
-        ImageOff
+        ImageOff,
+        Flag,
+        MailOpen,
+        OctagonAlert
     ]
 );
 

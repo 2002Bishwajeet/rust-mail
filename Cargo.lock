@@ -385,14 +385,25 @@ name = "app"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "dirs 6.0.0",
  "engine",
+ "fixture",
  "gpui-kit",
  "image",
+ "imap",
+ "jiff 1.1.1",
+ "keyring",
+ "keyring-core",
  "ksni",
  "log",
  "mail-mime",
  "mail-render",
+ "mail-store",
  "notify-rust",
+ "rustls",
+ "tempfile",
+ "tokio",
+ "webpki-roots",
  "zbus 6.6.0",
 ]
 
