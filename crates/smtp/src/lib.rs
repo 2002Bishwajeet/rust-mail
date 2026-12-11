@@ -109,27 +109,25 @@ fn envelope(message: &Outgoing) -> Result<Envelope> {
 
 /// RFC 5321 §4.2.1: 4yz replies are transient and 5yz permanent; 530, 534 and 535 refuse the
 /// login (RFC 4954 §6). 421 closes the connection (RFC 5321 §3.8) and 454 is a temporary
-/// login or TLS failure (RFC 4954 §6, RFC 3207 §4), so neither is about the message. With an
-/// X.7 policy code (RFC 3463 §3.8), as in Gmail's `421 4.7.0 Try again later`, the server is
-/// throttling the account rather than failing.
+/// login or TLS failure (RFC 4954 §6, RFC 3207 §4), so neither is about the message. A
+/// transient reply with an X.7 policy code (RFC 3463 §3.8), as in Gmail's
+/// `421 4.7.0 Try again later` or Postfix's `450 4.7.1 Error: too much mail from …`, means the
+/// server is throttling the account rather than failing.
 fn engine_error(error: lettre::transport::smtp::Error) -> Error {
     match error.status().map(u16::from) {
         Some(530 | 534 | 535) => Error::Auth(error.to_string()),
-        Some(421 | 454) => {
+        _ if error.is_permanent() => Error::Rejected(error.to_string()),
+        status if error.is_transient() => {
             let reply = error.to_string();
-            engine::server_busy(&reply).unwrap_or_else(|| {
-                if reply.contains(" 4.7.") {
-                    Error::Busy {
-                        reason: reply,
-                        wait: None,
-                    }
-                } else {
-                    Error::Network(reply)
-                }
+            engine::server_busy(&reply).unwrap_or_else(|| match status {
+                _ if reply.contains(" 4.7.") => Error::Busy {
+                    reason: reply,
+                    wait: None,
+                },
+                Some(421 | 454) => Error::Network(reply),
+                _ => Error::Deferred(reply),
             })
         }
-        _ if error.is_permanent() => Error::Rejected(error.to_string()),
-        _ if error.is_transient() => Error::Deferred(error.to_string()),
         _ if error.is_client() || error.is_response() || error.is_tls() || failed_tls(&error) => {
             Error::Protocol(error.to_string())
         }
@@ -361,6 +359,7 @@ mod tests {
         for reply in [
             "421 4.7.0 Try again later, closing connection.",
             "454 4.7.0 Too many login attempts, please try again later.",
+            "450 4.7.1 Error: too much mail from 192.0.2.7",
         ] {
             let (port, _seen) = scripted(&[("MAIL", reply)]);
             let err = send_to(port, &outgoing(&draft(), &[])).await.unwrap_err();

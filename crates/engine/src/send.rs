@@ -60,8 +60,7 @@ struct Pending {
 enum SentCopies {
     Due,
     ServerSaves,
-    /// The IMAP server couldn't take the last one; leave it alone until the next flush.
-    Held,
+    HeldUntilNextFlush,
 }
 
 enum Step {
@@ -193,13 +192,13 @@ async fn attempt(
     }
     match sent_copies {
         SentCopies::ServerSaves => return Step::Done,
-        SentCopies::Held => return Step::Keep,
+        SentCopies::HeldUntilNextFlush => return Step::Keep,
         SentCopies::Due => {}
     }
     match copy_to_sent(imap, &entry.message.message).await {
         Ok(()) => Step::Done,
         Err(Error::Network(_) | Error::Busy { .. } | Error::TooManyConnections(_)) => {
-            *sent_copies = SentCopies::Held;
+            *sent_copies = SentCopies::HeldUntilNextFlush;
             Step::Keep
         }
         Err(error) => Step::GiveUp(error),

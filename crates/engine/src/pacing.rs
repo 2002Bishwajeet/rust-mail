@@ -210,8 +210,7 @@ mod tests {
         Error::TooManyConnections("NO too many connections".into())
     }
 
-    /// The pause after each of `errors`, each failing once the pause before it is over.
-    fn in_turn(pacing: &mut Pacing, errors: &[Error]) -> Vec<Duration> {
+    fn pauses_failing_in_turn(pacing: &mut Pacing, errors: &[Error]) -> Vec<Duration> {
         let mut now = Instant::now();
         errors
             .iter()
@@ -224,11 +223,10 @@ mod tests {
     }
 
     fn pauses(error: &Error, failures: usize) -> Vec<Duration> {
-        in_turn(&mut Pacing::default(), &vec![error.clone(); failures])
+        pauses_failing_in_turn(&mut Pacing::default(), &vec![error.clone(); failures])
     }
 
-    /// Each pause lies between its base and a `spread` more, as jitter allows.
-    fn within(pauses: &[Duration], bases: &[Duration], spread: f64) -> bool {
+    fn within_jitter(pauses: &[Duration], bases: &[Duration], spread: f64) -> bool {
         pauses.len() == bases.len()
             && pauses
                 .iter()
@@ -240,14 +238,14 @@ mod tests {
     fn network_failures_back_off_from_one_second_to_five_minutes() {
         let bases = [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300].map(|s| s * SECOND);
         let pauses = pauses(&network(), bases.len());
-        assert!(within(&pauses, &bases, 0.25), "{pauses:?}");
+        assert!(within_jitter(&pauses, &bases, 0.25), "{pauses:?}");
     }
 
     #[test]
     fn unexplained_errors_back_off_like_network_failures() {
         let pauses = pauses(&Error::Protocol("unexpected reply".into()), 3);
         assert!(
-            within(&pauses, &[1, 2, 4].map(|s| s * SECOND), 0.25),
+            within_jitter(&pauses, &[1, 2, 4].map(|s| s * SECOND), 0.25),
             "{pauses:?}"
         );
     }
@@ -256,33 +254,33 @@ mod tests {
     fn a_busy_server_is_left_alone_from_one_minute_to_one_hour() {
         let bases = [1, 2, 4, 8, 16, 32, 60, 60].map(|m| m * MINUTE);
         let pauses = pauses(&busy(None), bases.len());
-        assert!(within(&pauses, &bases, 0.25), "{pauses:?}");
+        assert!(within_jitter(&pauses, &bases, 0.25), "{pauses:?}");
     }
 
     #[test]
     fn a_named_wait_is_honoured_with_a_little_jitter() {
         let pauses = pauses(&busy(Some(30 * MINUTE)), 2);
-        assert!(within(&pauses, &[30 * MINUTE; 2], 0.1), "{pauses:?}");
+        assert!(within_jitter(&pauses, &[30 * MINUTE; 2], 0.1), "{pauses:?}");
     }
 
     #[test]
     fn a_named_wait_stops_at_a_day() {
         let pauses = pauses(&busy(Some(1000 * HOUR)), 1);
-        assert!(within(&pauses, &[24 * HOUR], 0.1), "{pauses:?}");
+        assert!(within_jitter(&pauses, &[24 * HOUR], 0.1), "{pauses:?}");
     }
 
     #[test]
     fn a_named_wait_too_short_to_matter_still_backs_off() {
         let bases = [1, 2, 4, 8].map(|s| s * SECOND);
         let pauses = pauses(&busy(Some(Duration::ZERO)), bases.len());
-        assert!(within(&pauses, &bases, 0.1), "{pauses:?}");
+        assert!(within_jitter(&pauses, &bases, 0.1), "{pauses:?}");
     }
 
     #[test]
     fn refused_passwords_back_off_from_five_minutes_to_five_hours() {
         let bases = [5, 10, 20, 40, 80, 160, 300, 300].map(|m| m * MINUTE);
         let pauses = pauses(&auth(), bases.len());
-        assert!(within(&pauses, &bases, 0.25), "{pauses:?}");
+        assert!(within_jitter(&pauses, &bases, 0.25), "{pauses:?}");
     }
 
     #[test]
@@ -295,7 +293,7 @@ mod tests {
     #[test]
     fn too_many_connections_waits_like_a_busy_server() {
         let pauses = pauses(&too_many(), 2);
-        assert!(within(&pauses, &[MINUTE, 2 * MINUTE], 0.25), "{pauses:?}");
+        assert!(within_jitter(&pauses, &[MINUTE, 2 * MINUTE], 0.25), "{pauses:?}");
     }
 
     #[test]
@@ -312,14 +310,14 @@ mod tests {
             pacing.failed(&network(), now);
         }
         let pause = pacing.failed(&busy(None), now);
-        assert!(within(&[pause], &[MINUTE], 0.25), "{pause:?}");
+        assert!(within_jitter(&[pause], &[MINUTE], 0.25), "{pause:?}");
     }
 
     #[test]
     fn a_failure_of_another_kind_does_not_reset_a_backoff() {
-        let pauses = in_turn(&mut Pacing::default(), &[auth(), network(), auth()]);
+        let pauses = pauses_failing_in_turn(&mut Pacing::default(), &[auth(), network(), auth()]);
         assert!(
-            within(&pauses, &[5 * MINUTE, SECOND, 10 * MINUTE], 0.25),
+            within_jitter(&pauses, &[5 * MINUTE, SECOND, 10 * MINUTE], 0.25),
             "{pauses:?}"
         );
     }
@@ -327,9 +325,9 @@ mod tests {
     #[test]
     fn a_busy_server_that_also_drops_connections_still_backs_off() {
         let errors = [busy(None), network(), busy(None), network(), busy(None)];
-        let pauses = in_turn(&mut Pacing::default(), &errors);
+        let pauses = pauses_failing_in_turn(&mut Pacing::default(), &errors);
         let bases = [MINUTE, SECOND, 2 * MINUTE, 2 * SECOND, 4 * MINUTE];
-        assert!(within(&pauses, &bases, 0.25), "{pauses:?}");
+        assert!(within_jitter(&pauses, &bases, 0.25), "{pauses:?}");
     }
 
     #[test]
@@ -341,7 +339,7 @@ mod tests {
         }
         pacing.succeeded();
         let pause = pacing.failed(&network(), now);
-        assert!(within(&[pause], &[SECOND], 0.25), "{pause:?}");
+        assert!(within_jitter(&[pause], &[SECOND], 0.25), "{pause:?}");
     }
 
     #[test]
@@ -391,7 +389,7 @@ mod tests {
         let now = Instant::now();
         let pause = pacing.failed(&busy(Some(MINUTE)), now);
         let after = pacing.failed(&network(), now + pause);
-        assert!(within(&[after], &[SECOND], 0.25), "{after:?}");
+        assert!(within_jitter(&[after], &[SECOND], 0.25), "{after:?}");
     }
 
     #[test]
@@ -450,7 +448,10 @@ mod tests {
         pacing.signed_in();
         let prompt = pacing.needs_password();
         let pause = pacing.failed(&auth(), now);
-        assert!(!prompt && within(&[pause], &[5 * MINUTE], 0.25), "{pause:?}");
+        assert!(
+            !prompt && within_jitter(&[pause], &[5 * MINUTE], 0.25),
+            "{pause:?}"
+        );
     }
 
     #[test]
@@ -460,7 +461,7 @@ mod tests {
         pacing.failed(&auth(), now);
         pacing.signed_in();
         let pause = pacing.failed(&network(), now);
-        assert!(within(&[pause], &[SECOND], 0.25), "{pause:?}");
+        assert!(within_jitter(&[pause], &[SECOND], 0.25), "{pause:?}");
     }
 
     #[test]

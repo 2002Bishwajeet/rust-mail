@@ -649,8 +649,7 @@ async fn message_of_a_refused_move_returns_with_its_body_on_the_next_sync() {
     );
 }
 
-/// Each pause lies between its base and the quarter more that pacing may add.
-fn jittered(pauses: &[Duration], bases: &[Duration]) -> bool {
+fn within_jitter(pauses: &[Duration], bases: &[Duration]) -> bool {
     pauses.len() == bases.len()
         && pauses
             .iter()
@@ -658,8 +657,6 @@ fn jittered(pauses: &[Duration], bases: &[Duration]) -> bool {
             .all(|(pause, base)| pause >= base && *pause <= base.mul_f64(1.25))
 }
 
-/// Runs a watcher whose sign-ins the fake server refuses with `failures` in turn, then with a
-/// wrong password, which stops it. Returns that error and the pauses it made.
 async fn watch_refused(failures: &[Error], pacing: &mut Pacing) -> (Error, Vec<Duration>) {
     let server = server();
     let mut store = open().store;
@@ -685,14 +682,14 @@ async fn watcher_retries_a_lost_network_after_pauses_that_double_up_to_five_minu
     let failures = vec![Error::Network("connection refused".into()); 11];
     let (_, pauses) = watch_refused(&failures, &mut Pacing::default()).await;
     let bases = [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300].map(|s| s * SECOND);
-    assert!(jittered(&pauses, &bases), "{pauses:?}");
+    assert!(within_jitter(&pauses, &bases), "{pauses:?}");
 }
 
 #[tokio::test]
 async fn watcher_leaves_a_busy_server_alone_from_one_minute_to_one_hour() {
     let (_, pauses) = watch_refused(&vec![unavailable(); 8], &mut Pacing::default()).await;
     let bases = [1, 2, 4, 8, 16, 32, 60, 60].map(|m| m * MINUTE);
-    assert!(jittered(&pauses, &bases), "{pauses:?}");
+    assert!(within_jitter(&pauses, &bases), "{pauses:?}");
 }
 
 #[tokio::test]
@@ -723,7 +720,7 @@ fn unavailable() -> Error {
 async fn watcher_turned_away_for_too_many_connections_waits_like_for_a_busy_server() {
     let failures = [too_many_connections(), too_many_connections()];
     let (_, pauses) = watch_refused(&failures, &mut Pacing::default()).await;
-    assert!(jittered(&pauses, &[MINUTE, 2 * MINUTE]), "{pauses:?}");
+    assert!(within_jitter(&pauses, &[MINUTE, 2 * MINUTE]), "{pauses:?}");
 }
 
 #[tokio::test]
@@ -772,7 +769,7 @@ async fn a_sign_in_that_works_starts_refused_passwords_over() {
     watch_inbox(connect, sleep, pending, &mut pacing, &mut store, ACCOUNT, drop).await;
     let left = pacing.wait(Instant::now(), Check::Background);
     assert!(
-        pauses.len() == 2 && jittered(&pauses[1..], &[SECOND]) && left <= Some(5 * MINUTE.mul_f64(1.25)),
+        pauses.len() == 2 && within_jitter(&pauses[1..], &[SECOND]) && left <= Some(5 * MINUTE.mul_f64(1.25)),
         "{pauses:?} {left:?}"
     );
 }
@@ -786,8 +783,6 @@ async fn new_password_is_tried_at_once() {
     assert_eq!(pauses, []);
 }
 
-/// Like [`watch_refused`], but the watcher is woken during the first pause it makes, which
-/// lasts until then. Returns the pauses it made.
 async fn woken_during_the_first_pause(failures: &[Error], pacing: &mut Pacing) -> Vec<Duration> {
     let server = server();
     let mut store = open().store;
@@ -817,7 +812,7 @@ async fn woken_during_the_first_pause(failures: &[Error], pacing: &mut Pacing) -
 async fn woken_watcher_skips_a_network_backoff() {
     let lost = Error::Network("connection refused".into());
     let pauses = woken_during_the_first_pause(&[lost], &mut Pacing::default()).await;
-    assert!(jittered(&pauses, &[SECOND]), "{pauses:?}");
+    assert!(within_jitter(&pauses, &[SECOND]), "{pauses:?}");
 }
 
 #[tokio::test]
@@ -916,7 +911,10 @@ async fn watcher_backoff_grows_until_idle_has_run() {
         on_event,
     )
     .await;
-    assert!(jittered(&pauses, &[SECOND, 2 * SECOND, SECOND]), "{pauses:?}");
+    assert!(
+        within_jitter(&pauses, &[SECOND, 2 * SECOND, SECOND]),
+        "{pauses:?}"
+    );
 }
 
 #[tokio::test]
@@ -954,7 +952,7 @@ async fn watcher_polls_the_inbox_on_a_server_without_idle() {
     assert_eq!(
         (
             &pauses[..2],
-            jittered(&pauses[2..], &[SECOND]),
+            within_jitter(&pauses[2..], &[SECOND]),
             uids(&store, "INBOX")
         ),
         (&[poll, poll][..], true, vec![1, 2])

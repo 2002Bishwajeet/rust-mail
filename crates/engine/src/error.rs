@@ -33,8 +33,6 @@ pub enum Error {
 }
 
 impl Error {
-    /// The connection or the account is unusable for now, so the work under way stops rather
-    /// than counting this as the refusal of one request.
     pub(crate) fn ends_session(&self) -> bool {
         matches!(
             self,

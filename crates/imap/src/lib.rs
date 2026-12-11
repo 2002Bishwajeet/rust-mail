@@ -546,8 +546,7 @@ fn code(err: &ImapClientError) -> Option<String> {
     Some(String::from_utf8_lossy(&code).into_owned())
 }
 
-/// The server's reply with its response code in front, so that the code can be read.
-fn described(err: &ImapClientError) -> String {
+fn with_response_code(err: &ImapClientError) -> String {
     match code(err) {
         Some(code) => format!("[{code}] {err}"),
         None => err.to_string(),
@@ -556,7 +555,7 @@ fn described(err: &ImapClientError) -> String {
 
 /// Only a refusal that doesn't ask us to come back later blames the password (RFC 5530 §3).
 fn sign_in_error(err: ImapClientError) -> Error {
-    let text = described(&err);
+    let text = with_response_code(&err);
     match engine::server_busy(&text) {
         Some(busy) => busy,
         None if refused(&err) => Error::Auth(text),
@@ -582,7 +581,7 @@ fn busy(err: &ImapClientError) -> Option<Error> {
     if !replied || one_command {
         return None;
     }
-    engine::server_busy(&described(err))
+    engine::server_busy(&with_response_code(err))
 }
 
 fn error(err: ImapClientError) -> Error {
