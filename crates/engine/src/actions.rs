@@ -44,13 +44,26 @@ pub enum Action {
     },
 }
 
+impl Action {
+    /// The messages the action changes; `None` for a draft save.
+    pub fn messages(&self) -> Option<&Messages> {
+        match self {
+            Self::Flag { messages, .. } | Self::Move { messages, .. } | Self::Delete { messages } => {
+                Some(messages)
+            }
+            Self::AppendDraft { .. } => None,
+        }
+    }
+}
+
 /// What [`replay`] did besides the actions it made.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Replay {
     /// Actions the server refused, dropped from the queue, each with its error.
     pub refused: Vec<(Action, Error)>,
-    /// The mailboxes moves put messages in. Until synced, they hold those messages without a
-    /// UID, so a body not yet stored can't be fetched.
+    /// The mailboxes moves put messages in. Until synced, e.g. with
+    /// [`sync_mailbox`](crate::sync_mailbox), they hold those messages without a UID, so a body
+    /// not yet stored can't be fetched.
     pub moved_to: Vec<String>,
     /// The error that stopped the replay, leaving the action it hit and the later ones queued.
     pub stopped: Option<Error>,
@@ -58,8 +71,10 @@ pub struct Replay {
 
 /// Makes the actions queued for `account` on the server, oldest first, dequeuing each once
 /// made. Stops at the first `Network` or `Auth` error, or store error. An action the server
-/// refuses is dropped and reported, and its mailbox is fully compared on the next sync, since
-/// the store already shows the action as made.
+/// refuses is dropped and reported. The store already shows the action as made, so its mailbox
+/// needs a full compare: with CONDSTORE any later sync makes one, without it only
+/// [`sync_account`](crate::sync_account) and the next pass of
+/// [`watch_inbox`](crate::watch_inbox) do.
 ///
 /// Two replays of one account at once would both make its oldest action, so only one task may
 /// call this. [`watch_inbox`](crate::watch_inbox) replays whenever it is woken: an app running
@@ -81,10 +96,7 @@ async fn replay_into(
             Ok(saved) => saved,
             Err(error @ (Error::Network(_) | Error::Auth(_))) => return Err(error),
             Err(error) => {
-                if let Action::Flag { messages, .. }
-                | Action::Move { messages, .. }
-                | Action::Delete { messages } = &action
-                {
+                if let Some(messages) = action.messages() {
                     forget_sync_state(store, account, &messages.mailbox)?;
                 }
                 store.dequeue(id)?;

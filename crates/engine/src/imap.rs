@@ -23,6 +23,11 @@ pub trait ImapSession: Send {
 
     fn select(&mut self, mailbox: &str) -> impl Future<Output = Result<SyncState>> + Send;
 
+    /// The state of `mailbox` without selecting it (STATUS, RFC 9051 §6.3.11), with
+    /// HIGHESTMODSEQ when the server has CONDSTORE. A mailbox that can't be selected is
+    /// `NotFound`.
+    fn status(&mut self, mailbox: &str) -> impl Future<Output = Result<SyncState>> + Send;
+
     /// SELECT that also reports the UID ranges expunged since `modseq` under `uid_validity`
     /// (QRESYNC, RFC 7162 §3.2.5). The ranges may span UIDs the caller never had, up to
     /// `1:4294967295`, and a changed UIDVALIDITY reports none. `None` instead of ranges when

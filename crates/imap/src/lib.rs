@@ -39,6 +39,7 @@ use io_imap::types::mailbox::Mailbox as ImapMailbox;
 use io_imap::types::response::{Capability, StatusKind};
 use io_imap::types::search::SearchKey;
 use io_imap::types::sequence::{SeqOrUid, Sequence, SequenceSet};
+use io_imap::types::status::StatusDataItemName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
@@ -209,6 +210,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
             .map_err(|e| select_error(e, mailbox))?
             .data;
         convert::sync_state(&data)
+    }
+
+    async fn status(&mut self, mailbox: &str) -> Result<SyncState> {
+        let mut items = vec![
+            StatusDataItemName::UidValidity,
+            StatusDataItemName::UidNext,
+            StatusDataItemName::Messages,
+        ];
+        if self.condstore() {
+            items.push(StatusDataItemName::HighestModSeq);
+        }
+        let data = self
+            .conn
+            .status(mailbox_arg(mailbox)?, items.into())
+            .await
+            .map_err(|e| select_error(e, mailbox))?
+            .data;
+        convert::status(&data)
     }
 
     /// Needs a prior [`login`](ImapSession::login), which enables QRESYNC when offered.
@@ -616,6 +635,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(vanished, Some(vec![range(1, u32::MAX)]));
+    }
+
+    #[tokio::test]
+    async fn status_reads_the_state_a_select_would_report() {
+        let reply = "* STATUS INBOX (UIDVALIDITY 7 UIDNEXT 31 MESSAGES 30 HIGHESTMODSEQ 53)\r\n\
+                     TAG OK done\r\n";
+        let mut status = scripted(&[reply]).await;
+        let mut select = scripted(&[SELECTED]).await;
+        assert_eq!(
+            status.status("INBOX").await.unwrap(),
+            select.select("INBOX").await.unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn status_of_a_mailbox_the_server_refuses_is_not_found() {
+        let mut session = scripted(&["TAG NO [NONEXISTENT] no such mailbox\r\n"]).await;
+        let result = session.status("Gone").await;
+        assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
     }
 
     #[tokio::test]
