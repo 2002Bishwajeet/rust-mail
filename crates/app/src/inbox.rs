@@ -287,10 +287,14 @@ impl Inbox {
                 let found = store
                     .search(&query, Order::Relevance, SEARCH_RESULTS)
                     .unwrap_or_default();
+                let any_word_ended = self.any_word && !found.any_word;
                 any_word = found.any_word;
                 let mut rows = found.messages.into_iter().map(thread_list::found).collect();
-                if unchanged {
-                    keep_listed(store, &mut rows, self.list.read(cx).delegate().found_rows());
+                if unchanged && !any_word_ended {
+                    let list = self.list.read(cx);
+                    let listed = list.delegate().found_rows();
+                    let down_to_selected = list.selected_index().map_or(0, |index| index.row + 1);
+                    keep_listed(store, &mut rows, &listed[..down_to_selected.min(listed.len())]);
                 }
                 Rows::Found(rows)
             }
@@ -1076,9 +1080,11 @@ fn mailboxes(mail: &Mail) -> Vec<MailboxEntry> {
     entries
 }
 
-/// Puts the messages a search listed but no longer finds back where they were, as they are now,
-/// so acting on one (opening it in an `is:unread` search marks it read) neither swaps the message
-/// on screen for another nor shifts the rows under the user until the search changes.
+/// Puts the `listed` rows, those a search listed down to the selected one, that it no longer
+/// finds back where they were, as they are now, so acting on one (opening it in an `is:unread`
+/// search marks it read) neither swaps the message on screen for another nor shifts the rows
+/// above it until the search changes. Rows below the selection that it no longer finds leave, and
+/// the list keeps to [`SEARCH_RESULTS`], so mail arriving while a search is open doesn't grow it.
 fn keep_listed(store: &Store, rows: &mut Vec<ThreadRow>, listed: &[ThreadRow]) {
     for (index, row) in listed.iter().enumerate() {
         if rows.iter().any(|found| found.message == row.message) {
@@ -1088,6 +1094,7 @@ fn keep_listed(store: &Store, rows: &mut Vec<ThreadRow>, listed: &[ThreadRow]) {
             rows.insert(index.min(rows.len()), thread_list::found(message));
         }
     }
+    rows.truncate(SEARCH_RESULTS);
 }
 
 #[cfg(test)]

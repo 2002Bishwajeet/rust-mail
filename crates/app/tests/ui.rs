@@ -2,8 +2,8 @@ use std::time::{Duration, SystemTime};
 
 use app::{BodyView, Inbox, Mail, MailEvent, Profile, Reader, Remote};
 use engine::{
-    AccountId, Address, Envelope, Flags, MailKey, MailboxId, MailboxRole, MessageId, MessageSummary, Query,
-    Uid,
+    AccountId, Address, Envelope, FlagUpdate, Flags, MailKey, MailboxId, MailboxRole, MessageId,
+    MessageSummary, Query, Uid,
 };
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
@@ -20,6 +20,8 @@ const GENERATED: usize = 20;
 /// then the newsletters.
 const NEWEST_GENERATED: u64 = 1;
 const NEWEST_NEWSLETTER: u64 = GENERATED as u64 + 1;
+/// The most messages a search lists.
+const SEARCH_RESULTS: usize = 200;
 
 struct Opened {
     directory: TempDir,
@@ -455,7 +457,11 @@ fn seed_with(store: &mut Store, messages: Vec<(u32, Envelope)>) -> Vec<MessageId
         .into_iter()
         .find(|(_, mailbox)| mailbox.role == Some(MailboxRole::Inbox))
         .unwrap();
-    let messages: Vec<_> = messages
+    store.add_messages(inbox, &unread(messages)).unwrap()
+}
+
+fn unread(messages: Vec<(u32, Envelope)>) -> Vec<MessageSummary> {
+    messages
         .into_iter()
         .map(|(uid, envelope)| MessageSummary {
             uid: Uid::new(uid).unwrap(),
@@ -463,8 +469,19 @@ fn seed_with(store: &mut Store, messages: Vec<(u32, Envelope)>) -> Vec<MessageId
             envelope,
             modseq: None,
         })
-        .collect();
-    store.add_messages(inbox, &messages).unwrap()
+        .collect()
+}
+
+/// Changes the store as a sync does while the window is open, `change` getting the first
+/// account's Inbox.
+fn sync(cx: &mut TestAppContext, opened: &Opened, change: impl FnOnce(&mut Store, MailboxId)) {
+    let inbox_id = mailbox(cx, &opened.inbox, MailboxRole::Inbox);
+    let profile = Profile::scratch(opened.directory.path());
+    let mut store = Store::open(&profile.database, &profile.key).unwrap();
+    change(&mut store, inbox_id);
+    let mail = cx.update(|cx| opened.inbox.read(cx).mail().clone());
+    mail.update(cx, |_, cx| cx.emit(MailEvent::Changed));
+    settle(cx, opened.window);
 }
 
 fn envelope(subject: &str, date: SystemTime) -> Envelope {
@@ -745,7 +762,7 @@ fn unread_messages(cx: &mut TestAppContext, inbox: &Entity<Inbox>) -> Vec<(Messa
     cx.update(|cx| {
         let store = inbox.read(cx).mail().read(cx).store();
         let found = store
-            .search(&Query::parse("is:unread"), Order::Relevance, 200)
+            .search(&Query::parse("is:unread"), Order::Relevance, SEARCH_RESULTS)
             .unwrap();
         found
             .messages
@@ -803,6 +820,113 @@ async fn stepping_down_an_unread_search_keeps_each_message_read_in_its_place(cx:
             (unread[2].1, Some(2), false),
             unread.len()
         )
+    );
+}
+
+#[gpui_kit::test]
+async fn an_unread_search_left_open_lists_no_more_than_it_finds_as_unread_mail_arrives(
+    cx: &mut TestAppContext,
+) {
+    let opened = &open_inbox(cx).await;
+    press(cx, opened.window, "/");
+    type_text(cx, opened.window, "is:unread");
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    for batch in 0..3 {
+        let arriving = (0..100)
+            .map(|index| {
+                let uid = 1000 + batch * 100 + index;
+                let date = later + Duration::from_secs(uid.into());
+                (uid, envelope(&format!("Arrival {uid}"), date))
+            })
+            .collect();
+        sync(cx, opened, |store, inbox| {
+            store.add_messages(inbox, &unread(arriving)).unwrap();
+        });
+    }
+    assert_eq!(row_count(cx, &opened.inbox), SEARCH_RESULTS);
+}
+
+#[gpui_kit::test]
+async fn a_message_below_the_selection_read_elsewhere_leaves_an_unread_search(cx: &mut TestAppContext) {
+    let now = SystemTime::now();
+    let opened = &open_with(cx, |store| {
+        seed_with(
+            store,
+            vec![
+                (100, envelope("One", now + Duration::from_secs(60))),
+                (101, envelope("Two", now + Duration::from_secs(120))),
+            ],
+        );
+    })
+    .await;
+    let Opened { window, inbox, .. } = opened;
+    press(cx, *window, "/");
+    type_text(cx, *window, "is:unread");
+    let unread = (row_count(cx, inbox), shown_uid(cx, inbox));
+    sync(cx, opened, |store, inbox| {
+        let read = FlagUpdate {
+            uid: Uid::new(100).unwrap(),
+            flags: Flags {
+                seen: true,
+                ..Flags::default()
+            },
+            modseq: None,
+        };
+        store.update_flags(inbox, &[read]).unwrap();
+    });
+    assert_eq!(
+        (row_count(cx, inbox), shown_uid(cx, inbox)),
+        (unread.0 - 1, unread.1)
+    );
+}
+
+#[gpui_kit::test]
+async fn a_search_listing_any_word_lists_only_the_message_with_every_word_once_one_arrives(
+    cx: &mut TestAppContext,
+) {
+    let opened = &open_inbox(cx).await;
+    let Opened { window, inbox, .. } = opened;
+    press(cx, *window, "/");
+    type_text(cx, *window, "dentist shipped");
+    let any_word = (row_count(cx, inbox), any_word_notice_shown(cx, *window));
+    let both = envelope("The dentist shipped your retainer", SystemTime::now());
+    sync(cx, opened, |store, inbox| {
+        store.add_messages(inbox, &unread(vec![(1000, both)])).unwrap();
+    });
+    let every_word = (row_count(cx, inbox), any_word_notice_shown(cx, *window));
+    assert_eq!((any_word, every_word), ((4, true), (1, false)));
+}
+
+#[gpui_kit::test]
+async fn the_only_message_an_unread_search_fully_matches_stays_shown_once_read(cx: &mut TestAppContext) {
+    let now = SystemTime::now();
+    let Opened { window, inbox, .. } = &open_with(cx, |store| {
+        seed_with(
+            store,
+            vec![
+                (100, envelope("Dentist reminder", now + Duration::from_secs(60))),
+                (101, envelope("Parcel shipped", now + Duration::from_secs(120))),
+                (
+                    102,
+                    envelope("Dentist kit shipped", now + Duration::from_secs(180)),
+                ),
+            ],
+        );
+    })
+    .await;
+    press(cx, *window, "/");
+    type_text(cx, *window, "is:unread dentist shipped");
+    let every_word = row_count(cx, inbox);
+    press(cx, *window, "enter");
+    settle(cx, *window);
+    assert_eq!(
+        (
+            every_word,
+            shown_uid(cx, inbox),
+            selected_row(cx, inbox),
+            any_word_notice_shown(cx, *window)
+        ),
+        (1, Some(102), Some(0), true)
     );
 }
 
