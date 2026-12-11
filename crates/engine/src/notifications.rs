@@ -545,7 +545,7 @@ mod tests {
     use crate::testing::FakeServer;
     use std::future::{pending, ready};
 
-    use crate::{Envelope, Error, Flags, ImapSession as _, SyncEvent, sync_account, watch_inbox};
+    use crate::{Envelope, Error, Flags, ImapSession as _, Pacing, SyncEvent, sync_account, watch_inbox};
 
     const ADA: AccountId = AccountId(1);
     const BOB: AccountId = AccountId(2);
@@ -1069,7 +1069,16 @@ mod tests {
         };
         let mut changes = Vec::new();
         let mut inbox = InboxChanges::new(Memory::default(), |c| changes.push(c));
-        watch_inbox(connect, |_| ready(()), pending, &mut inbox, ADA, on_event).await;
+        watch_inbox(
+            connect,
+            |_| ready(()),
+            pending,
+            &mut Pacing::default(),
+            &mut inbox,
+            ADA,
+            on_event,
+        )
+        .await;
         drop(inbox);
         assert_eq!(arrived(&changes), [vec![Uid::new(451).unwrap()]]);
     }

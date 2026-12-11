@@ -3,18 +3,17 @@ use std::convert::Infallible;
 use std::future::poll_fn;
 use std::pin::pin;
 use std::task::Poll;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::{
-    AccountId, Action, Error, FlagUpdate, IdleEvent, ImapSession, Mailbox, MailboxId, MailboxRole, MessageId,
-    MessageSummary, Result, SavedDraft, SyncState, Uid, UidRange, UidValidity, WantedBody, replay,
+    AccountId, Action, Check, Error, FlagUpdate, IdleEvent, ImapSession, Mailbox, MailboxId, MailboxRole,
+    MessageId, MessageSummary, Pacing, Result, SavedDraft, SyncState, Uid, UidRange, UidValidity, WantedBody,
+    replay,
 };
 
 const UIDS_PER_FETCH: usize = 200;
 /// Under the 29 minutes after which RFC 2177 lets a server log out an idle client.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(25 * 60);
-const FIRST_RETRY: Duration = Duration::from_secs(1);
-const LAST_RETRY: Duration = Duration::from_secs(5 * 60);
 const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const INBOX: &str = "INBOX";
 /// Without CONDSTORE, how many of the newest messages a sync compares flags of, unless it
@@ -150,7 +149,7 @@ pub enum SyncEvent {
 /// lists. After the first sync only changes are fetched: with CONDSTORE/QRESYNC (RFC 7162) when
 /// the server has them, else by comparing every UID and flag. A mailbox that can't be selected,
 /// such as a `\Noselect` parent, is skipped; one that fails otherwise is reported as
-/// [`SyncEvent::Failed`]. Only a lost connection or a refused login stops the sync.
+/// [`SyncEvent::Failed`]. Only a lost connection, a refused login or a busy server stops the sync.
 ///
 /// The new mail of every mailbox comes first, then the history, Inbox first. A sync that was
 /// interrupted picks the history up where it stopped.
@@ -212,7 +211,7 @@ pub(crate) fn report_failure(
     on_event: &mut impl FnMut(SyncEvent),
 ) -> Result<()> {
     match result {
-        Err(error @ (Error::Network(_) | Error::Auth(_))) => Err(error),
+        Err(error) if error.ends_session() => Err(error),
         Ok(()) | Err(Error::NotFound(_)) => Ok(()),
         Err(error) => {
             on_event(SyncEvent::Failed { mailbox, error });
@@ -494,13 +493,17 @@ fn new_uid_batches(from: Uid, until: Uid) -> Vec<UidRange> {
 /// refused actions. New Inbox mail so waits for one batch at most. History a failed batch left
 /// is fetched again after the next wait.
 ///
-/// A failed connection is retried after a pause that doubles from 1 s to 5 min, and starts
-/// again from 1 s once a batch of history, IDLE or a poll has run. Returns only when the server
-/// refuses the login: retrying a refused password risks a lockout.
+/// A failed connection is retried after the pause `pacing` sets for the failure, and pauses
+/// start over once a batch of history, IDLE or a poll has run. Returns only when the server
+/// refuses the login, with [`Pacing::needs_password`] on: retrying a refused password risks a
+/// lockout. Called again, it first waits out the pause `pacing` still holds. A wake during a
+/// pause is a manual check ([`Check::Manual`]): it reconnects at once after a network failure,
+/// and otherwise waits out the rest of the pause.
 pub async fn watch_inbox<S, C, Z, W>(
     mut connect: impl FnMut() -> C,
     mut sleep: impl FnMut(Duration) -> Z,
     mut wake: impl FnMut() -> W,
+    pacing: &mut Pacing,
     store: &mut impl LocalStore,
     account: AccountId,
     mut on_event: impl FnMut(SyncEvent),
@@ -511,31 +514,33 @@ where
     Z: Future<Output = ()>,
     W: Future<Output = ()> + Send,
 {
-    let mut retry = None;
+    if let Some(pause) = pacing.wait(Instant::now(), Check::Background) {
+        wait_out(pause, pacing, &mut sleep, &mut wake).await;
+    }
     loop {
         let error = match connect().await {
             Ok(mut imap) => {
+                pacing.signed_in();
                 let Err(error) = watch(
                     &mut imap,
                     &mut sleep,
                     &mut wake,
+                    pacing,
                     store,
                     account,
                     &mut on_event,
-                    &mut retry,
                 )
                 .await;
                 error
             }
             Err(error) => error,
         };
+        let after = pacing.failed(&error, Instant::now());
         if matches!(error, Error::Auth(_)) {
             return error;
         }
-        let after = retry.map_or(FIRST_RETRY, |last: Duration| (last * 2).min(LAST_RETRY));
-        retry = Some(after);
         on_event(SyncEvent::Retrying { after, error });
-        sleep(after).await;
+        wait_out(after, pacing, &mut sleep, &mut wake).await;
     }
 }
 
@@ -543,10 +548,10 @@ async fn watch<Z, W>(
     imap: &mut impl ImapSession,
     sleep: &mut impl FnMut(Duration) -> Z,
     wake: &mut impl FnMut() -> W,
+    pacing: &mut Pacing,
     store: &mut impl LocalStore,
     account: AccountId,
     on_event: &mut impl FnMut(SyncEvent),
-    retry: &mut Option<Duration>,
 ) -> Result<Infallible>
 where
     Z: Future<Output = ()>,
@@ -578,7 +583,8 @@ where
         };
         report_failure(result, INBOX.to_owned(), on_event)?;
         if backfilling {
-            (*retry, inbox_changed) = (None, false);
+            pacing.succeeded();
+            inbox_changed = false;
             continue;
         }
         on_event(SyncEvent::Watching);
@@ -589,8 +595,32 @@ where
                 false
             }
         };
-        *retry = None;
+        pacing.succeeded();
         pass = pass.wrapping_add(1);
+    }
+}
+
+async fn wait_out<Z, W>(
+    pause: Duration,
+    pacing: &Pacing,
+    sleep: &mut impl FnMut(Duration) -> Z,
+    wake: &mut impl FnMut() -> W,
+) where
+    Z: Future<Output = ()>,
+    W: Future<Output = ()>,
+{
+    let slept = async {
+        sleep(pause).await;
+        false
+    };
+    let woken = async {
+        wake().await;
+        true
+    };
+    if first_of(slept, woken).await
+        && let Some(left) = pacing.wait(Instant::now(), Check::Manual)
+    {
+        sleep(left).await;
     }
 }
 
@@ -652,11 +682,11 @@ async fn replay_reporting(
     }
 }
 
-async fn first_of(a: impl Future<Output = ()>, b: impl Future<Output = ()>) {
+async fn first_of<T>(a: impl Future<Output = T>, b: impl Future<Output = T>) -> T {
     let (mut a, mut b) = (pin!(a), pin!(b));
     poll_fn(|cx| match a.as_mut().poll(cx) {
-        Poll::Ready(()) => Poll::Ready(()),
+        Poll::Ready(out) => Poll::Ready(out),
         Poll::Pending => b.as_mut().poll(cx),
     })
-    .await;
+    .await
 }
