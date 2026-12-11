@@ -526,8 +526,16 @@ impl<S: LocalStore, F: FnMut(InboxChange)> LocalStore for InboxChanges<S, F> {
         id: u64,
         draft: u64,
         versions: &[SavedDraft],
-    ) -> Result<()> {
+    ) -> Result<Vec<SavedDraft>> {
         self.store.draft_saved(account, id, draft, versions)
+    }
+
+    fn cancel_draft(&mut self, account: AccountId, draft: u64) -> Result<Vec<SavedDraft>> {
+        self.store.cancel_draft(account, draft)
+    }
+
+    fn forget_draft(&mut self, account: AccountId, draft: u64) -> Result<()> {
+        self.store.forget_draft(account, draft)
     }
 }
 
@@ -893,7 +901,13 @@ mod tests {
         fn dequeue(&mut self, _: u64) -> Result<()> {
             Ok(())
         }
-        fn draft_saved(&mut self, _: AccountId, _: u64, _: u64, _: &[SavedDraft]) -> Result<()> {
+        fn draft_saved(&mut self, _: AccountId, _: u64, _: u64, _: &[SavedDraft]) -> Result<Vec<SavedDraft>> {
+            Ok(Vec::new())
+        }
+        fn cancel_draft(&mut self, _: AccountId, _: u64) -> Result<Vec<SavedDraft>> {
+            Ok(Vec::new())
+        }
+        fn forget_draft(&mut self, _: AccountId, _: u64) -> Result<()> {
             Ok(())
         }
     }

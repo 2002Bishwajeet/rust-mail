@@ -27,7 +27,7 @@ impl Store {
                 mode,
                 flags,
             } => {
-                let mailbox = mailbox_id(&tx, account, &messages.mailbox)?;
+                let mailbox = current_mailbox(&tx, account, messages)?;
                 for &uid in &messages.uids {
                     if let Some(mut stored) = flags_of(&tx, mailbox, uid)?
                         && stored.apply(*mode, flags)
@@ -37,17 +37,21 @@ impl Store {
                 }
             }
             Action::Move { messages, to } => {
-                let from = mailbox_id(&tx, account, &messages.mailbox)?;
+                let from = current_mailbox(&tx, account, messages)?;
                 let to = mailbox_id(&tx, account, to)?;
                 move_copies(&tx, from, to, &messages.uids)?;
             }
             Action::Delete { messages } => {
-                let mailbox = mailbox_id(&tx, account, &messages.mailbox)?;
+                let mailbox = current_mailbox(&tx, account, messages)?;
                 remove_copies(&tx, mailbox, &messages.uids)?;
             }
             Action::AppendDraft { draft, replaces, .. } => {
                 tx.execute(
                     "DELETE FROM outbox WHERE account_id = ?1 AND action = 'draft' AND draft = ?2",
+                    params![account.0, draft],
+                )?;
+                tx.execute(
+                    "DELETE FROM draft_cancelled WHERE account_id = ?1 AND draft = ?2",
                     params![account.0, draft],
                 )?;
                 add_draft_versions(&tx, account, *draft, replaces)?;
@@ -56,6 +60,45 @@ impl Store {
         insert(&tx, account, action)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Drops the draft saves queued for `draft`, e.g. once it has been sent, and returns the
+    /// versions of it known to be on the server, which the caller should delete from Drafts.
+    /// They stay recorded until [`Store::forget_draft`], so a delete that fails can be retried.
+    pub fn cancel_draft(&mut self, account: AccountId, draft: u64) -> Result<Vec<SavedDraft>> {
+        let tx = self.write()?;
+        tx.execute(
+            "DELETE FROM outbox WHERE account_id = ?1 AND action = 'draft' AND draft = ?2",
+            params![account.0, draft],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO draft_cancelled (account_id, draft) VALUES (?1, ?2)",
+            params![account.0, draft],
+        )?;
+        let versions = draft_versions(&tx, account, draft)?;
+        tx.commit()?;
+        Ok(versions)
+    }
+
+    /// Forgets the versions of `draft`, once they are deleted from Drafts.
+    pub fn forget_draft(&mut self, account: AccountId, draft: u64) -> Result<()> {
+        let tx = self.write()?;
+        tx.execute(
+            "DELETE FROM draft_versions WHERE account_id = ?1 AND draft = ?2",
+            params![account.0, draft],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A draft id above every one this store still tracks, never handed out before by this
+    /// handle. Use it for [`Action::AppendDraft`] ids instead of numbering from 1 on each run, so
+    /// a draft never takes over the saves or Drafts copies an earlier run left. Only the app's
+    /// one handle should allocate.
+    pub fn next_draft_id(&mut self) -> u64 {
+        let id = self.next_draft;
+        self.next_draft += 1;
+        id
     }
 
     /// The oldest action queued for `account`, with its queue id. A draft save replaces every
@@ -86,23 +129,29 @@ impl Store {
     }
 
     /// Dequeues `id`, a save of `draft` that left `versions` in the Drafts mailbox, and records
-    /// them as the versions the next save of `draft` replaces.
+    /// them as the versions the next save of `draft` replaces. When the draft was cancelled
+    /// meanwhile, `versions` come back for the caller to delete, then [`Store::forget_draft`].
     pub fn draft_saved(
         &mut self,
         account: AccountId,
         id: u64,
         draft: u64,
         versions: &[SavedDraft],
-    ) -> Result<()> {
+    ) -> Result<Vec<SavedDraft>> {
         let tx = self.write()?;
         tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+        let cancelled = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM draft_cancelled WHERE account_id = ?1 AND draft = ?2)",
+            params![account.0, draft],
+            |row| row.get::<_, bool>(0),
+        )?;
         tx.execute(
             "DELETE FROM draft_versions WHERE account_id = ?1 AND draft = ?2",
             params![account.0, draft],
         )?;
         add_draft_versions(&tx, account, draft, versions)?;
         tx.commit()?;
-        Ok(())
+        Ok(if cancelled { versions.to_vec() } else { Vec::new() })
     }
 
     /// Drops the copies that queued moves put in `mailbox` ahead of the server, unless a move to
@@ -125,6 +174,16 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+pub(crate) fn first_free_draft_id(conn: &Connection) -> Result<u64> {
+    Ok(conn.query_row(
+        "SELECT 1 + MAX(0, COALESCE((SELECT MAX(draft) FROM outbox WHERE action = 'draft'), 0),
+                          COALESCE((SELECT MAX(draft) FROM draft_versions), 0),
+                          COALESCE((SELECT MAX(draft) FROM draft_cancelled), 0))",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn queued_on(conn: &Connection, mailbox: MailboxId) -> Result<Vec<Action>> {
@@ -168,6 +227,23 @@ fn draft_versions(conn: &Connection, account: AccountId, draft: u64) -> Result<V
         })
     })?;
     Ok(versions.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The stored mailbox `messages` name, unless its UIDVALIDITY is no longer the one the UIDs
+/// were taken under.
+fn current_mailbox(tx: &Transaction, account: AccountId, messages: &Messages) -> Result<MailboxId> {
+    let (id, validity): (u64, Option<u32>) = tx
+        .query_row(
+            "SELECT id, uid_validity FROM mailboxes WHERE account_id = ?1 AND name = ?2",
+            params![account.0, messages.mailbox],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| Error::NoSuchMailbox(messages.mailbox.clone()))?;
+    if validity != Some(messages.uid_validity.get()) {
+        return Err(Error::StaleUidValidity(messages.mailbox.clone()));
+    }
+    Ok(MailboxId(id))
 }
 
 fn mailbox_id(tx: &Transaction, account: AccountId, name: &str) -> Result<MailboxId> {

@@ -132,8 +132,8 @@ impl FakeServer {
         std::mem::take(&mut self.lock().section_fetches)
     }
 
-    /// Runs `hook` once, as soon as the next `command` (`"fetch_structures"` or
-    /// `"fetch_sections"`) of any session has answered, as another connection would between two
+    /// Runs `hook` once, as soon as the next `command` (`"fetch_structures"`,
+    /// `"fetch_sections"` or `"append"`) of any session has answered, as another connection would between two
     /// fetches.
     pub fn after_next(&self, command: &'static str, hook: impl FnOnce() + Send + 'static) {
         self.lock().after.push((command, Box::new(hook)));
@@ -556,10 +556,11 @@ impl ImapSession for FakeSession {
 
     async fn append(&mut self, mailbox: &str, message: &[u8], flags: &Flags) -> Result<Option<Uid>> {
         self.server.injected_failure("append")?;
-        let mut state = self.authenticated()?;
-        let uid = state
+        let uid = self
+            .authenticated()?
             .mailbox_mut(mailbox)?
             .deliver(message.to_vec(), flags.clone());
+        self.server.run_hook("append");
         Ok(Some(uid))
     }
 

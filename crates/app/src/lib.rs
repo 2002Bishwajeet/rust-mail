@@ -22,7 +22,7 @@ use gpui_kit::{
 pub use assets::AppAssets;
 pub use inbox::Inbox;
 pub use mail_render::Remote;
-pub use reader::{BodyView, Reader, ToggleRemoteContent, ToggleSimplified};
+pub use reader::{BodyView, Reader, RetryRemoteContent, ToggleRemoteContent, ToggleSimplified};
 
 /// Installs the product theme and binds the app's keys. Call once after `gpui_kit::init`.
 pub fn init(cx: &mut App) {
