@@ -6,7 +6,7 @@ use engine::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::messages::{add_own_message, non_zero, remove_copies, role_name, set_body};
+use crate::messages::{add_own_message, non_zero, remove_copies, role_name, write_body};
 use crate::outbox::{add_draft_versions, draft_versions};
 use crate::{Error, Result, Store};
 
@@ -202,7 +202,7 @@ fn append(tx: &Transaction, mailbox: MailboxId, raw: &[u8], flags: Flags) -> Res
         modseq: None,
     };
     let id = add_own_message(tx, mailbox, &summary)?;
-    set_body(tx, id, raw, &text)?;
+    write_body(tx, id, raw, &text, true)?;
     Ok(uid)
 }
 

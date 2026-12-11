@@ -197,8 +197,8 @@ async fn a_local_delete_never_reaches_the_server_and_is_not_downloaded_again() {
     );
 }
 
-/// Stalwart says `* BYE` to POP3 sessions as it stops, so the lost session ends in a protocol
-/// error rather than a network one; either way it ends without QUIT.
+/// Stalwart says `* BYE` to POP3 sessions as it stops or drops them; the client reads any line
+/// that is not `+OK` or `-ERR` as a network error, so the poll stops there without QUIT.
 #[tokio::test]
 async fn a_connection_lost_mid_download_resumes_without_duplicates_or_loss() {
     if !fresh_fixture() {

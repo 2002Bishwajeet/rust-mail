@@ -4,7 +4,9 @@
 use std::future::pending;
 use std::time::{Duration, Instant};
 
-use engine::{Error, Flags, IdleEvent, ImapSession, MailboxRole, StoreMode, SyncState, Uid, UidRange};
+use engine::{
+    BodyPart, Error, Flags, IdleEvent, ImapSession, MailboxRole, Section, StoreMode, SyncState, Uid, UidRange,
+};
 use fixture::Account;
 use imap::Session;
 
@@ -112,6 +114,25 @@ async fn list_reports_special_use_roles() {
             ("Sent Items".into(), Some(MailboxRole::Sent)),
         ]
     );
+}
+
+#[tokio::test]
+async fn status_reports_what_select_reports() {
+    if !fresh_fixture() {
+        return;
+    }
+    let mut session = login(fixture::ALICE).await;
+    let status = session.status("Archive").await.unwrap();
+    assert_eq!(status, session.select("Archive").await.unwrap());
+}
+
+#[tokio::test]
+async fn status_of_a_missing_mailbox_is_not_found() {
+    if !fresh_fixture() {
+        return;
+    }
+    let result = login(fixture::ALICE).await.status("Nope").await;
+    assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
 }
 
 #[tokio::test]
@@ -239,6 +260,97 @@ async fn body_streams_in_chunks_that_add_up_to_the_message() {
     }
     assert!(chunks > 1);
     assert_eq!(body, corpus("INBOX/22-attachments.eml"));
+}
+
+fn part(content_type: &str, attachment: bool) -> (String, bool) {
+    (content_type.to_owned(), attachment)
+}
+
+#[tokio::test]
+async fn bodystructure_lists_the_parts_and_the_attachments() {
+    if !fresh_fixture() {
+        return;
+    }
+    let (mut session, _) = inbox(fixture::ALICE).await;
+    let structures = session.fetch_structures(&[uid(22)]).await.unwrap();
+    let leaves: Vec<(String, bool)> = structures[0]
+        .body
+        .parts
+        .iter()
+        .map(|p: &BodyPart| (p.content_type.clone(), p.attachment))
+        .collect();
+    assert_eq!(
+        (structures[0].body.content_type.as_str(), leaves),
+        (
+            "multipart/mixed",
+            vec![
+                part("text/plain", false),
+                part("text/plain", true),
+                part("application/pdf", true)
+            ]
+        )
+    );
+}
+
+#[tokio::test]
+async fn bodystructure_size_is_the_message_size() {
+    if !fresh_fixture() {
+        return;
+    }
+    let (mut session, _) = inbox(fixture::ALICE).await;
+    let structures = session.fetch_structures(&[uid(21), uid(22)]).await.unwrap();
+    let sizes: Vec<(u32, u64)> = structures.iter().map(|s| (s.uid.get(), s.size)).collect();
+    let expected = |n: u32, name: &str| (n, corpus(&format!("INBOX/{name}")).len() as u64);
+    assert_eq!(
+        sizes,
+        [
+            expected(21, "21-attachments.eml"),
+            expected(22, "22-attachments.eml")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sections_come_back_in_the_order_asked() {
+    if !fresh_fixture() {
+        return;
+    }
+    let (mut session, _) = inbox(fixture::ALICE).await;
+    let sections = [Section::Part(vec![1]), Section::Mime(vec![1]), Section::Header];
+    let fetched = session.fetch_sections(&[uid(22)], &sections).await.unwrap();
+    let (fetched_uid, parts) = &fetched[0];
+    let parts: Vec<String> = parts
+        .iter()
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    assert_eq!(
+        (
+            *fetched_uid,
+            parts[0].trim(),
+            parts[1].starts_with("Content-Type: text/plain"),
+            parts[2].contains("Subject: Meeting invite and notes"),
+        ),
+        (uid(22), "See attached.", true, true),
+        "{parts:?}"
+    );
+}
+
+#[tokio::test]
+async fn whole_messages_of_a_batch_come_in_one_fetch() {
+    if !fresh_fixture() {
+        return;
+    }
+    let (mut session, _) = inbox(fixture::ALICE).await;
+    let mut fetched = session
+        .fetch_sections(&[uid(1), uid(22)], &[Section::Full])
+        .await
+        .unwrap();
+    fetched.sort_unstable();
+    let expected = [
+        (uid(1), vec![corpus("INBOX/01-plain.eml")]),
+        (uid(22), vec![corpus("INBOX/22-attachments.eml")]),
+    ];
+    assert_eq!(fetched, expected);
 }
 
 #[tokio::test]
