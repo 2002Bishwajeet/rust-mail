@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use engine::{
-    Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MessageSummary, ModSeq, Result, StoreMode,
-    SyncState, Uid, UidRange, UidValidity,
+    Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MessageStructure, MessageSummary, ModSeq,
+    Result, Section, StoreMode, SyncState, Uid, UidRange, UidValidity,
 };
 use io_imap::client::{ImapClientAsync, ImapClientError};
 use io_imap::codec::fragmentizer::Fragmentizer;
@@ -33,12 +33,15 @@ use io_imap::send::ImapFetchPartial;
 use io_imap::types::command::{FetchModifier, SelectParameter};
 use io_imap::types::core::{AString, Atom, TagGenerator, Vec1};
 use io_imap::types::extensions::enable::CapabilityEnable;
-use io_imap::types::fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName, Section};
+use io_imap::types::fetch::{
+    MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName, Section as ImapSection,
+};
 use io_imap::types::flag::StoreType;
 use io_imap::types::mailbox::Mailbox as ImapMailbox;
 use io_imap::types::response::{Capability, StatusKind};
 use io_imap::types::search::SearchKey;
 use io_imap::types::sequence::{SeqOrUid, Sequence, SequenceSet};
+use io_imap::types::status::StatusDataItemName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
@@ -127,7 +130,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         self.conn.fetching = true;
         let out = self.conn.fetch(set, items, opts).await;
         self.conn.fetching = false;
-        let out = out.map_err(error)?;
+        let out = out.map_err(fetch_error)?;
         if !out.skipped.is_empty() || !out.partial.is_empty() {
             return Err(Error::Protocol(undecoded(out.skipped.len(), &out.partial)));
         }
@@ -208,6 +211,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
         convert::sync_state(&data)
     }
 
+    async fn status(&mut self, mailbox: &str) -> Result<SyncState> {
+        let mut items = vec![
+            StatusDataItemName::UidValidity,
+            StatusDataItemName::UidNext,
+            StatusDataItemName::Messages,
+        ];
+        if self.condstore() {
+            items.push(StatusDataItemName::HighestModSeq);
+        }
+        let data = self
+            .conn
+            .status(mailbox_arg(mailbox)?, items.into())
+            .await
+            .map_err(|e| select_error(e, mailbox))?
+            .data;
+        convert::status(&data)
+    }
+
     /// Needs a prior [`login`](ImapSession::login), which enables QRESYNC when offered.
     async fn select_qresync(
         &mut self,
@@ -237,7 +258,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
             MessageDataItemName::Flags,
             MessageDataItemName::Envelope,
             MessageDataItemName::BodyExt {
-                section: Some(Section::HeaderFields(None, Vec1::from(references))),
+                section: Some(ImapSection::HeaderFields(None, Vec1::from(references))),
                 partial: None,
                 peek: true,
             },
@@ -306,6 +327,59 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImapSession for Session<S> {
             .find(|f| f.uid == Some(uid))
             .and_then(|f| f.body.map(<[u8]>::to_vec))
             .ok_or_else(|| Error::NotFound(uid_label(uid)))
+    }
+
+    async fn fetch_structures(&mut self, uids: &[Uid]) -> Result<Vec<MessageStructure>> {
+        let Some(set) = convert::uid_set(uids) else {
+            return Ok(Vec::new());
+        };
+        let items = vec![
+            MessageDataItemName::Uid,
+            MessageDataItemName::Rfc822Size,
+            MessageDataItemName::BodyStructure,
+        ];
+        let fetched = self.fetch(set, items, Vec::new()).await?;
+        Ok(fetched
+            .iter()
+            .filter_map(|items| Fetched::new(items.as_ref()).structure())
+            .filter(|structure| uids.contains(&structure.uid))
+            .collect())
+    }
+
+    async fn fetch_sections(
+        &mut self,
+        uids: &[Uid],
+        sections: &[Section],
+    ) -> Result<Vec<(Uid, Vec<Vec<u8>>)>> {
+        let Some(set) = convert::uid_set(uids) else {
+            return Ok(Vec::new());
+        };
+        let wanted = sections
+            .iter()
+            .map(convert::imap_section)
+            .collect::<Result<Vec<_>>>()?;
+        let items = [MessageDataItemName::Uid]
+            .into_iter()
+            .chain(wanted.iter().map(|section| MessageDataItemName::BodyExt {
+                section: section.clone(),
+                partial: None,
+                peek: true,
+            }))
+            .collect();
+        let fetched = self.fetch(set, items, Vec::new()).await?;
+        let mut messages = Vec::new();
+        for fetched in fetched.iter().map(|items| Fetched::new(items.as_ref())) {
+            let Some(uid) = fetched.uid.filter(|uid| uids.contains(uid)) else {
+                continue;
+            };
+            let parts = wanted
+                .iter()
+                .map(|section| fetched.section(section.as_ref()).map(<[u8]>::to_vec))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| Error::Protocol(format!("FETCH of {} lacks a section", uid_label(uid))))?;
+            messages.push((uid, parts));
+        }
+        Ok(messages)
     }
 
     async fn store_flags(&mut self, uids: &[Uid], mode: StoreMode, flags: &Flags) -> Result<()> {
@@ -584,6 +658,16 @@ fn busy(err: &ImapClientError) -> Option<Error> {
     engine::server_busy(&with_response_code(err))
 }
 
+/// A tagged NO to a FETCH is the server turning it away for now, as Gmail's `[THROTTLED]` does,
+/// not an answer that can't be read (RFC 9051 §6.4.5).
+fn fetch_error(err: ImapClientError) -> Error {
+    let refused = refused(&err);
+    match error(err) {
+        Error::Protocol(text) if refused => Error::Deferred(text),
+        other => other,
+    }
+}
+
 fn error(err: ImapClientError) -> Error {
     if let Some(busy) = busy(&err) {
         return busy;
@@ -655,6 +739,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_reads_the_state_a_select_would_report() {
+        let reply = "* STATUS INBOX (UIDVALIDITY 7 UIDNEXT 31 MESSAGES 30 HIGHESTMODSEQ 53)\r\n\
+                     TAG OK done\r\n";
+        let mut status = scripted(&[reply]).await;
+        let mut select = scripted(&[SELECTED]).await;
+        assert_eq!(
+            status.status("INBOX").await.unwrap(),
+            select.select("INBOX").await.unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn status_of_a_mailbox_the_server_refuses_is_not_found() {
+        let mut session = scripted(&["TAG NO [NONEXISTENT] no such mailbox\r\n"]).await;
+        let result = session.status("Gone").await;
+        assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
+    }
+
+    #[tokio::test]
     async fn fetch_with_an_undecodable_envelope_is_a_protocol_error() {
         let reply = "* 1 FETCH (UID 1 FLAGS () ENVELOPE (\"date\" \"subject\"))\r\n\
                      * 2 FETCH (UID 2 FLAGS () ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL))\r\n\
@@ -677,6 +780,15 @@ mod tests {
         session.select("INBOX").await.unwrap();
         let result = session.fetch_body_chunk(uid(1), 0, 3).await;
         assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn refused_fetch_is_deferred() {
+        let reply = "TAG NO [THROTTLED] try again later\r\n";
+        let mut session = scripted(&[SELECTED, reply]).await;
+        session.select("INBOX").await.unwrap();
+        let result = session.fetch_sections(&[uid(1)], &[Section::Full]).await;
+        assert!(matches!(result, Err(Error::Deferred(_))), "{result:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -872,12 +984,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_over_a_limit_is_refused_not_busy() {
+    async fn fetch_over_a_limit_is_deferred_not_busy() {
         let reply = "TAG NO [LIMIT] response too large\r\n";
         let mut session = scripted(&[SELECTED, reply]).await;
         session.select("INBOX").await.unwrap();
         let result = session.fetch_summaries(range(1, 2)).await;
-        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+        assert!(matches!(result, Err(Error::Deferred(_))), "{result:?}");
     }
 
     #[tokio::test(start_paused = true)]

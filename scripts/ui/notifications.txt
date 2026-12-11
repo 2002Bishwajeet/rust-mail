@@ -1,0 +1,7 @@
+# A click on a new-mail notification (#22) opens its message: the oldest one, UID 1, at the
+# bottom of the 10,000-row list, selected and shown in the reader.
+appearance light
+notification-click 1
+screenshot notification-open-light.png
+appearance dark
+screenshot notification-open-dark.png
