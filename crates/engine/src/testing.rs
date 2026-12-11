@@ -3,18 +3,25 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use mail_parser::{MessageParser, MessagePart};
+
 use crate::{
-    Address, Envelope, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxRole,
-    MessageSummary, ModSeq, Result, StoreMode, SyncState, Uid, UidRange, UidValidity,
+    Address, BodyPart, Envelope, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxRole,
+    MessageStructure, MessageSummary, ModSeq, Result, Section, StoreMode, SyncState, Uid, UidRange,
+    UidValidity,
 };
 
 const DELIMITER: char = '/';
 
-/// Shared mailbox state; every [`FakeSession`] from one server sees the same mail.
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// Shared mailbox state; every [`FakeSession`] from one server sees the same mail. It offers
+/// CONDSTORE, QRESYNC and IDLE until told otherwise.
 ///
 /// Envelopes are parsed from the appended bytes, From/To/Cc/Subject/Message-ID/
-/// In-Reply-To/References only, with `date` left `None`. `idle` never waits: it reports
-/// `Changed` if the selected mailbox changed since the last `select` or `idle`, else `TimedOut`.
+/// In-Reply-To/References only, with `date` left `None`. `idle` never waits, so `wake` goes
+/// unused: it reports `Changed` if the selected mailbox changed since the last `select` or
+/// `idle`, else `TimedOut`. BODYSTRUCTURE and sections come from parsing the appended bytes.
 #[derive(Clone)]
 pub struct FakeServer {
     state: Arc<Mutex<State>>,
@@ -25,6 +32,15 @@ struct State {
     password: String,
     mailboxes: Vec<FakeMailbox>,
     failures: Vec<(&'static str, Error)>,
+    broken: Vec<(String, Error)>,
+    unreadable: Vec<(String, Uid)>,
+    fetched: Vec<UidRange>,
+    section_fetches: Vec<Vec<Uid>>,
+    after: Vec<(&'static str, Hook)>,
+    opened: Vec<String>,
+    condstore: bool,
+    qresync: bool,
+    idle: bool,
 }
 
 struct FakeMailbox {
@@ -34,6 +50,8 @@ struct FakeMailbox {
     uid_next: u32,
     highest_modseq: u64,
     messages: Vec<FakeMessage>,
+    /// UID and mod-sequence of each expunged message, for QRESYNC.
+    expunged: Vec<(u32, u64)>,
 }
 
 struct FakeMessage {
@@ -52,6 +70,15 @@ impl FakeServer {
                 password: password.to_owned(),
                 mailboxes: Vec::new(),
                 failures: Vec::new(),
+                broken: Vec::new(),
+                unreadable: Vec::new(),
+                fetched: Vec::new(),
+                section_fetches: Vec::new(),
+                after: Vec::new(),
+                opened: Vec::new(),
+                condstore: true,
+                qresync: true,
+                idle: true,
             })),
         };
         server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
@@ -66,7 +93,77 @@ impl FakeServer {
             uid_next: 1,
             highest_modseq: 1,
             messages: Vec::new(),
+            expunged: Vec::new(),
         });
+    }
+
+    /// Drops QRESYNC: `select_qresync` reports no vanished UIDs.
+    pub fn without_qresync(&self) {
+        self.lock().qresync = false;
+    }
+
+    /// Drops CONDSTORE and QRESYNC: no mod-sequences, and CHANGEDSINCE fails.
+    pub fn without_condstore(&self) {
+        let mut state = self.lock();
+        state.condstore = false;
+        state.qresync = false;
+    }
+
+    /// Drops IDLE: `can_idle` is false and `idle` fails as a server answering BAD would.
+    pub fn without_idle(&self) {
+        self.lock().idle = false;
+    }
+
+    /// Makes every select of `mailbox` fail with `error`, as for a mailbox the server can't open.
+    pub fn break_mailbox(&self, mailbox: &str, error: Error) {
+        self.lock().broken.push((mailbox.to_owned(), error));
+    }
+
+    /// Makes every `fetch_structures` and `fetch_sections` that includes `uid` of `mailbox`
+    /// fail as an answer that can't be read would; `fetch_body_chunk` still works.
+    pub fn break_message(&self, mailbox: &str, uid: Uid) {
+        self.lock().unreadable.push((mailbox.to_owned(), uid));
+    }
+
+    /// The UIDs of each `fetch_sections` since the last call.
+    pub fn take_section_fetches(&self) -> Vec<Vec<Uid>> {
+        std::mem::take(&mut self.lock().section_fetches)
+    }
+
+    /// Runs `hook` once, as soon as the next `command` (`"fetch_structures"` or
+    /// `"fetch_sections"`) of any session has answered, as another connection would between two
+    /// fetches.
+    pub fn after_next(&self, command: &'static str, hook: impl FnOnce() + Send + 'static) {
+        self.lock().after.push((command, Box::new(hook)));
+    }
+
+    fn run_hook(&self, command: &str) {
+        let hook = {
+            let mut state = self.lock();
+            let at = state.after.iter().position(|(c, _)| *c == command);
+            at.map(|i| state.after.remove(i).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// The ranges `fetch_summaries` was asked for since the last call.
+    pub fn take_fetched(&self) -> Vec<UidRange> {
+        std::mem::take(&mut self.lock().fetched)
+    }
+
+    /// The mailboxes sessions selected since the last call, in order.
+    pub fn take_opened(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().opened)
+    }
+
+    /// Delivers `raw` to `mailbox` as new mail, without a session.
+    pub fn deliver(&self, mailbox: &str, raw: &[u8]) -> Result<Uid> {
+        Ok(self
+            .lock()
+            .mailbox_mut(mailbox)?
+            .deliver(raw.to_vec(), Flags::default()))
     }
 
     /// Renumbers the mailbox as a server does after a rebuild: new UIDVALIDITY, UIDs from 1.
@@ -75,6 +172,7 @@ impl FakeServer {
         let mailbox = state.mailbox_mut(mailbox)?;
         mailbox.uid_validity += 1;
         mailbox.uid_next = 1;
+        mailbox.expunged.clear();
         for message in &mut mailbox.messages {
             message.uid = mailbox.uid_next;
             mailbox.uid_next += 1;
@@ -82,8 +180,8 @@ impl FakeServer {
         Ok(())
     }
 
-    /// Makes the next `command` (`"list_mailboxes"`, `"append"` or `"expunge"`) from any
-    /// session fail with `error`.
+    /// Makes the next call of `command`, an [`ImapSession`] method name such as `"append"`,
+    /// from any session fail with `error`.
     pub fn fail_next(&self, command: &'static str, error: Error) {
         self.lock().failures.push((command, error));
     }
@@ -138,14 +236,25 @@ impl FakeMailbox {
         uid_of(uid)
     }
 
-    fn sync_state(&self) -> SyncState {
+    fn expunge_where(&mut self, gone: impl Fn(&FakeMessage) -> bool) -> Vec<FakeMessage> {
+        let (removed, kept): (Vec<FakeMessage>, Vec<FakeMessage>) =
+            std::mem::take(&mut self.messages).into_iter().partition(gone);
+        self.messages = kept;
+        if !removed.is_empty() {
+            let modseq = self.bump_modseq();
+            self.expunged.extend(removed.iter().map(|m| (m.uid, modseq)));
+        }
+        removed
+    }
+
+    fn sync_state(&self, condstore: bool) -> SyncState {
         SyncState {
             uid_validity: UidValidity::new(self.uid_validity)
                 .unwrap_or_else(|| unreachable!("fake UIDVALIDITY starts at 1")),
             uid_next: uid_of(self.uid_next),
             message_count: u32::try_from(self.messages.len())
                 .unwrap_or_else(|_| unreachable!("fake mailboxes are small")),
-            highest_modseq: Some(modseq_of(self.highest_modseq)),
+            highest_modseq: condstore.then(|| modseq_of(self.highest_modseq)),
         }
     }
 }
@@ -182,6 +291,44 @@ impl FakeSession {
             .ok_or_else(|| Error::Protocol("no mailbox selected".into()))?;
         Ok(f(state.mailbox_mut(name)?))
     }
+
+    /// The raw messages among `uids`, after failing if one of them is unreadable.
+    fn raw_messages(&self, uids: &[Uid]) -> Result<Vec<(Uid, Vec<u8>)>> {
+        let selected = self.selected.clone().unwrap_or_default();
+        let unreadable = self
+            .server
+            .lock()
+            .unreadable
+            .iter()
+            .any(|(mailbox, uid)| *mailbox == selected && uids.contains(uid));
+        if unreadable {
+            return Err(Error::Protocol("FETCH response did not decode".into()));
+        }
+        self.with_selected(|mailbox| {
+            mailbox
+                .messages
+                .iter()
+                .filter(|m| uids.contains(&uid_of(m.uid)))
+                .map(|m| (uid_of(m.uid), m.raw.clone()))
+                .collect()
+        })
+    }
+
+    fn flag_updates(&self, wanted: impl Fn(&FakeMessage) -> bool) -> Result<Vec<FlagUpdate>> {
+        let condstore = self.server.lock().condstore;
+        self.with_selected(|mailbox| {
+            mailbox
+                .messages
+                .iter()
+                .filter(|m| wanted(m))
+                .map(|m| FlagUpdate {
+                    uid: uid_of(m.uid),
+                    flags: m.flags.clone(),
+                    modseq: condstore.then(|| modseq_of(m.modseq)),
+                })
+                .collect()
+        })
+    }
 }
 
 impl ImapSession for FakeSession {
@@ -211,17 +358,61 @@ impl ImapSession for FakeSession {
     }
 
     async fn select(&mut self, mailbox: &str) -> Result<SyncState> {
+        self.server.injected_failure("select")?;
         drop(self.authenticated()?);
         self.selected = None;
         let mut state = self.authenticated()?;
-        let sync = state.mailbox_mut(mailbox)?.sync_state();
+        if let Some((_, error)) = state.broken.iter().find(|(name, _)| name == mailbox) {
+            return Err(error.clone());
+        }
+        let condstore = state.condstore;
+        let selected = state.mailbox_mut(mailbox)?;
+        let (sync, seen_modseq) = (selected.sync_state(condstore), selected.highest_modseq);
+        state.opened.push(mailbox.to_owned());
         drop(state);
         self.selected = Some(mailbox.to_owned());
-        self.seen_modseq = sync.highest_modseq.map_or(0, ModSeq::get);
+        self.seen_modseq = seen_modseq;
         Ok(sync)
     }
 
+    async fn status(&mut self, mailbox: &str) -> Result<SyncState> {
+        self.server.injected_failure("status")?;
+        let mut state = self.authenticated()?;
+        let condstore = state.condstore;
+        Ok(state.mailbox_mut(mailbox)?.sync_state(condstore))
+    }
+
+    async fn select_qresync(
+        &mut self,
+        mailbox: &str,
+        uid_validity: UidValidity,
+        modseq: ModSeq,
+    ) -> Result<(SyncState, Option<Vec<UidRange>>)> {
+        let sync = self.select(mailbox).await?;
+        if !self.server.lock().qresync {
+            return Ok((sync, None));
+        }
+        let vanished = match sync.uid_validity == uid_validity {
+            true => self.with_selected(|mailbox| {
+                mailbox
+                    .expunged
+                    .iter()
+                    .filter(|(_, expunged_at)| *expunged_at > modseq.get())
+                    .filter_map(|&(uid, _)| UidRange::new(uid_of(uid), uid_of(uid)))
+                    .collect()
+            })?,
+            false => Vec::new(),
+        };
+        Ok((sync, Some(vanished)))
+    }
+
     async fn fetch_summaries(&mut self, uids: UidRange) -> Result<Vec<MessageSummary>> {
+        self.server.injected_failure("fetch_summaries")?;
+        let condstore = {
+            let mut state = self.server.lock();
+            state.fetched.push(uids);
+            state.condstore
+        };
         self.with_selected(|mailbox| {
             mailbox
                 .messages
@@ -231,32 +422,32 @@ impl ImapSession for FakeSession {
                     uid: uid_of(m.uid),
                     flags: m.flags.clone(),
                     envelope: parse_envelope(&m.raw),
-                    modseq: Some(modseq_of(m.modseq)),
+                    modseq: condstore.then(|| modseq_of(m.modseq)),
                 })
                 .collect()
         })
+    }
+
+    async fn fetch_flags(&mut self, uids: UidRange) -> Result<Vec<FlagUpdate>> {
+        self.server.injected_failure("fetch_flags")?;
+        self.flag_updates(|m| uids.contains(uid_of(m.uid)))
     }
 
     async fn fetch_flags_changed_since(&mut self, modseq: ModSeq) -> Result<Vec<FlagUpdate>> {
-        self.with_selected(|mailbox| {
-            mailbox
-                .messages
-                .iter()
-                .filter(|m| m.modseq > modseq.get())
-                .map(|m| FlagUpdate {
-                    uid: uid_of(m.uid),
-                    flags: m.flags.clone(),
-                    modseq: modseq_of(m.modseq),
-                })
-                .collect()
-        })
+        self.server.injected_failure("fetch_flags_changed_since")?;
+        if !self.server.lock().condstore {
+            return Err(Error::Protocol("server lacks CONDSTORE".into()));
+        }
+        self.flag_updates(|m| m.modseq > modseq.get())
     }
 
     async fn list_uids(&mut self) -> Result<Vec<Uid>> {
+        self.server.injected_failure("list_uids")?;
         self.with_selected(|mailbox| mailbox.messages.iter().map(|m| uid_of(m.uid)).collect())
     }
 
     async fn fetch_body_chunk(&mut self, uid: Uid, offset: u64, max_len: u32) -> Result<Vec<u8>> {
+        self.server.injected_failure("fetch_body_chunk")?;
         self.with_selected(|mailbox| {
             mailbox.messages.iter().find(|m| m.uid == uid.get()).map(|m| {
                 let start = usize::try_from(offset).map_or(m.raw.len(), |o| o.min(m.raw.len()));
@@ -267,7 +458,49 @@ impl ImapSession for FakeSession {
         .ok_or_else(|| Error::NotFound(format!("UID {}", uid.get())))
     }
 
+    async fn fetch_structures(&mut self, uids: &[Uid]) -> Result<Vec<MessageStructure>> {
+        self.server.injected_failure("fetch_structures")?;
+        let fetched = self.raw_messages(uids).map(|messages| {
+            messages
+                .into_iter()
+                .map(|(uid, raw)| MessageStructure {
+                    uid,
+                    size: raw.len() as u64,
+                    body: MessageParser::new()
+                        .parse(&raw)
+                        .map_or_else(|| text_part(raw.len()), |m| body_part(m.root_part())),
+                })
+                .collect()
+        });
+        self.server.run_hook("fetch_structures");
+        fetched
+    }
+
+    async fn fetch_sections(
+        &mut self,
+        uids: &[Uid],
+        sections: &[Section],
+    ) -> Result<Vec<(Uid, Vec<Vec<u8>>)>> {
+        self.server.injected_failure("fetch_sections")?;
+        self.server.lock().section_fetches.push(uids.to_vec());
+        let fetched = self.raw_messages(uids).and_then(|messages| {
+            messages
+                .into_iter()
+                .map(|(uid, raw)| {
+                    let parts = sections.iter().map(|s| section(&raw, s)).collect::<Option<_>>();
+                    Ok((
+                        uid,
+                        parts.ok_or_else(|| Error::Protocol("no such section".into()))?,
+                    ))
+                })
+                .collect()
+        });
+        self.server.run_hook("fetch_sections");
+        fetched
+    }
+
     async fn store_flags(&mut self, uids: &[Uid], mode: StoreMode, flags: &Flags) -> Result<()> {
+        self.server.injected_failure("store_flags")?;
         self.with_selected(|mailbox| {
             let mut modseq = mailbox.highest_modseq;
             for message in &mut mailbox.messages {
@@ -281,20 +514,16 @@ impl ImapSession for FakeSession {
     }
 
     async fn move_messages(&mut self, uids: &[Uid], to: &str) -> Result<()> {
+        self.server.injected_failure("move_messages")?;
         let source = self
             .selected
             .clone()
             .ok_or_else(|| Error::Protocol("no mailbox selected".into()))?;
         let mut state = self.authenticated()?;
         state.mailbox_mut(to)?;
-        let from = state.mailbox_mut(&source)?;
-        let (moved, kept): (Vec<FakeMessage>, Vec<FakeMessage>) = std::mem::take(&mut from.messages)
-            .into_iter()
-            .partition(|m| uids.contains(&uid_of(m.uid)));
-        from.messages = kept;
-        if !moved.is_empty() {
-            from.bump_modseq();
-        }
+        let moved = state
+            .mailbox_mut(&source)?
+            .expunge_where(|m| uids.contains(&uid_of(m.uid)));
         let dest = state.mailbox_mut(to)?;
         for message in moved {
             dest.deliver(message.raw, message.flags);
@@ -305,13 +534,7 @@ impl ImapSession for FakeSession {
     async fn expunge(&mut self, uids: &[Uid]) -> Result<()> {
         self.server.injected_failure("expunge")?;
         self.with_selected(|mailbox| {
-            let before = mailbox.messages.len();
-            mailbox
-                .messages
-                .retain(|m| !(m.flags.deleted && uids.contains(&uid_of(m.uid))));
-            if mailbox.messages.len() != before {
-                mailbox.bump_modseq();
-            }
+            mailbox.expunge_where(|m| m.flags.deleted && uids.contains(&uid_of(m.uid)));
         })
     }
 
@@ -324,7 +547,19 @@ impl ImapSession for FakeSession {
         Ok(Some(uid))
     }
 
-    async fn idle(&mut self, _timeout: Duration) -> Result<IdleEvent> {
+    fn can_idle(&self) -> bool {
+        self.server.lock().idle
+    }
+
+    async fn idle(
+        &mut self,
+        _timeout: Duration,
+        _wake: impl Future<Output = ()> + Send,
+    ) -> Result<IdleEvent> {
+        self.server.injected_failure("idle")?;
+        if !self.can_idle() {
+            return Err(Error::Protocol("IDLE: unknown command".into()));
+        }
         let current = self.with_selected(|mailbox| mailbox.highest_modseq)?;
         let changed = current != self.seen_modseq;
         self.seen_modseq = current;
@@ -372,6 +607,55 @@ fn parse_envelope(raw: &[u8]) -> Envelope {
     }
 }
 
+fn text_part(size: usize) -> BodyPart {
+    BodyPart {
+        content_type: "text/plain".into(),
+        size: size as u64,
+        attachment: false,
+        parts: Vec::new(),
+    }
+}
+
+fn body_part(part: MessagePart) -> BodyPart {
+    let content_type = part.content_type().map_or_else(
+        || "text/plain".to_owned(),
+        |t| format!("{}/{}", t.ctype(), t.subtype().unwrap_or_default()).to_ascii_lowercase(),
+    );
+    let attachment = part.attachment_name().is_some()
+        || part
+            .content_disposition()
+            .is_some_and(|d| d.ctype().eq_ignore_ascii_case("attachment"));
+    let parts: Vec<BodyPart> = part.children().map(body_part).collect();
+    BodyPart {
+        content_type,
+        size: if parts.is_empty() {
+            part.raw_body().len() as u64
+        } else {
+            0
+        },
+        attachment,
+        parts,
+    }
+}
+
+fn section(raw: &[u8], section: &Section) -> Option<Vec<u8>> {
+    let message = MessageParser::new().parse(raw)?;
+    let root = message.root_part();
+    let at = |path: &[u32]| match (root.is_multipart(), path) {
+        (false, [1]) => Some(root),
+        _ => path
+            .iter()
+            .try_fold(root, |part, &n| part.children().nth(n.checked_sub(1)? as usize)),
+    };
+    Some(match section {
+        Section::Full => raw.to_vec(),
+        Section::Header => root.raw_headers().to_vec(),
+        Section::Text => root.raw_body().to_vec(),
+        Section::Part(path) => at(path)?.raw_body().to_vec(),
+        Section::Mime(path) => at(path)?.raw_headers().to_vec(),
+    })
+}
+
 fn bare_id(id: &str) -> String {
     id.trim().trim_start_matches('<').trim_end_matches('>').to_owned()
 }
@@ -402,6 +686,8 @@ fn parse_addresses(value: Option<String>) -> Vec<Address> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::pending;
+
     use super::*;
 
     const RAW: &[u8] = b"From: \"Ada Lovelace\" <ada@example.org>\r\n\
@@ -696,7 +982,7 @@ Hello.\r\n";
     #[tokio::test]
     async fn idle_times_out_when_nothing_changed() {
         let (_server, mut session, _) = inbox_with_one_message().await;
-        let event = session.idle(Duration::from_secs(1)).await.unwrap();
+        let event = session.idle(Duration::from_secs(1), pending()).await.unwrap();
         assert_eq!(event, IdleEvent::TimedOut);
     }
 
@@ -705,7 +991,7 @@ Hello.\r\n";
         let (server, mut idler, _) = inbox_with_one_message().await;
         let mut other = logged_in(&server).await;
         other.append("INBOX", RAW, &Flags::default()).await.unwrap();
-        let event = idler.idle(Duration::from_secs(1)).await.unwrap();
+        let event = idler.idle(Duration::from_secs(1), pending()).await.unwrap();
         assert_eq!(event, IdleEvent::Changed);
     }
 
@@ -723,6 +1009,14 @@ Hello.\r\n";
             .unwrap();
         session.expunge(&[uid(1)]).await.unwrap();
         assert_eq!(session.list_uids().await.unwrap(), [uid(2)]);
+    }
+
+    #[tokio::test]
+    async fn status_matches_select_without_opening_the_mailbox() {
+        let (server, mut session, selected) = inbox_with_one_message().await;
+        server.take_opened();
+        let status = session.status("INBOX").await.unwrap();
+        assert_eq!((status, server.take_opened()), (selected, vec![]));
     }
 
     #[tokio::test]

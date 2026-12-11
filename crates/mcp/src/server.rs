@@ -3,15 +3,16 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use engine::{Account, AccountId, Address, ImapSession, MessageId, save_draft};
+use engine::{Account, AccountId, Address, ImapSession, MailboxId, MessageId, save_draft};
 use mail_mime::{Draft, ParsedMessage, Pgp, build_message, display_address, parse, references};
 use mail_pgp::SecretKeyStore;
-use mail_store::{MailboxId, Store, StoredMessage};
+use mail_store::{Store, StoredMessage};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, Implementation, JsonObject, ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, ContentBlock, Implementation, JsonObject, ServerCapabilities,
+    ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
@@ -24,7 +25,6 @@ use crate::fence::{FENCE, fenced};
 
 const SEARCH_DEFAULT: usize = 20;
 const SEARCH_MAX: usize = 50;
-/// A message body's text, in characters, before it is cut off.
 const BODY_MAX_CHARS: usize = 100_000;
 const THREAD_BODY_MAX_CHARS: usize = 20_000;
 const THREAD_MAX_MESSAGES: usize = 30;
@@ -32,15 +32,19 @@ const RECIPIENTS_MAX: usize = 50;
 /// RFC 5322 §2.1.1 line length limit.
 const SUBJECT_MAX_CHARS: usize = 998;
 const DRAFT_BODY_MAX_CHARS: usize = 500_000;
-/// IMAP sessions the server opens at once; servers limit connections per user.
 const IMAP_SESSIONS: usize = 2;
 const IMAP_WAIT: Duration = Duration::from_secs(30);
-/// Longest text, in characters, and longest list the activity log keeps of a call.
+const IMAP_WORK: Duration = Duration::from_secs(60);
 const LOG_TEXT_MAX_CHARS: usize = 256;
 const LOG_LIST_MAX: usize = RECIPIENTS_MAX;
 
 const ENCRYPTED_PLACEHOLDER: &str = "[This message is encrypted with OpenPGP. Agents may not read \
     encrypted mail of this account; the user can allow it in the app.]";
+const IMAP_TIMED_OUT: &str = "The mail server took too long to answer. The draft may not have been saved: \
+    check the account's Drafts mailbox before trying again.";
+const LOG_FAILED: &str = "The agent activity log could not be written.";
+const LOG_FAILED_AFTER_SUCCESS: &str = "The agent activity log could not be written. The call itself \
+    completed; do not repeat it.";
 const UNDECRYPTABLE: &str = "[This message is encrypted with OpenPGP and could not be decrypted.]";
 
 /// Opens a logged-in IMAP session for an account, e.g. with its password from the OS keyring.
@@ -67,7 +71,6 @@ struct Decryption {
     keys: Box<dyn SecretKeyStore + Send + Sync>,
 }
 
-/// What a tool hands the agent: text on success, a message the agent can act on on failure.
 type Reply = Result<String, String>;
 
 const STORE_FAILED: &str = "The local mail store could not be read.";
@@ -173,8 +176,6 @@ impl<C: Connect> MailServer<C> {
         })))
     }
 
-    /// A message's headers and plain-text body. HTML is converted to text, attachments are listed
-    /// by name, type and size, and an encrypted body is decrypted only where allowed.
     fn message(
         &self,
         store: &Store,
@@ -182,7 +183,7 @@ impl<C: Connect> MailServer<C> {
         places: &Places,
         max_chars: usize,
     ) -> Result<Value, String> {
-        let envelope = &message.summary.envelope;
+        let envelope = &message.envelope;
         let raw = store.body(message.id).map_err(store_failed)?;
         let parsed = raw.as_deref().map(parse).unwrap_or_default();
         let encrypted = matches!(parsed.pgp, Some(Pgp::MimeEncrypted | Pgp::InlineEncrypted));
@@ -211,7 +212,7 @@ impl<C: Connect> MailServer<C> {
             "to": addresses(&envelope.to),
             "cc": addresses(&envelope.cc),
             "subject": envelope.subject,
-            "unread": !message.summary.flags.seen,
+            "unread": !message.flags.seen,
             "encrypted": encrypted,
             "body_downloaded": message.body_fetched,
             "body": body,
@@ -273,7 +274,7 @@ impl<C: Connect> MailServer<C> {
         }
         .ok_or("There is no such account. list_mailboxes shows them.")?;
         let identity = match &parent {
-            Some(parent) => account.identities.for_reply(&parent.summary.envelope),
+            Some(parent) => account.identities.for_reply(&parent.envelope),
             None => account.identities.default_identity(),
         };
         let mut draft = Draft::new(&identity);
@@ -286,7 +287,7 @@ impl<C: Connect> MailServer<C> {
             .collect();
         draft.subject = args.subject.clone();
         draft.text = args.body.clone();
-        if let Some(parent) = parent.map(|p| p.summary.envelope) {
+        if let Some(parent) = parent.map(|p| p.envelope) {
             draft.references = references(&parent).iter().map(|id| bare(id)).collect();
             draft.in_reply_to = parent.message_id.as_deref().map(bare);
         }
@@ -300,8 +301,13 @@ impl<C: Connect> MailServer<C> {
             .ok()
             .and_then(Result::ok)
             .ok_or("Mail is already running as many requests as it can. Wait for them, then try again.")?;
-        let mut session = self.connect.connect(&account).await.map_err(imap_failed)?;
-        let saved = save_draft(&mut session, &raw, &[]).await.map_err(imap_failed)?;
+        let saved = tokio::time::timeout(IMAP_WORK, async {
+            let mut session = self.connect.connect(&account).await?;
+            save_draft(&mut session, &raw, &[]).await
+        })
+        .await
+        .map_err(|_| IMAP_TIMED_OUT.to_string())?
+        .map_err(imap_failed)?;
         Ok(serde_json::to_string_pretty(&json!({
             "saved": true,
             "sent": false,
@@ -369,8 +375,6 @@ impl<C: Connect> ServerHandler for MailServer<C> {
             .with_instructions(instructions())
     }
 
-    /// Every call, including one with bad arguments or to a tool that doesn't exist, goes into
-    /// the agent activity log.
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -383,10 +387,20 @@ impl<C: Connect> ServerHandler for MailServer<C> {
             .call(ToolCallContext::new(self, request, context))
             .await;
         let (outcome, _) = cut(outcome(&response), LOG_TEXT_MAX_CHARS);
-        self.store()
-            .log_agent_call(&tool, &arguments, &outcome)
-            .map_err(|_| ErrorData::internal_error("the agent activity log could not be written", None))?;
-        response
+        let logged = self.store().log_agent_call(&tool, &arguments, &outcome);
+        match (logged, response) {
+            (Err(_), Ok(CallToolResponse::Complete(mut result))) => {
+                let note = if result.is_error == Some(true) {
+                    LOG_FAILED
+                } else {
+                    LOG_FAILED_AFTER_SUCCESS
+                };
+                result.content.push(ContentBlock::text(note));
+                Ok(CallToolResponse::Complete(result))
+            }
+            (Err(_), Err(_)) => Err(ErrorData::internal_error(LOG_FAILED, None)),
+            (_, response) => response,
+        }
     }
 }
 
@@ -411,7 +425,6 @@ fn instructions() -> String {
     )
 }
 
-/// Each stored mailbox's account and name.
 type Places = HashMap<MailboxId, (AccountId, String)>;
 
 fn places(store: &Store) -> mail_store::Result<Places> {
@@ -463,7 +476,7 @@ fn list_mailboxes(store: &Store) -> mail_store::Result<String> {
 }
 
 fn summary(message: &StoredMessage, places: &Places) -> Value {
-    let envelope = &message.summary.envelope;
+    let envelope = &message.envelope;
     json!({
         "id": message.id.0,
         "thread": message.thread.0,
@@ -471,7 +484,7 @@ fn summary(message: &StoredMessage, places: &Places) -> Value {
         "date": date(envelope.date),
         "from": addresses(&envelope.from),
         "subject": envelope.subject,
-        "unread": !message.summary.flags.seen,
+        "unread": !message.flags.seen,
     })
 }
 
@@ -483,7 +496,6 @@ fn date(date: Option<SystemTime>) -> Option<String> {
     jiff::Timestamp::try_from(date?).ok().map(|t| t.to_string())
 }
 
-/// A call's arguments as the activity log keeps them: bounded, and a draft's body only by length.
 fn logged_arguments(tool: &str, arguments: Option<JsonObject>) -> String {
     let mut arguments = arguments.unwrap_or_default();
     if tool == "create_draft"
@@ -495,7 +507,6 @@ fn logged_arguments(tool: &str, arguments: Option<JsonObject>) -> String {
     bounded(Value::Object(arguments)).to_string()
 }
 
-/// "ok", or what went wrong as the agent was told it.
 fn outcome(response: &Result<CallToolResponse, ErrorData>) -> String {
     match response {
         Ok(CallToolResponse::Complete(result)) if result.is_error == Some(true) => result
@@ -509,7 +520,6 @@ fn outcome(response: &Result<CallToolResponse, ErrorData>) -> String {
     }
 }
 
-/// `value` with every text cut to `LOG_TEXT_MAX_CHARS` and every list to `LOG_LIST_MAX`.
 fn bounded(value: Value) -> Value {
     match value {
         Value::String(text) => Value::String(cut(text, LOG_TEXT_MAX_CHARS).0),
@@ -526,7 +536,6 @@ fn cut(text: String, max_chars: usize) -> (String, bool) {
     }
 }
 
-/// `id` without the `<>` the IMAP crate keeps, as `Envelope` and the MIME builder expect.
 fn bare(id: &str) -> String {
     id.trim_start_matches('<').trim_end_matches('>').to_owned()
 }

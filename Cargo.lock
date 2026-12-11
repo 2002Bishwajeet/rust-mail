@@ -384,10 +384,16 @@ dependencies = [
 name = "app"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "engine",
  "gpui-kit",
  "image",
+ "ksni",
+ "log",
  "mail-mime",
  "mail-render",
+ "notify-rust",
+ "zbus 6.6.0",
 ]
 
 [[package]]
@@ -2519,6 +2525,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 name = "engine"
 version = "0.1.0"
 dependencies = [
+ "mail-parser",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -5367,6 +5374,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ksni"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bcc1cb43797140f74b711f1c4a49f48a7a7429f211c5fb78264e7bcd1e99caf"
+dependencies = [
+ "arc-swap",
+ "async-executor",
+ "async-io",
+ "async-lock",
+ "crossbeam-queue",
+ "futures-channel",
+ "futures-lite",
+ "futures-util",
+ "pastey 0.2.3",
+ "serde",
+ "task-local",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5627,6 +5654,7 @@ dependencies = [
  "mail-pgp",
  "mail-store",
  "rmcp",
+ "rusqlite",
  "schemars",
  "serde",
  "serde_json",
@@ -5709,14 +5737,18 @@ name = "mail-store"
 version = "0.1.0"
 dependencies = [
  "engine",
+ "fixture",
  "getrandom 0.4.4",
+ "imap",
  "keyring",
  "keyring-core",
+ "mail-mime",
  "miniz_oxide 0.9.1",
  "rusqlite",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -9421,6 +9453,15 @@ name = "target-features"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
+
+[[package]]
+name = "task-local"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2972044a9e5e448a506a7ff6f0d03b566d8ef4cd6918a58fc59835a0f8666626"
+dependencies = [
+ "pin-project-lite",
+]
 
 [[package]]
 name = "tauri-winrt-notification"

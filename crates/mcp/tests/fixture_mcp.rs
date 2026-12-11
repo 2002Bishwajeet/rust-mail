@@ -44,7 +44,6 @@ fn alice() -> Account {
     }
 }
 
-/// Copies every message of alice's selectable mailboxes, bodies included, into `store`.
 async fn seed(store: &mut Store) {
     let account = alice();
     store.save_account(&account).unwrap();
@@ -69,8 +68,7 @@ async fn seed(store: &mut Store) {
                 .fetch_body_chunk(summary.uid, 0, LARGEST_MESSAGE)
                 .await
                 .unwrap();
-            let text = mail_mime::parse(&raw).plain_text();
-            store.set_body(id, &raw, &text).unwrap();
+            store.save_body(id, &raw).unwrap();
         }
     }
 }
@@ -84,7 +82,6 @@ fn ids(found: &Value) -> Vec<u64> {
         .collect()
 }
 
-/// Every raw message in alice's Drafts mailbox.
 fn drafts_on_server() -> Vec<String> {
     let mut imap = fixture::Imap::login(&fixture::ALICE);
     let select = imap.run("SELECT Drafts", None).unwrap();

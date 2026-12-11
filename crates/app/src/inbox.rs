@@ -1,29 +1,45 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::base::actions::{SelectDown, SelectUp};
+use gpui_kit::base::actions::{Confirm, SelectDown, SelectUp};
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu};
 use gpui_kit::component::{ActiveTheme as _, IndexPath, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, Styled as _, Subscription, Window, div,
+    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, Render, Styled as _, Subscription, Window, actions, div,
 };
 
+use engine::MailKey;
+
 use crate::components::{MailboxRow, MessageRow};
-use crate::messages::{Message, fake_messages, newsletters};
-use crate::reader::{Reader, ToggleRemoteContent, ToggleSimplified};
+use crate::messages::{FAKE_INBOX, Message, fake_messages, newsletters};
+use crate::reader::{
+    self, LineDown, LineUp, PageDown, PageUp, Reader, ToggleRemoteContent, ToggleSimplified,
+};
 use crate::theme::{self, StyledText as _, TextRole};
 
 const MESSAGE_COUNT: usize = 10_000;
 const LIST_KEY_CONTEXT: &str = "MessageList";
 pub(crate) const WINDOW_KEY_CONTEXT: &str = "Inbox";
+/// Single-letter keys must not fire while a text input has focus: gpui-kit's inputs set the
+/// "Input" key context.
+const TYPING_FREE_CONTEXT: &str = "Inbox && !Input";
+
+actions!(inbox, [FocusMessageList]);
 
 /// Binds the message list's and the reader's keys.
 pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("j", SelectDown, Some(LIST_KEY_CONTEXT)),
         KeyBinding::new("k", SelectUp, Some(LIST_KEY_CONTEXT)),
-        KeyBinding::new("i", ToggleRemoteContent, Some(WINDOW_KEY_CONTEXT)),
-        KeyBinding::new("v", ToggleSimplified, Some(WINDOW_KEY_CONTEXT)),
+        KeyBinding::new("i", ToggleRemoteContent, Some(TYPING_FREE_CONTEXT)),
+        KeyBinding::new("v", ToggleSimplified, Some(TYPING_FREE_CONTEXT)),
+        KeyBinding::new("escape", FocusMessageList, Some(WINDOW_KEY_CONTEXT)),
+        KeyBinding::new("up", LineUp, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("down", LineDown, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("pageup", PageUp, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("shift-space", PageUp, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("pagedown", PageDown, Some(reader::KEY_CONTEXT)),
+        KeyBinding::new("space", PageDown, Some(reader::KEY_CONTEXT)),
     ]);
 }
 
@@ -40,8 +56,10 @@ impl Inbox {
         let mut messages = newsletters(MESSAGE_COUNT as u64 + 1);
         messages.extend(fake_messages(MESSAGE_COUNT));
         let unread = messages.iter().filter(|message| message.unread).count();
+        crate::desktop::set_unread(unread, cx);
+        crate::desktop::set_viewing(Some(FAKE_INBOX), cx);
         let reader = cx.new(|cx| {
-            let mut reader = Reader::new();
+            let mut reader = Reader::new(cx);
             reader.show(messages.first().cloned(), cx);
             reader
         });
@@ -58,8 +76,7 @@ impl Inbox {
                     .selected_index()
                     .and_then(|index| list.delegate().messages.get(index.row))
                     .cloned();
-                this.reader.update(cx, |reader, cx| reader.show(selected, cx));
-                cx.notify();
+                this.show(selected, cx);
             }),
             theme::follow_system_appearance(window, cx),
         ];
@@ -69,6 +86,32 @@ impl Inbox {
             unread,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Selects and shows the message at `key`, as a click on its notification asks.
+    pub fn open_message(&mut self, key: MailKey, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.list.update(cx, |list, cx| {
+            let row = list
+                .delegate()
+                .messages
+                .iter()
+                .position(|message| message.key() == Some(key))?;
+            list.set_selected_index(Some(IndexPath::new(row)), window, cx);
+            list.scroll_to_selected_item(window, cx);
+            list.focus(window, cx);
+            list.delegate().messages.get(row).cloned()
+        });
+        if found.is_some() {
+            self.show(found, cx);
+        }
+    }
+
+    fn show(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
+        if let Some(key) = message.as_ref().and_then(Message::key) {
+            crate::desktop::read(key, cx);
+        }
+        self.reader.update(cx, |reader, cx| reader.show(message, cx));
+        cx.notify();
     }
 
     /// Row of the selected message, if any.
@@ -112,6 +155,9 @@ impl Render for Inbox {
             .on_action(cx.listener(|this, _: &ToggleSimplified, _, cx| {
                 this.reader.update(cx, |reader, cx| reader.toggle_simplified(cx));
             }))
+            .on_action(cx.listener(|this, _: &FocusMessageList, window, cx| {
+                this.list.update(cx, |list, cx| list.focus(window, cx));
+            }))
             .items_stretch()
             .size_full()
             .bg(theme.background)
@@ -120,6 +166,11 @@ impl Render for Inbox {
             .child(
                 v_flex()
                     .key_context(LIST_KEY_CONTEXT)
+                    .capture_action(cx.listener(|this, _: &Confirm, window, cx| {
+                        if this.selected_row(cx).is_some() {
+                            this.reader.focus_handle(cx).focus(window, cx);
+                        }
+                    }))
                     .w(theme::message_list_width())
                     .flex_shrink_0()
                     .border_r_1()
@@ -174,5 +225,66 @@ impl ListDelegate for MessageList {
     }
 
     fn set_selected_index(&mut self, _: Option<IndexPath>, _: &mut Window, _: &mut Context<ListState<Self>>) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{FocusHandle, TestAppContext, WindowOptions};
+
+    use super::*;
+
+    struct Probe {
+        typing: FocusHandle,
+        reading: FocusHandle,
+        toggles: usize,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .key_context(WINDOW_KEY_CONTEXT)
+                .on_action(cx.listener(|this, _: &ToggleSimplified, _, _| this.toggles += 1))
+                .child(
+                    div()
+                        .id("field")
+                        .key_context("Input")
+                        .track_focus(&self.typing)
+                        .size_full(),
+                )
+                .child(div().id("list").track_focus(&self.reading).size_full())
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn single_letter_keys_do_not_fire_while_a_text_input_has_focus(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            init(cx);
+        });
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| Probe {
+                    typing: cx.focus_handle(),
+                    reading: cx.focus_handle(),
+                    toggles: 0,
+                })
+            })
+        });
+        let (window, probe) = opening.await.expect("open the probe window");
+        let press_v = |cx: &mut TestAppContext, focus: fn(&Probe) -> FocusHandle| {
+            cx.update_window(window, |_, window, cx| {
+                window.focus(&focus(probe.read(cx)), cx);
+                window.render_frame(cx);
+                window.press("v", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| probe.read(cx).toggles)
+        };
+        let typing = press_v(cx, |probe| probe.typing.clone());
+        let reading = press_v(cx, |probe| probe.reading.clone());
+        assert_eq!((typing, reading), (0, 1));
     }
 }

@@ -83,6 +83,8 @@ pub struct Page {
     pub truncated: bool,
     /// Links to web pages and mail addresses, in document order.
     pub links: Vec<Link>,
+    /// Remote resources that did not load: errored, too large or still unfinished at the timeout.
+    pub failed_remote: usize,
 }
 
 /// A horizontal strip of the page in physical pixels: opaque RGBA, 4 bytes per pixel.
@@ -159,7 +161,7 @@ fn render_page(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> 
         },
     );
     doc.resolve_at_time_origin();
-    if let Some(net) = net {
+    if let Some(net) = &net {
         let started = Instant::now();
         while (net.in_flight() > 0 || doc.has_pending_critical_resources())
             && started.elapsed() < REMOTE_TIMEOUT
@@ -181,6 +183,7 @@ fn render_page(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> 
     let height = full_height.min(max_rows as f32 / scale);
     let height_px = ((height * scale).ceil() as u32).min(max_rows);
     let links = links(&doc);
+    let failed_remote = net.as_ref().map_or(0, |net| net.failed());
     let bands = (0..height_px)
         .step_by(BAND_ROWS as usize)
         .map(|top| paint_band(&mut doc, scale, width_px, top, BAND_ROWS.min(height_px - top)))
@@ -191,6 +194,7 @@ fn render_page(html: &SanitizedHtml, width: f32, scale: f32, remote: Remote) -> 
         bands,
         truncated,
         links,
+        failed_remote,
     }
 }
 

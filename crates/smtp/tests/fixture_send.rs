@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use engine::{
     Address, Delivery, Error, FlagUpdate, Flags, IdleEvent, ImapSession, Mailbox, MailboxRole,
-    MessageSummary, ModSeq, Outbox, Result, StoreMode, SyncState, TlsMode, Uid, UidRange, UidValidity,
-    save_draft,
+    MessageStructure, MessageSummary, ModSeq, Outbox, Result, Section, StoreMode, SyncState, TlsMode, Uid,
+    UidRange, UidValidity, save_draft,
 };
 use fixture::{ALICE, Account, BOB, HOST, SMTPS_PORT, Untagged};
 use mail_mime::{Draft, NewAttachment, ParsedMessage, build_message, parse};
@@ -127,7 +127,24 @@ impl ImapSession for Imap {
         })
     }
 
+    async fn status(&mut self, _mailbox: &str) -> Result<SyncState> {
+        not_needed()
+    }
+
+    async fn select_qresync(
+        &mut self,
+        _mailbox: &str,
+        _uid_validity: UidValidity,
+        _modseq: ModSeq,
+    ) -> Result<(SyncState, Option<Vec<UidRange>>)> {
+        not_needed()
+    }
+
     async fn fetch_summaries(&mut self, _uids: UidRange) -> Result<Vec<MessageSummary>> {
+        not_needed()
+    }
+
+    async fn fetch_flags(&mut self, _uids: UidRange) -> Result<Vec<FlagUpdate>> {
         not_needed()
     }
 
@@ -151,6 +168,18 @@ impl ImapSession for Imap {
             .iter_mut()
             .find_map(|u| u.literals.pop())
             .unwrap_or_default())
+    }
+
+    async fn fetch_structures(&mut self, _uids: &[Uid]) -> Result<Vec<MessageStructure>> {
+        not_needed()
+    }
+
+    async fn fetch_sections(
+        &mut self,
+        _uids: &[Uid],
+        _sections: &[Section],
+    ) -> Result<Vec<(Uid, Vec<Vec<u8>>)>> {
+        not_needed()
     }
 
     async fn store_flags(&mut self, uids: &[Uid], mode: StoreMode, flags: &Flags) -> Result<()> {
@@ -186,7 +215,15 @@ impl ImapSession for Imap {
         Ok(uid)
     }
 
-    async fn idle(&mut self, _timeout: Duration) -> Result<IdleEvent> {
+    fn can_idle(&self) -> bool {
+        false
+    }
+
+    async fn idle(
+        &mut self,
+        _timeout: Duration,
+        _wake: impl Future<Output = ()> + Send,
+    ) -> Result<IdleEvent> {
         not_needed()
     }
 }

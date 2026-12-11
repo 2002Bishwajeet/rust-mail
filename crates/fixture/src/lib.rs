@@ -2,7 +2,8 @@
 //!
 //! Tests that talk to the server live in test binaries named `fixture_*`, which nextest runs
 //! one at a time in the `fixture` group (`.config/nextest.toml`), because [`reset`] wipes the
-//! server for everyone. The ports and accounts here match `scripts/fixture/lib.sh` and `seed.sh`.
+//! server for everyone. [`start`] also takes a host-wide lock, held until the test process
+//! exits, so concurrent test runs in other worktrees on the same machine wait their turn. The ports and accounts here match `scripts/fixture/lib.sh` and `seed.sh`.
 
 mod client;
 
@@ -61,13 +62,33 @@ pub fn start() -> bool {
         eprintln!("SKIP: podman not found; fixture tests need it (see scripts/fixture/README.md)");
         return false;
     }
+    hold_host_lock();
     run("up.sh");
     true
+}
+
+/// One fixture server serves every checkout on the machine, so a test in one worktree could
+/// otherwise reset or stop it under a test in another. The lock is released when the process
+/// exits, and nextest runs each test in its own process.
+fn hold_host_lock() {
+    static LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| {
+        let path = std::env::temp_dir().join("rust-mail-fixture.lock");
+        let file = std::fs::File::create(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        file.lock().unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        file
+    });
 }
 
 /// Resets the server to the seed state: alice holds the corpus, bob is empty.
 pub fn reset() {
     run("seed.sh");
+}
+
+/// Stops the server, keeping its data, as an outage would: connections drop and new ones are
+/// refused until [`start`].
+pub fn stop() {
+    run("stop.sh");
 }
 
 /// Number of messages [`reset`] puts in alice's `mailbox` (`INBOX`, `Archive` or `Sent`).

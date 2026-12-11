@@ -6,7 +6,6 @@ use serde_json::Value;
 
 pub type Client = RunningService<RoleClient, ()>;
 
-/// An MCP client connected to `server` over an in-memory pipe.
 pub async fn connect<C: Connect>(server: MailServer<C>) -> Client {
     let (client_io, server_io) = tokio::io::duplex(1 << 20);
     tokio::spawn(async move {
@@ -34,7 +33,6 @@ pub fn failed(result: &CallToolResult) -> bool {
     result.is_error == Some(true)
 }
 
-/// The JSON between the fence tags of a tool result.
 pub fn unfenced(result: &CallToolResult) -> Value {
     let text = text(result);
     let start = text.find('\n').unwrap() + 1;

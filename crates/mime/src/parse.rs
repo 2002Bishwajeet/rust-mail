@@ -36,7 +36,9 @@ pub struct Attachment {
     pub name: Option<String>,
     /// Lower-case MIME type, e.g. `image/png`.
     pub content_type: String,
-    /// Decoded size in bytes.
+    /// Decoded size in bytes. For a part stored without its content, as the engine stores the
+    /// attachments of a large message until asked, the RFC 2183 `size` its Content-Disposition
+    /// gives.
     pub size: usize,
     /// Content-ID without angle brackets: what `cid:` URLs point at.
     pub content_id: Option<String>,
@@ -179,9 +181,18 @@ fn attachment(part: MessagePart<'_>) -> Attachment {
     Attachment {
         name: part.attachment_name().map(str::to_owned),
         content_type,
-        size: part.decoded_len(),
+        size: match part.decoded_len() {
+            0 => announced_size(&part).unwrap_or(0),
+            decoded => decoded,
+        },
         content_id: part.content_id().map(str::to_owned),
     }
+}
+
+/// The RFC 2183 `size` parameter of the part's Content-Disposition.
+fn announced_size(part: &MessagePart<'_>) -> Option<usize> {
+    let size = part.content_disposition()?.attribute("size")?;
+    size.trim().parse().ok()
 }
 
 /// What OpenPGP needs from a PGP/MIME message.
@@ -417,6 +428,28 @@ mod tests {
             content_id: Some("dot@example".into()),
         }];
         assert_eq!(msg.attachments, expected);
+    }
+
+    #[test]
+    fn attachment_stored_without_content_reports_its_announced_size() {
+        let msg = parse(&crlf(&[
+            "Content-Type: multipart/mixed; boundary=b",
+            "",
+            "--b",
+            "Content-Type: text/plain",
+            "",
+            "see attached",
+            "--b",
+            "Content-Type: application/pdf; name=\"report.pdf\"",
+            "Content-Disposition: attachment; filename=\"report.pdf\";",
+            " size=3145728",
+            "Content-Transfer-Encoding: base64",
+            "",
+            "",
+            "--b--",
+        ]));
+        let sizes: Vec<usize> = msg.attachments.iter().map(|a| a.size).collect();
+        assert_eq!(sizes, [3_145_728]);
     }
 
     #[test]
