@@ -953,9 +953,11 @@ mod tests {
             messages: messages(1),
             to: "Trash".into(),
         };
+        let error = Error::Protocol("NO [OVERQUOTA] mailbox is full".into());
         let refused = SyncEvent::Refused {
+            summary: to_trash.refusal(&error),
             action: to_trash,
-            error: Error::Protocol("NO [OVERQUOTA] mailbox is full".into()),
+            error,
         };
         let failed = || SyncEvent::Failed {
             mailbox: "Archive".into(),
