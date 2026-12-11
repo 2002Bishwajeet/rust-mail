@@ -79,7 +79,12 @@ export function classify(issue, { subIssueCount, openPrForIssue, deps }) {
 const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8' });
 const viewIssue = (n) =>
     JSON.parse(gh('issue', 'view', String(n), '-R', REPO, '--json', 'number,title,state,stateReason,labels,body'));
-const subIssues = (n) => JSON.parse(gh('api', `repos/${REPO}/issues/${n}/sub_issues`, '--jq', '[.[].number]'));
+// The endpoint pages at 30 by default; an epic can hold more (#17 has 50+), so page through all of them.
+const subIssues = (n) =>
+    gh('api', '--paginate', `repos/${REPO}/issues/${n}/sub_issues?per_page=100`, '--jq', '.[].number')
+        .split('\n')
+        .filter(Boolean)
+        .map(Number);
 // GitHub search matches loosely ("Closes #23" also finds "Closes #2"), so check the body exactly.
 const openPr = (n) =>
     JSON.parse(
