@@ -5,10 +5,10 @@ use engine::{
     AccountId, Address, Envelope, Flags, MailKey, MailboxId, MailboxRole, MessageId, MessageSummary, Uid,
 };
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, ScrollDelta, TestAppContext, WindowBounds,
-    WindowOptions, point, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, Role, ScrollDelta, TestAppContext, Window,
+    WindowBounds, WindowOptions, point, px, size,
 };
 use mail_store::{Store, ThreadRow};
 use tempfile::TempDir;
@@ -88,9 +88,19 @@ fn reader(cx: &mut TestAppContext, inbox: &Entity<Inbox>) -> Entity<Reader> {
 }
 
 fn mailbox(cx: &mut TestAppContext, inbox: &Entity<Inbox>, role: MailboxRole) -> MailboxId {
+    account_mailbox(cx, inbox, 0, role)
+}
+
+/// The mailbox with `role` of the `account`th account.
+fn account_mailbox(
+    cx: &mut TestAppContext,
+    inbox: &Entity<Inbox>,
+    account: usize,
+    role: MailboxRole,
+) -> MailboxId {
     cx.update(|cx| {
         let mail = inbox.read(cx).mail().read(cx);
-        let account = mail.accounts()[0].account.id;
+        let account = mail.accounts()[account].account.id;
         let mailboxes = mail.store().mailboxes(account).unwrap();
         mailboxes
             .into_iter()
@@ -318,6 +328,121 @@ async fn pressing_u_marks_the_thread_read_and_again_unread(cx: &mut TestAppConte
     press(cx, *window, "u");
     let unread_again = rows(cx, inbox, inbox_id)[0].unread;
     assert_eq!((unread, read, unread_again), (true, false, true));
+}
+
+/// The demo account with its generated messages, then a second one with only the newsletters.
+async fn open_two_accounts(cx: &mut TestAppContext) -> Opened {
+    open_with(cx, |store| {
+        app::demo::seed(store, GENERATED).unwrap();
+        app::demo::seed(store, 0).unwrap();
+    })
+    .await
+}
+
+/// The tree item of `account`'s `mailbox` in the sidebar, and the id of its row, which the sidebar
+/// names after the row's own id and its menu.
+fn sidebar_item(window: &Window, account: &str, mailbox: &str) -> (ElementId, ElementSnapshot) {
+    let own = ElementId::Name(format!("{account}/{mailbox}").into());
+    window
+        .find_all("sidebar-item")
+        .into_iter()
+        .find_map(|item| {
+            let row = item
+                .path()
+                .iter()
+                .find(|id| matches!(id, ElementId::NamedChild(named, _) if **named == own))?
+                .clone();
+            Some((row, item))
+        })
+        .unwrap_or_else(|| panic!("no sidebar row {own}"))
+}
+
+/// The sidebar row of `account`'s `mailbox`: the label of the group it is listed under, the name
+/// read aloud for it, and whether it is the active row.
+fn sidebar_row(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    account: &str,
+    mailbox: &str,
+) -> (String, String, bool) {
+    cx.update_window(window, |_, window, _| {
+        let (_, row) = sidebar_item(window, account, mailbox);
+        let group = window
+            .find_all_by_role(Role::Group)
+            .into_iter()
+            .filter(|group| group.label().is_some() && row.path().starts_with(group.path()))
+            .max_by_key(|group| group.path().len());
+        (
+            group
+                .and_then(|group| group.label().map(str::to_owned))
+                .unwrap_or_default(),
+            row.label().unwrap_or_default().to_owned(),
+            row.selected() == Some(true),
+        )
+    })
+    .unwrap()
+}
+
+fn sidebar_entry(group: &str, label: &str, active: bool) -> (String, String, bool) {
+    (group.to_owned(), label.to_owned(), active)
+}
+
+#[gpui_kit::test]
+async fn the_sidebar_lists_each_accounts_mailboxes_under_its_address_with_their_unread_counts(
+    cx: &mut TestAppContext,
+) {
+    let opened = open_two_accounts(cx).await;
+    let window = opened.window;
+    let listed = [
+        sidebar_row(cx, window, "demo1@example.org", "Inbox"),
+        sidebar_row(cx, window, "demo1@example.org", "Archive"),
+        sidebar_row(cx, window, "demo2@example.org", "Inbox"),
+    ];
+    assert_eq!(
+        listed,
+        [
+            sidebar_entry("demo1@example.org", "Inbox, 12 unread", true),
+            sidebar_entry("demo1@example.org", "Archive", false),
+            sidebar_entry("demo2@example.org", "Inbox, 5 unread", false),
+        ]
+    );
+}
+
+/// Clicks `account`'s `mailbox` in the sidebar; the mailbox listed then, its number of threads, and
+/// whether the second account's Inbox row is the active one.
+fn click_mailbox(
+    cx: &mut TestAppContext,
+    opened: &Opened,
+    account: &str,
+    mailbox: &str,
+) -> ((Option<MailboxId>, usize), bool) {
+    cx.update_window(opened.window, |_, window, cx| {
+        let (row, _) = sidebar_item(window, account, mailbox);
+        window.click(row, cx)
+    })
+    .unwrap();
+    settle(cx, opened.window);
+    let inbox = &opened.inbox;
+    let listed = cx.update(|cx| (inbox.read(cx).current_mailbox(), inbox.read(cx).row_count(cx)));
+    (
+        listed,
+        sidebar_row(cx, opened.window, "demo2@example.org", "Inbox").2,
+    )
+}
+
+#[gpui_kit::test]
+async fn clicking_a_mailbox_in_the_sidebar_lists_its_threads(cx: &mut TestAppContext) {
+    let opened = &open_two_accounts(cx).await;
+    let (second_inbox, archive) = (
+        account_mailbox(cx, &opened.inbox, 1, MailboxRole::Inbox),
+        account_mailbox(cx, &opened.inbox, 0, MailboxRole::Archive),
+    );
+    let newsletters = click_mailbox(cx, opened, "demo2@example.org", "Inbox");
+    let archived = click_mailbox(cx, opened, "demo1@example.org", "Archive");
+    assert_eq!(
+        (newsletters, archived),
+        (((Some(second_inbox), 5), true), ((Some(archive), 0), false))
+    );
 }
 
 /// The demo account with `messages`, unread, in its Inbox, newer than the demo's own.
