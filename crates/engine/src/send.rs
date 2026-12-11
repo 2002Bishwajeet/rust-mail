@@ -22,11 +22,14 @@ pub trait Transport: Send {
     fn send(&mut self, message: &Outgoing) -> impl Future<Output = Result<()>> + Send;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivery {
     Sent,
     /// Waiting in the outbox for [`Outbox::flush`].
     Queued,
+    /// Waiting in the outbox because the SMTP server is busy; report the error to its
+    /// [`Pacing`](crate::Pacing) before the next [`Outbox::flush`].
+    Held(Error),
 }
 
 /// A message the outbox gave up on. It has left the outbox.
@@ -97,8 +100,8 @@ impl Outbox {
     }
 
     /// Sends `message` and appends it to Sent, or queues it when offline, deferred, turned away
-    /// by a busy server or behind earlier queued mail. On an error, such as a refused login or a
-    /// refused message, nothing is queued.
+    /// by a busy server ([`Delivery::Held`]) or behind earlier queued mail. On an error, such as
+    /// a refused login or a refused message, nothing is queued.
     pub async fn send(
         &mut self,
         imap: &mut impl ImapSession,
@@ -116,7 +119,7 @@ impl Outbox {
         }
         let earlier_rejections = self.rejected.len();
         match self.flush(imap, smtp).await {
-            Err(error) if error.is_busy() => return Ok(Delivery::Queued),
+            Err(error) if error.is_busy() => return Ok(Delivery::Held(error)),
             Err(error) => {
                 self.pending.pop_back();
                 return Err(error);
@@ -643,7 +646,7 @@ mod tests {
                 .await;
             assert_eq!(
                 (delivery, outbox.len(), outbox.take_rejected()),
-                (Ok(Delivery::Queued), 1, vec![]),
+                (Ok(Delivery::Held(error.clone())), 1, vec![]),
                 "{error:?}"
             );
         }
