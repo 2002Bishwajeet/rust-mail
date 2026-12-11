@@ -277,6 +277,73 @@ fn a_delete_on_a_pop3_account_keeps_the_download_record() {
 }
 
 #[test]
+fn a_message_moved_to_the_local_trash_and_back_keeps_its_body() {
+    let (_dir, mut store) = open();
+    download(&mut store, "lunch");
+    let trash = Action::Move {
+        messages: in_mailbox("INBOX", &[1]),
+        to: "Trash".into(),
+    };
+    store.queue(ACCOUNT, &trash).unwrap();
+    let trashed = subjects(&store, MailboxRole::Trash);
+    let restore = Action::Move {
+        messages: in_mailbox("Trash", &[1]),
+        to: "INBOX".into(),
+    };
+    store.queue(ACCOUNT, &restore).unwrap();
+    let inbox = mailbox(&store, MailboxRole::Inbox);
+    let restored = store.message_at(inbox, uid(2)).unwrap().unwrap();
+    assert_eq!(
+        (
+            trashed,
+            subjects(&store, MailboxRole::Trash),
+            store.body(restored.id).unwrap(),
+            store.next_action(ACCOUNT).unwrap()
+        ),
+        (vec!["lunch".to_owned()], vec![], Some(raw("lunch")), None)
+    );
+}
+
+#[test]
+fn sent_and_drafts_of_a_pop3_account_take_local_flags_and_deletes() {
+    let (_dir, mut store) = open();
+    store
+        .append_local(ACCOUNT, MailboxRole::Sent, &raw("lunch"), Flags::default())
+        .unwrap();
+    let save = Action::AppendDraft {
+        draft: 7,
+        message: raw("dinner"),
+        replaces: Vec::new(),
+    };
+    store.queue(ACCOUNT, &save).unwrap();
+    let flag = Action::Flag {
+        messages: in_mailbox("Sent", &[1]),
+        mode: StoreMode::Add,
+        flags: Flags {
+            flagged: true,
+            ..Flags::default()
+        },
+    };
+    let delete = Action::Delete {
+        messages: in_mailbox("Drafts", &[1]),
+    };
+    store.queue(ACCOUNT, &flag).unwrap();
+    store.queue(ACCOUNT, &delete).unwrap();
+    let sent = store
+        .message_at(mailbox(&store, MailboxRole::Sent), uid(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            sent.flags.flagged,
+            subjects(&store, MailboxRole::Drafts),
+            store.next_action(ACCOUNT).unwrap()
+        ),
+        (true, vec![], None)
+    );
+}
+
+#[test]
 fn a_draft_of_a_pop3_account_is_saved_locally_in_place_of_its_last_version() {
     let (_dir, mut store) = open();
     let save = |subject: &str| Action::AppendDraft {

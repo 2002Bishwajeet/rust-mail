@@ -197,6 +197,58 @@ async fn a_local_delete_never_reaches_the_server_and_is_not_downloaded_again() {
     );
 }
 
+#[tokio::test]
+async fn local_archive_trash_and_flags_never_reach_the_server_or_download_again() {
+    if !fresh_fixture() {
+        return;
+    }
+    let (_dir, mut store) = open();
+    poll(&mut store, None).await.unwrap();
+    let mailboxes = store.mailboxes(ACCOUNT).unwrap();
+    let (inbox_id, inbox) = mailboxes.into_iter().find(|(_, m)| m.name == "INBOX").unwrap();
+    let uids = store.uids(inbox_id).unwrap();
+    let messages = |uids: &[engine::Uid]| engine::Messages {
+        mailbox: "INBOX".into(),
+        uid_validity: inbox.sync.as_ref().unwrap().uid_validity,
+        uids: uids.to_vec(),
+    };
+    let actions = [
+        engine::Action::Flag {
+            messages: messages(&uids),
+            mode: engine::StoreMode::Add,
+            flags: Flags {
+                seen: true,
+                ..Flags::default()
+            },
+        },
+        engine::Action::Move {
+            messages: messages(&uids[..1]),
+            to: "Archive".into(),
+        },
+        engine::Action::Move {
+            messages: messages(&uids[1..]),
+            to: "Trash".into(),
+        },
+    ];
+    for action in &actions {
+        store.queue(ACCOUNT, action).unwrap();
+    }
+    poll(&mut store, None).await.unwrap();
+    let local: Vec<usize> = ["INBOX", "Archive", "Trash"]
+        .into_iter()
+        .map(|name| {
+            let mailboxes = store.mailboxes(ACCOUNT).unwrap();
+            let (id, _) = mailboxes.into_iter().find(|(_, m)| m.name == name).unwrap();
+            store.uids(id).unwrap().len()
+        })
+        .collect();
+    let seeded = fixture::seeded("INBOX");
+    assert_eq!(
+        (local, store.next_action(ACCOUNT).unwrap(), on_server().await),
+        (vec![0, 1, seeded - 1], None, seeded)
+    );
+}
+
 /// Stalwart says `* BYE` to POP3 sessions as it stops or drops them; the client reads any line
 /// that is not `+OK` or `-ERR` as a network error, so the poll stops there without QUIT.
 #[tokio::test]
