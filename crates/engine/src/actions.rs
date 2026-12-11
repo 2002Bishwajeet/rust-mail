@@ -44,6 +44,18 @@ pub enum Action {
     },
 }
 
+impl Action {
+    /// The messages the action changes; `None` for a draft save.
+    pub fn messages(&self) -> Option<&Messages> {
+        match self {
+            Self::Flag { messages, .. } | Self::Move { messages, .. } | Self::Delete { messages } => {
+                Some(messages)
+            }
+            Self::AppendDraft { .. } => None,
+        }
+    }
+}
+
 /// What [`replay`] did besides the actions it made.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Replay {
@@ -81,10 +93,7 @@ async fn replay_into(
             Ok(saved) => saved,
             Err(error @ (Error::Network(_) | Error::Auth(_))) => return Err(error),
             Err(error) => {
-                if let Action::Flag { messages, .. }
-                | Action::Move { messages, .. }
-                | Action::Delete { messages } = &action
-                {
+                if let Some(messages) = action.messages() {
                     forget_sync_state(store, account, &messages.mailbox)?;
                 }
                 store.dequeue(id)?;

@@ -13,6 +13,7 @@ use io_imap::types::fetch::MessageDataItem;
 use io_imap::types::flag::{Flag, FlagFetch, FlagNameAttribute};
 use io_imap::types::mailbox::Mailbox as ImapMailbox;
 use io_imap::types::sequence::{SeqOrUid, Sequence, SequenceSet};
+use io_imap::types::status::StatusDataItem;
 use mail_parser::{DateTime, HeaderForm};
 
 pub(crate) fn mailbox_name(mailbox: &ImapMailbox<'_>) -> String {
@@ -69,6 +70,26 @@ pub(crate) fn sync_state(data: &ImapMailboxSelectData) -> Result<SyncState> {
         uid_validity,
         uid_next,
         message_count: data.exists.unwrap_or(0),
+        highest_modseq,
+    })
+}
+
+pub(crate) fn status(items: &[StatusDataItem]) -> Result<SyncState> {
+    let missing = |what: &str| Error::Protocol(format!("STATUS response lacks {what}"));
+    let (mut uid_validity, mut uid_next, mut message_count, mut highest_modseq) = (None, None, None, None);
+    for item in items {
+        match *item {
+            StatusDataItem::UidValidity(v) => uid_validity = UidValidity::new(v.get()),
+            StatusDataItem::UidNext(n) => uid_next = Uid::new(n.get()),
+            StatusDataItem::Messages(n) => message_count = Some(n),
+            StatusDataItem::HighestModSeq(m) => highest_modseq = ModSeq::new(m),
+            _ => {}
+        }
+    }
+    Ok(SyncState {
+        uid_validity: uid_validity.ok_or_else(|| missing("UIDVALIDITY"))?,
+        uid_next: uid_next.ok_or_else(|| missing("UIDNEXT"))?,
+        message_count: message_count.ok_or_else(|| missing("MESSAGES"))?,
         highest_modseq,
     })
 }
