@@ -794,3 +794,96 @@ async fn read_message_does_not_download_a_message_over_the_cap() {
         ("", Some(false), None)
     );
 }
+
+fn failing_download(setup: &Setup, error: engine::Error) -> MessageId {
+    let id = not_downloaded(setup, &raw("On the server", "Fetched on demand."));
+    setup.imap.fail_next("fetch_body_chunk", error);
+    id
+}
+
+#[tokio::test]
+async fn read_message_says_a_failed_download_is_about_reading_not_drafts() {
+    let setup = setup();
+    let id = failing_download(&setup, engine::Error::Network("reset".into()));
+    let client = connect(setup.server()).await;
+    let result = call(&client, "read_message", json!({"id": id.0})).await;
+    let message = text(&result);
+    assert!(
+        failed(&result)
+            && message.contains("could not be reached")
+            && !message.contains("draft")
+            && !message.contains("Drafts"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn read_message_of_a_message_gone_from_the_server_returns_its_headers() {
+    let setup = setup();
+    let id = failing_download(&setup, engine::Error::NotFound("UID".into()));
+    let client = connect(setup.server()).await;
+    let result = call(&client, "read_message", json!({"id": id.0})).await;
+    let message = unfenced(&result);
+    assert_eq!(
+        (
+            message["subject"].as_str(),
+            message["body"].as_str(),
+            message["body_skipped"].as_str().map(|s| s.contains("no longer"))
+        ),
+        (Some("On the server"), Some(""), Some(true))
+    );
+}
+
+#[tokio::test]
+async fn read_message_over_the_cap_says_why_the_body_is_empty() {
+    let setup = setup();
+    let id = not_downloaded(&setup, &raw("On the server", &"x".repeat(6 * 1024 * 1024)));
+    let client = connect(setup.server()).await;
+    let result = call(&client, "read_message", json!({"id": id.0})).await;
+    assert!(
+        unfenced(&result)["body_skipped"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("5 MiB"))
+    );
+}
+
+#[tokio::test]
+async fn read_thread_still_returns_stored_messages_when_the_download_fails() {
+    let setup = setup();
+    let id = failing_download(&setup, engine::Error::Network("reset".into()));
+    let client = connect(setup.server()).await;
+    let result = call(&client, "read_thread", json!({"id": id.0})).await;
+    let messages = unfenced(&result)["messages"].clone();
+    assert_eq!(
+        (messages[0]["subject"].as_str(), messages[0]["body"].as_str()),
+        (Some("On the server"), Some(""))
+    );
+}
+
+#[tokio::test]
+async fn read_message_skips_the_download_when_the_mailbox_was_rebuilt() {
+    let setup = setup();
+    let id = not_downloaded(&setup, &raw("On the server", "Fetched on demand."));
+    let mut store = setup.store();
+    let (inbox, mut mailbox) = store.mailboxes(AccountId(1)).unwrap().remove(0);
+    mailbox.sync = Some(engine::SyncState {
+        uid_validity: engine::UidValidity::new(99).unwrap(),
+        uid_next: Uid::new(10).unwrap(),
+        message_count: 4,
+        highest_modseq: None,
+    });
+    store.save_mailbox(AccountId(1), &mailbox).unwrap();
+    drop(store);
+    let client = connect(setup.server()).await;
+    let result = call(&client, "read_message", json!({"id": id.0})).await;
+    let message = unfenced(&result);
+    assert_eq!(
+        (
+            message["body"].as_str(),
+            message["body_skipped"].as_str().map(|s| s.contains("rebuilt")),
+            setup.store().body(id).unwrap(),
+            inbox.0 > 0
+        ),
+        (Some(""), Some(true), None, true)
+    );
+}

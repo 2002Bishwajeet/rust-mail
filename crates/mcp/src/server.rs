@@ -45,6 +45,11 @@ const ENCRYPTED_PLACEHOLDER: &str = "[This message is encrypted with OpenPGP. Ag
     encrypted mail of this account; the user can allow it in the app.]";
 const IMAP_TIMED_OUT: &str = "The mail server took too long to answer. The draft may not have been saved: \
     check the account's Drafts mailbox before trying again.";
+const FETCH_TIMED_OUT: &str = "The mail server took too long to send the message. Try again in a minute.";
+const SKIPPED_TOO_LARGE: &str = "The message is over 5 MiB, so it was not downloaded.";
+const SKIPPED_GONE: &str = "The message is no longer on the mail server.";
+const SKIPPED_REBUILT: &str = "The mailbox was rebuilt on the server since the app last synced it, so \
+    this message could not be matched. Let the app sync first.";
 const LOG_FAILED: &str = "The agent activity log could not be written.";
 const LOG_FAILED_AFTER_SUCCESS: &str = "The agent activity log could not be written. The call itself \
     completed; do not repeat it.";
@@ -75,6 +80,9 @@ struct Decryption {
 }
 
 type Reply = Result<String, String>;
+
+/// Why a message's body was not downloaded, by message id.
+type Skipped = HashMap<u64, &'static str>;
 
 const STORE_FAILED: &str = "The local mail store could not be read.";
 
@@ -177,7 +185,7 @@ impl<C: Connect> MailServer<C> {
     }
 
     async fn read_one(&self, id: u64) -> Reply {
-        self.fetch_missing(&[id]).await?;
+        let skipped = self.fetch_missing(&[id]).await?;
         let store = self.store();
         let places = places(&store).map_err(store_failed)?;
         let message = stored(&store, id)?;
@@ -186,6 +194,7 @@ impl<C: Connect> MailServer<C> {
             &message,
             &places,
             BODY_MAX_CHARS,
+            skipped.get(&id).copied(),
         )?))
     }
 
@@ -197,14 +206,22 @@ impl<C: Connect> MailServer<C> {
         let shown = thread.len().saturating_sub(THREAD_MAX_MESSAGES);
         let wanted: Vec<u64> = thread[shown..].iter().map(|m| m.id.0).collect();
         // One unreachable server must not hide the messages already stored.
-        let _ = self.fetch_missing(&wanted).await;
+        let skipped = self.fetch_missing(&wanted).await.unwrap_or_default();
         let store = self.store();
         let places = places(&store).map_err(store_failed)?;
         let thread = store.thread(stored(&store, id)?.thread).map_err(store_failed)?;
         let messages = thread
             .iter()
             .skip(thread.len().saturating_sub(THREAD_MAX_MESSAGES))
-            .map(|m| self.message(&store, m, &places, THREAD_BODY_MAX_CHARS))
+            .map(|m| {
+                self.message(
+                    &store,
+                    m,
+                    &places,
+                    THREAD_BODY_MAX_CHARS,
+                    skipped.get(&m.id.0).copied(),
+                )
+            })
             .collect::<Result<Vec<Value>, String>>()?;
         Ok(fenced(&json!({
             "messages": messages,
@@ -218,6 +235,7 @@ impl<C: Connect> MailServer<C> {
         message: &StoredMessage,
         places: &Places,
         max_chars: usize,
+        skipped: Option<&str>,
     ) -> Result<Value, String> {
         let envelope = &message.envelope;
         let raw = store.body(message.id).map_err(store_failed)?;
@@ -251,6 +269,7 @@ impl<C: Connect> MailServer<C> {
             "unread": !message.flags.seen,
             "encrypted": encrypted,
             "body_downloaded": message.body_fetched,
+            "body_skipped": skipped,
             "body": body,
             "body_truncated": truncated,
             "attachments": parsed.attachments.iter().map(|a| json!({
@@ -331,8 +350,8 @@ impl<C: Connect> MailServer<C> {
     }
 
     /// Downloads the messages `ids` that have no stored body, each at most [`FETCH_MAX_BYTES`]
-    /// long. A message over the cap is left undownloaded.
-    async fn fetch_missing(&self, ids: &[u64]) -> Result<(), String> {
+    /// long. Returns why the ones it left undownloaded were.
+    async fn fetch_missing(&self, ids: &[u64]) -> Result<Skipped, String> {
         let missing = {
             let store = self.store();
             let mut missing = Vec::new();
@@ -352,12 +371,13 @@ impl<C: Connect> MailServer<C> {
             missing
         };
         if missing.is_empty() {
-            return Ok(());
+            return Ok(Skipped::new());
         }
         let accounts = self.store().accounts().map_err(store_failed)?;
         let _slot = self.imap_slot().await?;
         tokio::time::timeout(IMAP_WORK, async {
             let mut sessions: HashMap<AccountId, C::Session> = HashMap::new();
+            let mut skipped = Skipped::new();
             for (id, account, mailbox, uid) in missing {
                 let Some(account) = accounts.iter().find(|a| a.id == account) else {
                     continue;
@@ -366,22 +386,20 @@ impl<C: Connect> MailServer<C> {
                     Entry::Occupied(open) => open.into_mut(),
                     Entry::Vacant(slot) => slot.insert(self.connect.connect(account).await?),
                 };
-                let state = session.select(&mailbox.name).await?;
-                if mailbox.sync.is_some_and(|s| s.uid_validity != state.uid_validity) {
-                    continue;
-                }
-                let raw = session.fetch_body_chunk(uid, 0, FETCH_MAX_BYTES + 1).await?;
-                if raw.len() as u64 <= u64::from(FETCH_MAX_BYTES) {
-                    self.store().save_body(id, &raw)?;
+                match download(session, &mailbox, uid).await? {
+                    Download::Body(raw) => self.store().save_body(id, &raw)?,
+                    Download::Skipped(reason) => {
+                        skipped.insert(id.0, reason);
+                    }
                 }
             }
-            Ok::<(), engine::Error>(())
+            Ok::<Skipped, engine::Error>(skipped)
         })
         .await
-        .map_err(|_| IMAP_TIMED_OUT.to_string())?
+        .map_err(|_| FETCH_TIMED_OUT.to_string())?
         .map_err(|error| match error {
             engine::Error::Store(_) => STORE_FAILED.into(),
-            other => imap_failed(other),
+            other => fetch_failed(other),
         })
     }
 
@@ -669,6 +687,48 @@ fn plain_email(email: &str) -> bool {
     well_formed
         && email.len() <= 254
         && !email.contains(|c: char| c.is_whitespace() || c.is_control() || "<>,;:\"()[]\\".contains(c))
+}
+
+enum Download {
+    Body(Vec<u8>),
+    Skipped(&'static str),
+}
+
+async fn download<S: ImapSession>(
+    session: &mut S,
+    mailbox: &engine::Mailbox,
+    uid: engine::Uid,
+) -> engine::Result<Download> {
+    let state = match session.select(&mailbox.name).await {
+        Err(engine::Error::NotFound(_)) => return Ok(Download::Skipped(SKIPPED_GONE)),
+        other => other?,
+    };
+    if mailbox.sync.is_some_and(|s| s.uid_validity != state.uid_validity) {
+        return Ok(Download::Skipped(SKIPPED_REBUILT));
+    }
+    let size = match session.fetch_structures(&[uid]).await {
+        Err(engine::Error::NotFound(_)) => None,
+        other => other?.first().map(|structure| structure.size),
+    };
+    match size {
+        None => return Ok(Download::Skipped(SKIPPED_GONE)),
+        Some(size) if size > u64::from(FETCH_MAX_BYTES) => return Ok(Download::Skipped(SKIPPED_TOO_LARGE)),
+        Some(_) => {}
+    }
+    match session.fetch_body_chunk(uid, 0, FETCH_MAX_BYTES + 1).await {
+        Err(engine::Error::NotFound(_)) => Ok(Download::Skipped(SKIPPED_GONE)),
+        Ok(raw) if raw.len() as u64 > u64::from(FETCH_MAX_BYTES) => Ok(Download::Skipped(SKIPPED_TOO_LARGE)),
+        other => other.map(Download::Body),
+    }
+}
+
+/// Never the error itself: an IMAP error can quote the server, and with it a message.
+fn fetch_failed(error: engine::Error) -> String {
+    match error {
+        engine::Error::Auth(_) => "The mail server turned this account's sign-in away.".into(),
+        engine::Error::Network(_) => "The mail server could not be reached. Try again in a minute.".into(),
+        _ => "The mail server could not send the message.".into(),
+    }
 }
 
 /// Never the error itself: an IMAP error can quote the server, and with it a message.

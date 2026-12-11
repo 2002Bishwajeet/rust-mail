@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use engine::{Account, AccountId, TlsMode};
 use mail_pgp::{Fingerprint, SecretKeyStore};
@@ -55,7 +56,7 @@ fn serve(keys: &dyn KeySource) -> Result<(), String> {
     } else {
         store.secret_keys().map_err(|e| e.to_string())?
     };
-    let mut server = MailServer::new(store, KeyringConnect { tls: tls_config() });
+    let mut server = MailServer::new(store, KeyringConnect::new(tls_config()));
     if !accounts.is_empty() {
         server = server.with_decryption(accounts, StoredKeys(secret_keys));
     }
@@ -99,10 +100,25 @@ impl SecretKeyStore for StoredKeys {
     }
 }
 
-/// Signs in with the account's password from the OS keyring.
+/// Signs in with the account's password from the OS keyring. A refused sign-in is remembered
+/// until the process exits, because retrying a refused password risks locking the account.
 #[derive(Clone)]
 struct KeyringConnect {
     tls: Arc<ClientConfig>,
+    refused: Arc<Mutex<HashSet<AccountId>>>,
+}
+
+impl KeyringConnect {
+    fn new(tls: Arc<ClientConfig>) -> Self {
+        Self {
+            tls,
+            refused: Arc::default(),
+        }
+    }
+
+    fn refused(&self) -> std::sync::MutexGuard<'_, HashSet<AccountId>> {
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Connect for KeyringConnect {
@@ -114,10 +130,19 @@ impl Connect for KeyringConnect {
                 "only IMAP over TLS (port 993) is supported".into(),
             ));
         }
+        if self.refused().contains(&account.id) {
+            return Err(engine::Error::Auth(
+                "the sign-in was refused earlier; fix the password in the app and restart".into(),
+            ));
+        }
         let password =
             mail_store::account_password(account.id).map_err(|e| engine::Error::Auth(e.to_string()))?;
         let mut session = imap::Session::connect(&account.host, account.port, self.tls.clone()).await?;
-        engine::ImapSession::login(&mut session, &account.username, &password).await?;
+        let signed_in = engine::ImapSession::login(&mut session, &account.username, &password).await;
+        if matches!(signed_in, Err(engine::Error::Auth(_))) {
+            self.refused().insert(account.id);
+        }
+        signed_in?;
         Ok(session)
     }
 }
@@ -145,7 +170,45 @@ fn tls_config() -> Arc<ClientConfig> {
 
 #[cfg(test)]
 mod tests {
+    use engine::{Identities, Identity};
+
     use super::*;
+
+    fn account(tls: TlsMode) -> Account {
+        Account {
+            id: AccountId(1),
+            host: "imap.example.com".into(),
+            port: 143,
+            tls,
+            username: "ada".into(),
+            identities: Identities::new(Identity {
+                name: None,
+                email: "ada@example.com".into(),
+                reply_to: None,
+                signature: String::new(),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn keyring_connect_refuses_accounts_without_implicit_tls() {
+        let connect = KeyringConnect::new(tls_config());
+        for tls in [TlsMode::StartTls, TlsMode::Plain] {
+            let error = connect.connect(&account(tls)).await.err();
+            assert!(
+                matches!(error, Some(engine::Error::Network(_))),
+                "{tls:?}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn keyring_connect_fails_fast_for_an_account_whose_sign_in_was_refused() {
+        let connect = KeyringConnect::new(tls_config());
+        connect.refused().insert(AccountId(1));
+        let error = connect.connect(&account(TlsMode::Implicit)).await.err();
+        assert!(matches!(error, Some(engine::Error::Auth(_))), "{error:?}");
+    }
 
     #[test]
     fn decryption_is_off_without_a_setting() {
