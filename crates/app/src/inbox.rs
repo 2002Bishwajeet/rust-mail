@@ -1003,20 +1003,16 @@ fn mailboxes(mail: &Mail) -> Vec<MailboxEntry> {
     let mut entries = Vec::new();
     for state in mail.accounts() {
         let account = state.account.id;
-        let unread = store.unread_counts(account).unwrap_or_default();
         let mut mailboxes: Vec<_> = store
-            .mailboxes(account)
+            .mailboxes_with_unread(account)
             .unwrap_or_default()
             .into_iter()
-            .map(|(id, mailbox)| MailboxEntry {
+            .map(|(id, mailbox, unread)| MailboxEntry {
                 account,
                 id,
                 role: mailbox.role,
                 uid_validity: mailbox.sync.map(|sync| sync.uid_validity),
-                unread: unread
-                    .iter()
-                    .find(|(counted, _)| *counted == id)
-                    .map_or(0, |(_, count)| *count),
+                unread,
                 name: mailbox.name,
             })
             .collect();

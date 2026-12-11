@@ -33,7 +33,7 @@ const MESSAGE_COLUMNS: &str = "m.id, c.mailbox_id, m.thread_id, m.body_fetched, 
 const FIRST_COPY: &str = "JOIN mailbox_messages c ON c.rowid = \
     (SELECT min(rowid) FROM mailbox_messages WHERE message_id = m.id)";
 
-const MAILBOX_COLUMNS: &str =
+pub(crate) const MAILBOX_COLUMNS: &str =
     "b.id, b.name, b.delimiter, b.role, b.uid_validity, b.uid_next, b.message_count, b.highest_modseq";
 
 impl Store {
@@ -649,7 +649,7 @@ fn match_expression(query: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" "))
 }
 
-fn stored_mailbox(row: &Row) -> rusqlite::Result<(MailboxId, Mailbox)> {
+pub(crate) fn stored_mailbox(row: &Row) -> rusqlite::Result<(MailboxId, Mailbox)> {
     let sync = match (row.get(4)?, row.get(5)?) {
         (Some(validity), Some(next)) => Some(SyncState {
             uid_validity: non_zero(UidValidity::new(validity))?,

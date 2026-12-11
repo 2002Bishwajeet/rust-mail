@@ -177,7 +177,7 @@ fn a_threads_messages_in_the_mailbox_come_oldest_first_with_their_copy_there() {
 }
 
 #[test]
-fn unread_counts_count_unseen_messages_per_mailbox() {
+fn each_mailbox_comes_with_its_unseen_messages_counted() {
     let mut fixture = open();
     let mut seen = at(2, "Seen", 200);
     seen.flags = Flags {
@@ -192,9 +192,17 @@ fn unread_counts_count_unseen_messages_per_mailbox() {
         .store
         .save_mailbox(AccountId(1), &mailbox("Sent"))
         .unwrap();
-    let mut counts = fixture.store.unread_counts(AccountId(1)).unwrap();
-    counts.sort();
-    assert_eq!(counts, [(fixture.inbox, 2), (sent, 0)]);
+    let counts: Vec<_> = fixture
+        .store
+        .mailboxes_with_unread(AccountId(1))
+        .unwrap()
+        .into_iter()
+        .map(|(id, mailbox, unread)| (id, mailbox.name, unread))
+        .collect();
+    assert_eq!(
+        counts,
+        [(fixture.inbox, "INBOX".into(), 2), (sent, "Sent".into(), 0)]
+    );
 }
 
 #[test]

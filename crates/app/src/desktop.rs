@@ -124,7 +124,10 @@ pub fn set_viewing(mailbox: Option<MailboxId>, cx: &mut App) {
 
 /// The unread count the tray shows.
 pub fn set_unread(count: usize, cx: &mut App) {
-    if cx.has_global::<Desktop>() {
+    if cx
+        .try_global::<Desktop>()
+        .is_some_and(|desktop| desktop.unread != count)
+    {
         cx.global_mut::<Desktop>().unread = count;
         update_tray(cx);
     }
@@ -487,6 +490,23 @@ mod tests {
         }
         let newsletters = crate::demo::NEWSLETTERS.len();
         assert_eq!(counts, [0, newsletters, 2 * newsletters]);
+    }
+
+    #[gpui_kit::test]
+    async fn mail_read_elsewhere_withdraws_its_notification(cx: &mut gpui_kit::TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::scratch(directory.path());
+        let (mail, alert) = cx.update(|cx| {
+            cx.set_global(desktop());
+            let mail = crate::Mail::open(profile, cx).unwrap();
+            crate::keep_mail(mail.clone(), cx);
+            let alerts = cx.global_mut::<Desktop>().notifier.arrived(&[new_mail(1)], None);
+            (mail, alerts[0].id)
+        });
+        let gone = InboxChange::Gone(vec![new_mail(1).key]);
+        mail.update(cx, |_, cx| cx.emit(crate::MailEvent::Inbox(gone)));
+        let still_wanted = cx.update(|cx| cx.global_mut::<Desktop>().notifier.shown(alert));
+        assert!(!still_wanted);
     }
 
     #[test]

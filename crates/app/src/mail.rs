@@ -230,22 +230,16 @@ impl Mail {
 
     /// Unread messages in every account's Inbox, as the tray counts them.
     pub fn inbox_unread(&self) -> usize {
-        let mut unread = 0;
-        for state in &self.accounts {
-            let account = state.account.id;
-            let mailboxes = self.store.mailboxes(account).unwrap_or_default();
-            let counts = self.store.unread_counts(account).unwrap_or_default();
-            unread += counts
-                .iter()
-                .filter(|(id, _)| {
-                    mailboxes
-                        .iter()
-                        .any(|(inbox, mailbox)| inbox == id && mailbox.role == Some(MailboxRole::Inbox))
-                })
-                .map(|(_, count)| count)
-                .sum::<usize>();
-        }
-        unread
+        self.accounts
+            .iter()
+            .flat_map(|state| {
+                self.store
+                    .mailboxes_with_unread(state.account.id)
+                    .unwrap_or_default()
+            })
+            .filter(|(_, mailbox, _)| mailbox.role == Some(MailboxRole::Inbox))
+            .map(|(_, _, unread)| unread)
+            .sum()
     }
 
     /// Whether a sync or a body download is under way.

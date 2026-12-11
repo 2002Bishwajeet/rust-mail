@@ -1,9 +1,9 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use engine::{AccountId, Address, MailboxId, MessageId, ThreadId, Uid};
+use engine::{AccountId, Address, Mailbox, MailboxId, MessageId, ThreadId, Uid};
 use rusqlite::params_from_iter;
 
-use crate::messages::{FLAGGED, SEEN, decode_addresses, non_zero};
+use crate::messages::{FLAGGED, MAILBOX_COLUMNS, SEEN, decode_addresses, non_zero, stored_mailbox};
 use crate::{Result, Store};
 
 /// A thread as one mailbox lists it: its newest message there, and what its messages there are.
@@ -79,14 +79,17 @@ impl Store {
         Ok(found)
     }
 
-    /// How many messages of each mailbox of `account` are unread.
-    pub fn unread_counts(&self, account: AccountId) -> Result<Vec<(MailboxId, usize)>> {
+    /// The mailboxes of `account` by name, each with how many of its messages are unread.
+    pub fn mailboxes_with_unread(&self, account: AccountId) -> Result<Vec<(MailboxId, Mailbox, usize)>> {
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT b.id, (SELECT count(*) FROM mailbox_messages c
+            "SELECT {MAILBOX_COLUMNS}, (SELECT count(*) FROM mailbox_messages c
                  WHERE c.mailbox_id = b.id AND c.flags & {SEEN} = 0)
-             FROM mailboxes b WHERE b.account_id = ?1"
+             FROM mailboxes b WHERE b.account_id = ?1 ORDER BY b.name"
         ))?;
-        let rows = stmt.query_map([account.0], |row| Ok((MailboxId(row.get(0)?), row.get(1)?)))?;
+        let rows = stmt.query_map([account.0], |row| {
+            let (id, mailbox) = stored_mailbox(row)?;
+            Ok((id, mailbox, row.get(8)?))
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
