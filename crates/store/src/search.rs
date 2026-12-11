@@ -50,17 +50,22 @@ impl Store {
     }
 
     /// Adds the server's `hits` that `found` lacks: as the stored message when the store holds
-    /// it, else as they are. What was found stays, so a server search only widens the results.
+    /// it under the same UIDVALIDITY, else as they are. What was found stays, so a server search only widens the results.
     pub fn widen(&self, found: &mut Found, hits: Vec<ServerHit>) -> Result<()> {
         let mut stored = self.conn.prepare_cached(&format!(
             "SELECT {MESSAGE_COLUMNS} FROM mailbox_messages c JOIN messages m ON m.id = c.message_id
              JOIN mailboxes b ON b.id = c.mailbox_id
-             WHERE b.account_id = ?1 AND b.name = ?2 AND c.uid = ?3"
+             WHERE b.account_id = ?1 AND b.name = ?2 AND b.uid_validity = ?3 AND c.uid = ?4"
         ))?;
         for hit in hits {
             let message = stored
                 .query_row(
-                    params![hit.account.0, hit.mailbox, hit.summary.uid.get()],
+                    params![
+                        hit.account.0,
+                        hit.mailbox,
+                        hit.uid_validity.get(),
+                        hit.summary.uid.get()
+                    ],
                     stored_message,
                 )
                 .optional()?;

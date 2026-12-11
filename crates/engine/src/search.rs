@@ -55,6 +55,10 @@ pub struct Searchable<'a> {
     pub date: Option<SystemTime>,
 }
 
+/// How deep `-` and parentheses nest before further ones are dropped, so that a query can't
+/// recurse the parser, or whatever walks the query, off the stack.
+const MAX_DEPTH: usize = 32;
+
 const EVERYTHING: Query = Query::And(Vec::new());
 const NOTHING: Query = Query::Or(Vec::new());
 
@@ -62,6 +66,7 @@ impl Query {
     pub fn parse(input: &str) -> Query {
         Parser {
             tokens: tokens(input).into_iter().peekable(),
+            depth: 0,
         }
         .sequence(false)
     }
@@ -307,6 +312,8 @@ fn quoted(chars: &mut Peekable<Chars>) -> String {
 
 struct Parser {
     tokens: Peekable<std::vec::IntoIter<Token>>,
+    /// The `-` and `(` the part being parsed is inside.
+    depth: usize,
 }
 
 impl Parser {
@@ -336,15 +343,25 @@ impl Parser {
     }
 
     /// One negated or plain part; `None`, having consumed the token, for one that selects
-    /// nothing such as a dangling `OR`, and without consuming it at a closing parenthesis.
+    /// nothing such as a dangling `OR` or a `-` or `(` past [`MAX_DEPTH`], and without consuming
+    /// it at a closing parenthesis.
     fn unary(&mut self) -> Option<Query> {
-        match self.tokens.next_if(|token| *token != Token::Close)? {
+        let token = self.tokens.next_if(|token| *token != Token::Close)?;
+        if matches!(token, Token::Not | Token::Open) {
+            if self.depth == MAX_DEPTH {
+                return None;
+            }
+            self.depth += 1;
+        }
+        let part = match token {
             Token::Not => self.unary().map(not),
             Token::Open => Some(self.sequence(true)).filter(|group| !group.is_empty()),
-            Token::Or | Token::Close => None,
-            Token::Word(word) => term(&word),
-            Token::Phrase(phrase) => text(phrase),
-        }
+            Token::Or | Token::Close => return None,
+            Token::Word(word) => return term(&word),
+            Token::Phrase(phrase) => return text(phrase),
+        };
+        self.depth -= 1;
+        part
     }
 }
 
@@ -528,6 +545,27 @@ mod tests {
         assert_eq!(
             Query::parse(") OR a OR (b - ("),
             Query::Or(vec![text("a"), text("b")])
+        );
+    }
+
+    #[test]
+    fn nesting_up_to_the_limit_is_kept() {
+        let groups = format!("{}a OR b{}", "(".repeat(32), ")".repeat(32));
+        let negations = format!("{}a", "-(".repeat(16));
+        assert_eq!(
+            (Query::parse(&groups), Query::parse(&negations)),
+            (Query::Or(vec![text("a"), text("b")]), text("a"))
+        );
+    }
+
+    #[test]
+    fn nesting_past_the_limit_is_dropped_instead_of_overflowing_the_stack() {
+        let groups = format!("{}a{}", "(".repeat(100_000), ")".repeat(100_000));
+        let negations = format!("{}a", "-".repeat(100_000));
+        let negated = Query::parse(&negations);
+        assert_eq!(
+            (Query::parse(&groups), negated.for_server() == negated),
+            (text("a"), true)
         );
     }
 

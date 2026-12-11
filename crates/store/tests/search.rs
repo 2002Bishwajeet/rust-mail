@@ -3,7 +3,9 @@ mod common;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{Fixture, address, mailbox, message, open, search};
-use engine::{AccountId, Day, Flags, MessageId, MessageSummary, Query, ServerHit};
+use engine::{
+    AccountId, Day, Flags, MessageId, MessageSummary, Query, ServerHit, SyncState, Uid, UidValidity,
+};
 use mail_store::{Found, Order};
 
 fn add(fixture: &mut Fixture, messages: &[MessageSummary]) -> Vec<MessageId> {
@@ -419,13 +421,28 @@ fn hit(mailbox: &str, uid: u32, subject: &str) -> ServerHit {
     ServerHit {
         account: AccountId(1),
         mailbox: mailbox.into(),
+        uid_validity: UidValidity::new(1).unwrap(),
         summary: message(uid, subject),
     }
 }
 
+/// A store whose INBOX was last synced under UIDVALIDITY 1.
+fn synced() -> Fixture {
+    let mut fixture = open();
+    let mut inbox = mailbox("INBOX");
+    inbox.sync = Some(SyncState {
+        uid_validity: UidValidity::new(1).unwrap(),
+        uid_next: Uid::new(10).unwrap(),
+        message_count: 3,
+        highest_modseq: None,
+    });
+    fixture.store.save_mailbox(AccountId(1), &inbox).unwrap();
+    fixture
+}
+
 #[test]
 fn widening_adds_what_only_the_server_found_after_the_local_results() {
-    let mut fixture = open();
+    let mut fixture = synced();
     let ids = add(
         &mut fixture,
         &[message(1, "Invoice"), message(2, "Lunch"), message(3, "Notes")],
@@ -446,12 +463,29 @@ fn widening_adds_what_only_the_server_found_after_the_local_results() {
 
 #[test]
 fn a_server_hit_in_an_unknown_mailbox_is_kept_as_it_came() {
-    let mut fixture = open();
+    let mut fixture = synced();
     add(&mut fixture, &[message(1, "Invoice")]);
     let mut found = find(&fixture, "invoice", Order::Relevance);
     let other = hit("Lists/rust", 1, "Invoice");
     fixture.store.widen(&mut found, vec![other.clone()]).unwrap();
     assert_eq!(found.server, [other]);
+}
+
+#[test]
+fn a_server_hit_under_another_uid_validity_is_kept_as_it_came() {
+    let mut fixture = synced();
+    add(&mut fixture, &[message(1, "Invoice"), message(5, "Lunch")]);
+    let mut found = find(&fixture, "invoice", Order::Relevance);
+    let local = id_list(&found.messages);
+    let renumbered = ServerHit {
+        uid_validity: UidValidity::new(2).unwrap(),
+        ..hit("INBOX", 5, "Invoice, renumbered")
+    };
+    fixture.store.widen(&mut found, vec![renumbered.clone()]).unwrap();
+    assert_eq!(
+        (id_list(&found.messages), found.server),
+        (local, vec![renumbered])
+    );
 }
 
 #[test]
