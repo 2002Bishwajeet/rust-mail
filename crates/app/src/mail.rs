@@ -443,7 +443,7 @@ impl Mail {
                         SyncEvent::Progress { .. } => Status::Syncing,
                         SyncEvent::Watching => Status::UpToDate,
                         SyncEvent::Retrying { .. } => Status::Offline,
-                        SyncEvent::Refused { action, error } => {
+                        SyncEvent::Refused { action, error, .. } => {
                             cx.emit(MailEvent::Problem(refusal(&action, &error)));
                             continue;
                         }
@@ -953,9 +953,11 @@ mod tests {
             messages: messages(1),
             to: "Trash".into(),
         };
+        let error = Error::Protocol("NO [OVERQUOTA] mailbox is full".into());
         let refused = SyncEvent::Refused {
+            summary: to_trash.refusal(&error),
             action: to_trash,
-            error: Error::Protocol("NO [OVERQUOTA] mailbox is full".into()),
+            error,
         };
         let failed = || SyncEvent::Failed {
             mailbox: "Archive".into(),
