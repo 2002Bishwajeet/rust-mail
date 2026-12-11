@@ -994,7 +994,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn the_simplified_view_converts_a_deeply_nested_body_in_the_background(cx: &mut TestAppContext) {
-        let reader = cx.new(|_| Reader::new());
+        let reader = cx.new(Reader::new);
         reader.update(cx, |reader, cx| {
             reader.show(Some(deep_message("hostile")), cx);
             reader.toggle_simplified(cx);
@@ -1014,7 +1014,7 @@ mod tests {
             html: "<p>filler text</p>".repeat(400_000),
             remote_resources: Vec::new(),
         }));
-        let reader = cx.new(|_| Reader::new());
+        let reader = cx.new(Reader::new);
         reader.update(cx, |reader, cx| {
             reader.show(Some(message), cx);
             reader.toggle_simplified(cx);
@@ -1027,7 +1027,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn switching_messages_mid_conversion_converts_the_new_one(cx: &mut TestAppContext) {
-        let reader = cx.new(|_| Reader::new());
+        let reader = cx.new(Reader::new);
         let mut second = deep_message("second");
         second.uid = 2;
         reader.update(cx, |reader, cx| {
