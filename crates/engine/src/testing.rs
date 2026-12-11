@@ -41,6 +41,7 @@ struct State {
     section_fetches: Vec<Vec<Uid>>,
     after: Vec<(&'static str, Hook)>,
     opened: Vec<String>,
+    idle_timeouts: Vec<Duration>,
     condstore: bool,
     qresync: bool,
     idle: bool,
@@ -80,6 +81,7 @@ impl FakeServer {
                 section_fetches: Vec::new(),
                 after: Vec::new(),
                 opened: Vec::new(),
+                idle_timeouts: Vec::new(),
                 condstore: true,
                 qresync: true,
                 idle: true,
@@ -132,6 +134,11 @@ impl FakeServer {
     /// The UIDs of each `fetch_sections` since the last call.
     pub fn take_section_fetches(&self) -> Vec<Vec<Uid>> {
         std::mem::take(&mut self.lock().section_fetches)
+    }
+
+    /// The timeout of each `idle` since the last call.
+    pub fn take_idle_timeouts(&self) -> Vec<Duration> {
+        std::mem::take(&mut self.lock().idle_timeouts)
     }
 
     /// Runs `hook` once, as soon as the next `command` (`"fetch_structures"`,
@@ -201,6 +208,12 @@ impl FakeServer {
     /// from any session fail with `error`.
     pub fn fail_next(&self, command: &'static str, error: Error) {
         self.lock().failures.push((command, error));
+    }
+
+    /// Makes the next `append` of any session store the message, then fail with `error`, as a
+    /// connection lost before the server's reply does.
+    pub fn fail_after_next_append(&self, error: Error) {
+        self.lock().failures.push(("append reply", error));
     }
 
     fn injected_failure(&self, command: &str) -> Result<()> {
@@ -594,6 +607,7 @@ impl ImapSession for FakeSession {
             .mailbox_mut(mailbox)?
             .deliver(message.to_vec(), flags.clone());
         self.server.run_hook("append");
+        self.server.injected_failure("append reply")?;
         Ok(Some(uid))
     }
 
@@ -601,11 +615,8 @@ impl ImapSession for FakeSession {
         self.server.lock().idle
     }
 
-    async fn idle(
-        &mut self,
-        _timeout: Duration,
-        _wake: impl Future<Output = ()> + Send,
-    ) -> Result<IdleEvent> {
+    async fn idle(&mut self, timeout: Duration, _wake: impl Future<Output = ()> + Send) -> Result<IdleEvent> {
+        self.server.lock().idle_timeouts.push(timeout);
         self.server.injected_failure("idle")?;
         if !self.can_idle() {
             return Err(Error::Protocol("IDLE: unknown command".into()));

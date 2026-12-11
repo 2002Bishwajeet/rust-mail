@@ -1,9 +1,14 @@
+use std::time::{Duration, SystemTime};
+
 use crate::imap::delete_messages;
 use crate::sync::stored_mailbox;
 use crate::{
     AccountId, DraftSave, Error, Flags, ImapSession, LocalStore, Mailbox, Result, SavedDraft, StoreMode,
     SyncState, Uid, UidValidity, delete_draft, save_draft,
 };
+
+const FIRST_RETRY: Duration = Duration::from_secs(60);
+const MAX_DEFERRALS: u32 = 6;
 
 /// Messages of one mailbox, by their UIDs under its UIDVALIDITY.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,12 +61,79 @@ impl Action {
             Self::AppendDraft { .. } => None,
         }
     }
+
+    /// What to tell the user when the server refused the action for `error`, such as
+    /// "Couldn't move 3 messages to Archive: mailbox is over quota".
+    pub fn refusal(&self, error: &Error) -> String {
+        let what = match self {
+            Self::Flag {
+                messages,
+                mode,
+                flags,
+            } => {
+                let n = count(messages);
+                match (mode, flags.seen, flags.flagged) {
+                    (StoreMode::Add, true, false) => format!("mark {n} as read"),
+                    (StoreMode::Remove, true, false) => format!("mark {n} as unread"),
+                    (StoreMode::Add, false, true) => format!("star {n}"),
+                    (StoreMode::Remove, false, true) => format!("unstar {n}"),
+                    _ => format!("change the flags of {n}"),
+                }
+            }
+            Self::Move { messages, to } => format!("move {} to {to}", count(messages)),
+            Self::Delete { messages } => format!("delete {}", count(messages)),
+            Self::AppendDraft { .. } => "save the draft".to_owned(),
+        };
+        format!("Couldn't {what}: {}", reason(error))
+    }
+}
+
+fn count(messages: &Messages) -> String {
+    match messages.uids.len() {
+        1 => "1 message".to_owned(),
+        n => format!("{n} messages"),
+    }
+}
+
+/// The RFC 5530 response codes a refusal names, in words.
+const REASONS: [(&str, &str); 7] = [
+    ("[OVERQUOTA]", "mailbox is over quota"),
+    ("[NOPERM]", "no permission"),
+    ("[INUSE]", "mailbox is in use"),
+    ("[UNAVAILABLE]", "mailbox is unavailable"),
+    ("[TRYCREATE]", "mailbox doesn't exist"),
+    ("[NONEXISTENT]", "mailbox doesn't exist"),
+    ("[LIMIT]", "a server limit was reached"),
+];
+
+fn reason(error: &Error) -> &'static str {
+    let text = error.to_string().to_ascii_uppercase();
+    if let Some((_, reason)) = REASONS.iter().find(|(code, _)| text.contains(code)) {
+        return reason;
+    }
+    match error {
+        Error::UidValidityChanged { .. } => "the mailbox changed on the server",
+        Error::NotFound(_) => "mailbox not found",
+        _ => "the server refused",
+    }
+}
+
+/// An action waiting in the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queued {
+    pub id: u64,
+    pub action: Action,
+    /// How many times the server turned it away for now ([`Error::Deferred`]).
+    pub deferrals: u32,
+    /// Not to be tried again before then.
+    pub retry_at: Option<SystemTime>,
 }
 
 /// What [`replay`] did besides the actions it made.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Replay {
-    /// Actions the server refused, dropped from the queue, each with its error.
+    /// Actions the server refused, or turned away for now too often, each with its error. They
+    /// left the queue, except draft saves, which the store keeps as failed with their message.
     pub refused: Vec<(Action, Error)>,
     /// The mailboxes moves put messages in. Until synced, e.g. with
     /// [`sync_mailbox`](crate::sync_mailbox), they hold those messages without a UID, so a body
@@ -72,12 +144,21 @@ pub struct Replay {
     pub undeleted: Vec<u64>,
     /// The error that stopped the replay, leaving the action it hit and the later ones queued.
     pub stopped: Option<Error>,
+    /// When the action holding back the queue, turned away for now, is due to be tried again.
+    pub retry_at: Option<SystemTime>,
 }
 
 /// Makes the actions queued for `account` on the server, oldest first, dequeuing each once
 /// made. Stops at the first `Network`, `Auth`, `Busy` or `TooManyConnections` error, or store
-/// error. An action the server refuses is dropped and reported. The store already shows the
-/// action as made, so its mailbox needs a full compare: with CONDSTORE any later sync makes one, without it only
+/// error.
+///
+/// An action the server turns away for now ([`Error::Deferred`]) stays queued, and holds back
+/// the later ones, until a replay after its retry time ([`Replay::retry_at`]), which doubles
+/// from one minute. The
+/// sixth time it is turned away, it counts as refused. A refused action is reported and given up
+/// ([`LocalStore::give_up`]): a draft save is kept as failed, and a move's messages return to
+/// their mailbox. The store still shows the effect a refused action had there, so the mailbox
+/// needs a full compare: with CONDSTORE any later sync makes one, without it only
 /// [`sync_account`](crate::sync_account) and the next pass of
 /// [`watch_inbox`](crate::watch_inbox) do.
 ///
@@ -96,15 +177,31 @@ async fn replay_into(
     account: AccountId,
     done: &mut Replay,
 ) -> Result<()> {
-    while let Some((id, action)) = store.next_action(account)? {
+    let now = SystemTime::now();
+    while let Some(queued) = store.next_action(account)? {
+        if let Some(at) = queued.retry_at.filter(|&at| at > now) {
+            done.retry_at = Some(at);
+            return Ok(());
+        }
+        let Queued {
+            id,
+            action,
+            deferrals,
+            ..
+        } = queued;
         let saved = match perform(imap, &action).await {
             Ok(saved) => saved,
             Err(error) if error.ends_session() => return Err(error),
+            Err(Error::Deferred(_)) if deferrals + 1 < MAX_DEFERRALS => {
+                let retry_at = SystemTime::now() + FIRST_RETRY.saturating_mul(1 << deferrals);
+                done.retry_at = Some(retry_at);
+                return store.defer(id, deferrals + 1, retry_at);
+            }
             Err(error) => {
                 if let Some(messages) = action.messages() {
                     forget_sync_state(store, account, &messages.mailbox)?;
                 }
-                store.dequeue(id)?;
+                store.give_up(id, &error)?;
                 done.refused.push((action, error));
                 continue;
             }
@@ -204,4 +301,61 @@ fn forget_sync_state(store: &mut impl LocalStore, account: AccountId, name: &str
         store.save_mailbox(account, &Mailbox { sync, ..mailbox })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inbox(uids: &[u32]) -> Messages {
+        Messages {
+            mailbox: "INBOX".into(),
+            uid_validity: UidValidity::new(1).unwrap(),
+            uids: uids.iter().filter_map(|&n| Uid::new(n)).collect(),
+        }
+    }
+
+    #[test]
+    fn refused_archive_says_how_many_messages_and_why() {
+        let archive = Action::Move {
+            messages: inbox(&[1, 2, 3]),
+            to: "Archive".into(),
+        };
+        let over_quota = Error::Deferred("[OVERQUOTA] IMAP MOVE failed: NO mailbox full".into());
+        assert_eq!(
+            archive.refusal(&over_quota),
+            "Couldn't move 3 messages to Archive: mailbox is over quota"
+        );
+    }
+
+    #[test]
+    fn refused_mark_as_read_of_one_message_says_so() {
+        let read = Action::Flag {
+            messages: inbox(&[1]),
+            mode: StoreMode::Add,
+            flags: Flags {
+                seen: true,
+                ..Flags::default()
+            },
+        };
+        let refused = Error::Protocol("[NOPERM] IMAP STORE failed: NO read-only".into());
+        assert_eq!(
+            read.refusal(&refused),
+            "Couldn't mark 1 message as read: no permission"
+        );
+    }
+
+    #[test]
+    fn refused_draft_save_without_a_known_code_says_the_server_refused() {
+        let save = Action::AppendDraft {
+            draft: 1,
+            message: Vec::new(),
+            replaces: Vec::new(),
+        };
+        let refused = Error::Protocol("IMAP APPEND failed: NO nope".into());
+        assert_eq!(
+            save.refusal(&refused),
+            "Couldn't save the draft: the server refused"
+        );
+    }
 }
