@@ -15,8 +15,8 @@ use gpui_kit::component::sidebar::{Sidebar, SidebarGroup, SidebarMenu, SidebarMe
 use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, ScrollStrategy, SharedString, Styled as _, Subscription, Task, Window,
-    actions, div, prelude::FluentBuilder as _,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window, actions, div,
+    prelude::FluentBuilder as _,
 };
 use jiff::tz::TimeZone;
 use mail_store::{StoredMessage, ThreadRow};
@@ -25,7 +25,8 @@ use crate::components::{MailboxRow, ToolbarButton};
 use crate::mail::{BodyState, Mail, MailEvent};
 use crate::palette::{self, Entry, Run};
 use crate::reader::{
-    Body, OpenMessage, Reader, ReaderEvent, ThreadEntry, ToggleRemoteContent, ToggleSimplified,
+    Body, NextInThread, OpenMessage, PreviousInThread, Reader, ReaderEvent, ThreadEntry, ToggleRemoteContent,
+    ToggleSimplified,
 };
 use crate::setup::{AccountSetup, SetupEvent};
 use crate::theme::{self, StyledText as _, TextRole};
@@ -66,6 +67,8 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("k", SelectUp, Some(LIST_KEY_CONTEXT)),
         KeyBinding::new("i", ToggleRemoteContent, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("v", ToggleSimplified, Some(TYPING_FREE_CONTEXT)),
+        KeyBinding::new("n", NextInThread, Some(TYPING_FREE_CONTEXT)),
+        KeyBinding::new("p", PreviousInThread, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("e", Archive, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("#", Delete, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new("s", ToggleFlag, Some(TYPING_FREE_CONTEXT)),
@@ -73,6 +76,13 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("/", FocusSearch, Some(TYPING_FREE_CONTEXT)),
         KeyBinding::new(PALETTE_KEY, OpenPalette, Some(WINDOW_KEY_CONTEXT)),
     ]);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Listing {
+    Nothing,
+    Mailbox(MailboxId),
+    Search(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +133,7 @@ pub struct Inbox {
     mail: Entity<Mail>,
     mailboxes: Vec<MailboxEntry>,
     current: Option<MailboxId>,
+    listing: Listing,
     list: Entity<ListState<ThreadList>>,
     reader: Entity<Reader>,
     search: Entity<InputState>,
@@ -151,6 +162,7 @@ impl Inbox {
             mail,
             mailboxes: Vec::new(),
             current: None,
+            listing: Listing::Nothing,
             list,
             reader,
             search,
@@ -235,28 +247,44 @@ impl Inbox {
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value();
-        let viewing = self.current.filter(|_| query.trim().is_empty());
+        let listing = match self.current {
+            _ if !query.trim().is_empty() => Listing::Search(query.trim().to_owned()),
+            Some(mailbox) => Listing::Mailbox(mailbox),
+            None => Listing::Nothing,
+        };
+        let viewing = match listing {
+            Listing::Mailbox(mailbox) => Some(mailbox),
+            Listing::Search(_) | Listing::Nothing => None,
+        };
         crate::desktop::set_viewing(viewing, cx);
         let store = self.mail.read(cx).store();
-        let rows = if !query.trim().is_empty() {
-            let found = store.search(&query, SEARCH_RESULTS).unwrap_or_default();
-            Rows::Found(found.into_iter().map(thread_list::found).collect())
-        } else if let Some(mailbox) = self.current {
-            Rows::Mailbox(mailbox, store.threads(mailbox).unwrap_or_default())
-        } else {
-            Rows::Found(Vec::new())
+        let rows = match listing {
+            Listing::Search(_) => {
+                let found = store.search(&query, SEARCH_RESULTS).unwrap_or_default();
+                Rows::Found(found.into_iter().map(thread_list::found).collect())
+            }
+            Listing::Mailbox(mailbox) => Rows::Mailbox(mailbox, store.threads(mailbox).unwrap_or_default()),
+            Listing::Nothing => Rows::Found(Vec::new()),
         };
+        let unchanged = self.listing == listing;
+        let new_search = !unchanged && matches!(listing, Listing::Search(_));
+        self.listing = listing;
         self.list.update(cx, |list, cx| {
             let before = list.selected_index().map(|index| index.row);
             let selected = before.and_then(|row| list.delegate_mut().row(row, cx).cloned());
             list.delegate_mut().set_rows(rows);
             let rows = list.delegate().len();
-            let after = selected
-                .and_then(|row| list.delegate().index_of(&row))
-                .or(before.map(|row| row.min(rows.saturating_sub(1))))
-                .or(Some(0))
-                .filter(|_| rows > 0);
+            let kept = selected
+                .filter(|_| !new_search)
+                .and_then(|row| list.delegate().index_of(&row));
+            let in_its_place = before
+                .filter(|_| unchanged)
+                .map(|row| row.min(rows.saturating_sub(1)));
+            let after = kept.or(in_its_place).or(Some(0)).filter(|_| rows > 0);
             list.set_selected_index(after.map(IndexPath::new), window, cx);
+            if after != before || !unchanged {
+                list.scroll_to_selected_item(window, cx);
+            }
             cx.notify();
         });
         self.show_selected(cx);
@@ -424,9 +452,6 @@ impl Inbox {
             list.focus(window, cx);
         });
         self.refresh(window, cx);
-        self.list.update(cx, |list, cx| {
-            list.scroll_to_item(IndexPath::new(0), ScrollStrategy::Top, window, cx)
-        });
     }
 
     fn open_setup(&mut self, cancellable: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -458,6 +483,7 @@ impl Inbox {
         match event {
             MailEvent::Changed => self.reload(window, cx),
             MailEvent::Body(_) => self.show_selected(cx),
+            MailEvent::Problem(problem) => window.push_notification(problem.clone(), cx),
             MailEvent::Inbox(_) => {}
         }
     }
@@ -679,6 +705,8 @@ impl Inbox {
             Entry::action("Flag or unflag", ToggleFlag),
             Entry::action("Mark as read or unread", ToggleRead),
             Entry::action("Search", FocusSearch),
+            Entry::action("Next message in the thread", NextInThread),
+            Entry::action("Previous message in the thread", PreviousInThread),
             Entry::action("Simplified view", ToggleSimplified),
             Entry::action("Load or block remote content", ToggleRemoteContent),
             Entry::action("Add an account", AddAccount),
@@ -877,6 +905,14 @@ impl Render for Inbox {
             }))
             .on_action(cx.listener(|this, _: &ToggleSimplified, _, cx| {
                 this.reader.update(cx, |reader, cx| reader.toggle_simplified(cx));
+            }))
+            .on_action(cx.listener(|this, _: &NextInThread, _, cx| {
+                this.reader
+                    .update(cx, |reader, cx| reader.open_in_thread(true, cx));
+            }))
+            .on_action(cx.listener(|this, _: &PreviousInThread, _, cx| {
+                this.reader
+                    .update(cx, |reader, cx| reader.open_in_thread(false, cx));
             }))
             .on_action(cx.listener(Self::archive))
             .on_action(cx.listener(Self::delete))

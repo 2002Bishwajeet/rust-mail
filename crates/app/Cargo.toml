@@ -43,6 +43,7 @@ notify-rust = "4.19"
 zbus = { version = "6", default-features = false, features = ["default-rt"] }
 
 [dev-dependencies]
+fixture = { path = "../fixture" }
 gpui-kit = { version = "=0.13.0", features = ["test-support"] }
 tempfile = "3"
 

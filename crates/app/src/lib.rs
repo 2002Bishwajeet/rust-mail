@@ -32,7 +32,8 @@ pub use mail::{Mail, MailEvent};
 pub use mail_render::Remote;
 pub use profile::Profile;
 pub use reader::{
-    Body, BodyView, OpenMessage, Reader, ReaderEvent, ThreadEntry, ToggleRemoteContent, ToggleSimplified,
+    Body, BodyView, NextInThread, OpenMessage, PreviousInThread, Reader, ReaderEvent, ThreadEntry,
+    ToggleRemoteContent, ToggleSimplified,
 };
 
 /// Installs the product theme and binds the app's keys. Call once after `gpui_kit::init`.
@@ -70,7 +71,7 @@ pub fn keep_mail(mail: Entity<Mail>, cx: &mut App) {
     cx.subscribe(&mail, |mail, event: &MailEvent, cx| match event {
         MailEvent::Changed => desktop::set_unread(mail.read(cx).inbox_unread(), cx),
         MailEvent::Inbox(change) => desktop::mail_changed(change.clone(), cx),
-        MailEvent::Body(_) => {}
+        MailEvent::Body(_) | MailEvent::Problem(_) => {}
     })
     .detach();
     cx.set_global(KeptMail(mail));

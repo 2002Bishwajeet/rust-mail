@@ -4,14 +4,14 @@
 //! own. The UI reads the store directly, except for bodies ([`Bodies`]), and hears about changes
 //! as [`MailEvent`]s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use engine::{
     Account, AccountId, Action, Error, Identities, Identity, ImapSession as _, InboxChange, InboxChanges,
-    MailboxRole, MessageId, SyncEvent, TlsMode, fetch_body, watch_inbox,
+    MailboxRole, MessageId, Messages, StoreMode, SyncEvent, TlsMode, fetch_body, watch_inbox,
 };
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Task};
 use imap::Session;
@@ -94,6 +94,9 @@ pub enum MailEvent {
     Body(MessageId),
     /// Sync stored new mail in an Inbox, or saw Inbox mail read, moved or deleted.
     Inbox(InboxChange),
+    /// The server refused a change, which is undone at the next sync, or a mailbox didn't sync:
+    /// a sentence saying which and why.
+    Problem(String),
 }
 
 /// A message body, or why it isn't here yet.
@@ -159,6 +162,7 @@ pub struct Mail {
     bodies: Bodies,
     accounts: Vec<AccountState>,
     fetches: HashMap<MessageId, Fetch>,
+    announced_failures: HashSet<(AccountId, String)>,
     runtime: Option<Runtime>,
     reports: UnboundedSender<Report>,
     _listening: Task<()>,
@@ -197,6 +201,7 @@ impl Mail {
                 bodies,
                 accounts: Vec::new(),
                 fetches: HashMap::new(),
+                announced_failures: HashSet::new(),
                 runtime: None,
                 reports,
                 _listening: listening,
@@ -444,7 +449,18 @@ impl Mail {
                         SyncEvent::Progress { .. } => Status::Syncing,
                         SyncEvent::Watching => Status::UpToDate,
                         SyncEvent::Retrying { .. } => Status::Offline,
-                        SyncEvent::Failed { .. } | SyncEvent::Refused { .. } => continue,
+                        SyncEvent::Refused { action, error } => {
+                            cx.emit(MailEvent::Problem(refusal(&action, &error)));
+                            continue;
+                        }
+                        SyncEvent::Failed { mailbox, error } => {
+                            if self.announced_failures.insert((account, mailbox.clone())) {
+                                let email = self.email(account).unwrap_or_default();
+                                let problem = format!("Couldn't sync {mailbox} for {email}: {error}");
+                                cx.emit(MailEvent::Problem(problem));
+                            }
+                            continue;
+                        }
                     };
                     if status == Status::UpToDate {
                         self.fetches.retain(|_, fetch| !matches!(fetch, Fetch::Offline));
@@ -482,6 +498,11 @@ impl Mail {
         cx.notify();
     }
 
+    fn email(&self, account: AccountId) -> Option<String> {
+        let state = self.accounts.iter().find(|state| state.account.id == account)?;
+        Some(state.email())
+    }
+
     fn set_status(&mut self, account: AccountId, status: Status) {
         if let Some(state) = self.accounts.iter_mut().find(|state| state.account.id == account) {
             state.status = status;
@@ -498,6 +519,33 @@ impl Mail {
     ) {
         self.receive(vec![Report::Body(account, message, result)], cx);
     }
+}
+
+fn refusal(action: &Action, error: &Error) -> String {
+    let count = |messages: &Messages| match messages.uids.len() {
+        1 => "1 message".to_owned(),
+        count => format!("{count} messages"),
+    };
+    let asked = match action {
+        Action::Move { messages, to } => format!("move {} to {to}", count(messages)),
+        Action::Delete { messages } => format!("delete {} for good", count(messages)),
+        Action::Flag {
+            messages,
+            mode,
+            flags,
+        } => {
+            let messages = count(messages);
+            match (mode, flags.seen, flags.flagged) {
+                (StoreMode::Add, true, false) => format!("mark {messages} as read"),
+                (StoreMode::Remove, true, false) => format!("mark {messages} as unread"),
+                (StoreMode::Add, false, true) => format!("flag {messages}"),
+                (StoreMode::Remove, false, true) => format!("unflag {messages}"),
+                _ => format!("change the flags of {messages}"),
+            }
+        }
+        Action::AppendDraft { .. } => "save a draft".to_owned(),
+    };
+    format!("The server refused to {asked}: {error}")
 }
 
 fn same_login(one: &Account, other: &Account) -> bool {
@@ -674,7 +722,7 @@ async fn fetch_on(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use gpui_kit::TestAppContext;
@@ -883,6 +931,83 @@ mod tests {
         }]);
         mail.update(cx, |mail, cx| mail.receive(vec![Report::Inbox(gone.clone())], cx));
         assert_eq!(heard.take(), Some(MailEvent::Inbox(gone)));
+    }
+
+    #[gpui_kit::test]
+    async fn a_refused_change_and_each_mailbox_that_does_not_sync_are_announced_once(
+        cx: &mut TestAppContext,
+    ) {
+        let (_directory, mail) = open(cx);
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let heard = heard.clone();
+            cx.subscribe(&mail, move |_, event: &MailEvent, _| {
+                if let MailEvent::Problem(problem) = event {
+                    heard.borrow_mut().push(problem.clone());
+                }
+            })
+            .detach();
+        });
+        let to_trash = Action::Move {
+            messages: messages(1),
+            to: "Trash".into(),
+        };
+        let refused = SyncEvent::Refused {
+            action: to_trash,
+            error: Error::Protocol("NO [OVERQUOTA] mailbox is full".into()),
+        };
+        let failed = || SyncEvent::Failed {
+            mailbox: "Archive".into(),
+            error: Error::Protocol("NO no such mailbox".into()),
+        };
+        mail.update(cx, |mail, cx| {
+            let account = online_account(mail);
+            let reports = [refused, failed(), failed()].map(|event| Report::Sync(account, event));
+            mail.receive(reports.into(), cx);
+        });
+        assert_eq!(
+            heard.take(),
+            [
+                "The server refused to move 1 message to Trash: protocol error: NO [OVERQUOTA] mailbox is full",
+                "Couldn't sync Archive for demo1@example.org: protocol error: NO no such mailbox",
+            ]
+        );
+    }
+
+    fn messages(count: u32) -> Messages {
+        Messages {
+            mailbox: "INBOX".into(),
+            uid_validity: engine::UidValidity::new(1).unwrap(),
+            uids: (1..=count).map(|uid| engine::Uid::new(uid).unwrap()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_refused_flag_change_says_what_it_would_have_done() {
+        let error = Error::Protocol("NO".into());
+        let flag = |mode, flags| Action::Flag {
+            messages: messages(2),
+            mode,
+            flags,
+        };
+        let seen = engine::Flags {
+            seen: true,
+            ..engine::Flags::default()
+        };
+        let flagged = engine::Flags {
+            flagged: true,
+            ..engine::Flags::default()
+        };
+        assert_eq!(
+            [
+                refusal(&flag(StoreMode::Remove, seen), &error),
+                refusal(&flag(StoreMode::Add, flagged), &error),
+            ],
+            [
+                "The server refused to mark 2 messages as unread: protocol error: NO",
+                "The server refused to flag 2 messages: protocol error: NO",
+            ]
+        );
     }
 
     #[test]

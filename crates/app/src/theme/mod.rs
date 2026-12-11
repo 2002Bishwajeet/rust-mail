@@ -95,6 +95,12 @@ pub fn thread_list_height() -> Rems {
     rems(12.)
 }
 
+/// How far above and below the lines on screen the reader lays out a plain-text body, so a
+/// scroll doesn't uncover lines still to be laid out.
+pub fn plain_text_overdraw() -> Pixels {
+    px(600.)
+}
+
 /// The diameter of the unread dot in a message row.
 pub fn unread_dot_size() -> Rems {
     rems(0.5)

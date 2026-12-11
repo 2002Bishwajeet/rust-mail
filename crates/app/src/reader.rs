@@ -1,8 +1,11 @@
 //! The reader pane. HTML bodies are laid out by Blitz (`mail-render`) at the pane's width and
 //! shown as images with a hotspot over each link, or as simplified Markdown when the user asks
-//! for it or Blitz fails (ADR-0004). Plain-text bodies are shown as they are.
+//! for it or Blitz fails (ADR-0004). Plain-text bodies are shown as they are, a few thousand
+//! bytes of lines at a time, so only the lines on screen are laid out and painted.
 
 use std::borrow::Cow;
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use engine::{AccountId, MailKey, MessageId};
@@ -14,10 +17,10 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, EventEmitter, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, Render, RenderImage, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Task, TestSupportExt as _, Window, actions, canvas, div, img,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, Context, EventEmitter, InteractiveElement as _, IntoElement, ListAlignment, ListState,
+    ObjectFit, ParentElement as _, Render, RenderImage, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task, TestSupportExt as _, Window,
+    actions, canvas, div, img, list, prelude::FluentBuilder as _, px,
 };
 use image::{Frame, RgbaImage};
 use mail_mime::SanitizedHtml;
@@ -26,7 +29,20 @@ use mail_render::{Link, Remote};
 use crate::components::{BodyNotice, Density, EmptyState, MessageRow, ReaderHeader};
 use crate::theme::{self, StyledText as _, TextRole};
 
-actions!(reader, [ToggleRemoteContent, ToggleSimplified]);
+actions!(
+    reader,
+    [
+        ToggleRemoteContent,
+        ToggleSimplified,
+        /// Opens the message after the shown one in its thread.
+        NextInThread,
+        /// Opens the message before the shown one in its thread.
+        PreviousInThread
+    ]
+);
+
+/// The most bytes of a plain-text body laid out as one piece.
+const PIECE: usize = 4096;
 
 /// How an HTML body is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +171,20 @@ enum RemoteState {
     Failed(usize),
 }
 
+struct PlainText {
+    text: SharedString,
+    pieces: Rc<[Range<usize>]>,
+    list: ListState,
+}
+
+impl PlainText {
+    fn new(text: SharedString) -> PlainText {
+        let pieces: Rc<[Range<usize>]> = pieces(&text).into();
+        let list = ListState::new(pieces.len(), ListAlignment::Top, theme::plain_text_overdraw());
+        PlainText { text, pieces, list }
+    }
+}
+
 /// The selected message: its header, the remote content bar and its body.
 pub struct Reader {
     message: Option<OpenMessage>,
@@ -165,6 +195,8 @@ pub struct Reader {
     page: Option<Page>,
     failure: Option<mail_render::Error>,
     markdown: Option<SharedString>,
+    plain_text: Option<PlainText>,
+    thread_scroll: ScrollHandle,
     render_in_flight: Option<Target>,
     _render: Option<Task<()>>,
 }
@@ -182,6 +214,8 @@ impl Reader {
             page: None,
             failure: None,
             markdown: None,
+            plain_text: None,
+            thread_scroll: ScrollHandle::new(),
             render_in_flight: None,
             _render: None,
         }
@@ -199,10 +233,18 @@ impl Reader {
             }
             return;
         }
+        if let Some(at) = message
+            .thread
+            .iter()
+            .position(|entry| entry.message == message.message)
+        {
+            self.thread_scroll.scroll_to_item(at);
+        }
         self.message = Some(message);
         self.remote = Remote::Blocked;
         self.failure = None;
         self.markdown = None;
+        self.plain_text = None;
         self.drop_page(cx);
         self.update_body(cx);
     }
@@ -220,11 +262,32 @@ impl Reader {
     /// Shows no message, just `placeholder`.
     pub fn clear(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.message = None;
+        self.plain_text = None;
         self.placeholder = placeholder.into();
         self.drop_page(cx);
         self._render = None;
         self.render_in_flight = None;
         cx.notify();
+    }
+
+    /// Asks to open the message after the shown one in its thread, or with `next` false the one
+    /// before it.
+    pub fn open_in_thread(&mut self, next: bool, cx: &mut Context<Self>) {
+        let Some(message) = &self.message else {
+            return;
+        };
+        let thread = &message.thread;
+        let Some(at) = thread.iter().position(|entry| entry.message == message.message) else {
+            return;
+        };
+        let neighbour = if next {
+            at.checked_add(1)
+        } else {
+            at.checked_sub(1)
+        };
+        if let Some(entry) = neighbour.and_then(|at| thread.get(at)) {
+            cx.emit(ReaderEvent::Open(entry.message));
+        }
     }
 
     /// The message on screen.
@@ -350,6 +413,11 @@ impl Reader {
 
     fn update_body_with(&mut self, force: bool, cx: &mut Context<Self>) {
         cx.notify();
+        if let Some(Body::Text(text)) = self.message.as_ref().map(|message| &message.body)
+            && self.plain_text.is_none()
+        {
+            self.plain_text = Some(PlainText::new(text.clone()));
+        }
         let Some(html) = self.html() else {
             return;
         };
@@ -457,14 +525,20 @@ impl Reader {
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(ReaderEvent::Open(id))))
         });
         Some(
-            div().flex_shrink_0().mx(space.xl).mt(space.md).child(
-                v_flex()
-                    .id("thread")
-                    .h_auto()
-                    .max_h(theme::thread_list_height())
-                    .overflow_y_scrollbar()
-                    .children(rows),
-            ),
+            div()
+                .relative()
+                .flex_shrink_0()
+                .mx(space.xl)
+                .mt(space.md)
+                .child(
+                    v_flex()
+                        .id("thread")
+                        .max_h(theme::thread_list_height())
+                        .overflow_y_scroll()
+                        .track_scroll(&self.thread_scroll)
+                        .children(rows),
+                )
+                .vertical_scrollbar(&self.thread_scroll),
         )
     }
 
@@ -540,16 +614,6 @@ impl Reader {
             };
             return notice
                 .on_retry(cx.listener(move |_, _, _, cx| cx.emit(retry)))
-                .into_any_element();
-        }
-        if let Body::Text(text) = &message.body {
-            return div()
-                .id(("plain-text", id))
-                .w_full()
-                .max_w(theme::reader_text_width())
-                .text_role(TextRole::Reader)
-                .child(text.clone())
-                .test_support()
                 .into_any_element();
         }
         if let (BodyView::Simplified, _) | (_, Some(_)) = (self.view, &self.failure) {
@@ -636,6 +700,26 @@ impl Render for Reader {
         .absolute()
         .size_full();
         let id = message.message.0;
+        let body = match &self.plain_text {
+            Some(plain_text) => render_plain_text(plain_text, id, cx).into_any_element(),
+            None => div()
+                .px(space.xl)
+                .pb(space.xl)
+                .child(
+                    div()
+                        .id(("message-content", id))
+                        .relative()
+                        .w_full()
+                        .child(width_probe)
+                        .child(self.render_body(&message, cx))
+                        .test_support(),
+                )
+                .overflow_y_scrollbar()
+                .id(("message-body", id))
+                .flex_1()
+                .min_h_0()
+                .into_any_element(),
+        };
         v_flex()
             .flex_1()
             .min_w_0()
@@ -643,25 +727,62 @@ impl Render for Reader {
             .children(self.render_thread(&message, cx))
             .child(self.render_header(&message, cx))
             .children(self.render_remote_bar(cx))
-            .child(
-                div()
-                    .px(space.xl)
-                    .pb(space.xl)
-                    .child(
-                        div()
-                            .id(("message-content", id))
-                            .relative()
-                            .w_full()
-                            .child(width_probe)
-                            .child(self.render_body(&message, cx))
-                            .test_support(),
-                    )
-                    .overflow_y_scrollbar()
-                    .id(("message-body", id))
-                    .flex_1()
-                    .min_h_0(),
-            )
+            .child(body)
     }
+}
+
+fn render_plain_text(plain_text: &PlainText, id: u64, cx: &App) -> impl IntoElement {
+    let space = cx.theme().spacing_tokens();
+    let (text, pieces) = (plain_text.text.clone(), plain_text.pieces.clone());
+    let lines = list(plain_text.list.clone(), move |index, _, _| {
+        let piece = pieces.get(index).cloned().unwrap_or_default();
+        div()
+            .id(("text-piece", index))
+            .w_full()
+            .max_w(theme::reader_text_width())
+            .text_role(TextRole::Reader)
+            .child(SharedString::from(text[piece].to_owned()))
+            .test_support()
+            .into_any_element()
+    })
+    .size_full()
+    .px(space.xl)
+    .pb(space.xl);
+    div()
+        .id(("plain-text", id))
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .child(lines)
+        .vertical_scrollbar(&plain_text.list)
+        .test_support()
+}
+
+/// `text` cut into pieces of whole lines, each at most [`PIECE`] bytes, without the line break
+/// between two pieces. A longer line is cut where a piece fills up.
+fn pieces(text: &str) -> Vec<Range<usize>> {
+    let mut pieces = Vec::new();
+    let mut piece: Option<Range<usize>> = None;
+    let mut start = 0;
+    for line in text.split('\n') {
+        let mut line = start..start + line.len();
+        start = line.end + 1;
+        if let Some(open) = &mut piece {
+            if line.end - open.start <= PIECE {
+                open.end = line.end;
+                continue;
+            }
+            pieces.extend(piece.take());
+        }
+        while line.len() > PIECE {
+            let cut = text.floor_char_boundary(line.start + PIECE);
+            pieces.push(line.start..cut);
+            line.start = cut;
+        }
+        piece = Some(line);
+    }
+    pieces.extend(piece);
+    pieces
 }
 
 fn render_page_element(page: &Page, id: u64, cx: &App) -> impl IntoElement {
@@ -751,7 +872,7 @@ fn render_image(band: mail_render::Band) -> Option<Arc<RenderImage>> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::rc::Rc;
@@ -761,7 +882,7 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, Entity, InputEvent as _, ScrollDelta, ScrollEvent,
-        TestAppContext, WindowBounds, WindowOptions, point, size,
+        TestAppContext, WindowBounds, WindowOptions, point,
     };
 
     use super::*;
@@ -1192,7 +1313,7 @@ mod tests {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 Default::default(),
-                size(px(800.), px(600.)),
+                theme::window_size(),
             ))),
             ..Default::default()
         };
@@ -1206,29 +1327,110 @@ mod tests {
                     .unwrap();
             }
         };
-        let top = |cx: &mut TestAppContext, stored: u64| {
+        let top = |cx: &mut TestAppContext| {
             cx.update_window(window, |_, window, _| {
-                window.find(("plain-text", stored)).bounds().origin.y
+                window.find(("text-piece", 0usize)).bounds().origin.y
             })
             .unwrap()
         };
         settle(cx);
-        let unscrolled = top(cx, 1);
+        let unscrolled = top(cx);
         cx.update_window(window, |_, window, cx| {
             let text = window.find(("plain-text", 1u64)).bounds();
             let scroll = ScrollEvent {
-                position: text.origin + point(px(10.), px(10.)),
-                delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
+                position: text.center(),
+                delta: ScrollDelta::Lines(point(0., -15.)),
                 ..Default::default()
             };
             window.dispatch_event(scroll.to_platform_input(), cx);
         })
         .unwrap();
         settle(cx);
-        let scrolled = top(cx, 1);
+        let scrolled = top(cx);
         reader.update(cx, |reader, cx| reader.show(long(2, 2), cx));
         settle(cx);
-        assert_eq!((scrolled < unscrolled, top(cx, 2)), (true, unscrolled));
+        assert_eq!((scrolled < unscrolled, top(cx)), (true, unscrolled));
+    }
+
+    #[gpui_kit::test]
+    async fn a_long_plain_text_body_lays_out_only_the_lines_on_screen(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let log = "cron: backup finished in 4 s\n".repeat(50_000);
+        let reader = cx.new(|cx| {
+            let mut reader = Reader::new();
+            reader.show(message(9, Body::Text(log.into())), cx);
+            reader
+        });
+        let pieces = cx.update(|cx| reader.read(cx).plain_text.as_ref().unwrap().pieces.len());
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Default::default(),
+                theme::window_size(),
+            ))),
+            ..Default::default()
+        };
+        let opening = cx.update(|cx| gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Pane(reader))));
+        let (window, _) = opening.await.expect("open the reader window");
+        cx.run_until_parked();
+        let laid_out = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.try_find(("text-piece", 0usize)).is_some(),
+                    window.try_find(("text-piece", pieces - 1)).is_some(),
+                )
+            })
+            .unwrap();
+        assert_eq!((pieces > 100, laid_out), (true, (true, false)));
+    }
+
+    #[test]
+    fn plain_text_is_cut_into_pieces_of_whole_lines_and_a_long_line_where_a_piece_fills_up() {
+        let text = format!("short\n{}\nend", "€".repeat(2000));
+        let pieces: Vec<_> = pieces(&text).into_iter().map(|piece| &text[piece]).collect();
+        assert_eq!(
+            pieces,
+            [
+                "short".to_owned(),
+                "€".repeat(PIECE / 3),
+                format!("{}\nend", "€".repeat(2000 - PIECE / 3))
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn the_next_and_previous_message_of_the_thread_are_asked_for_and_none_past_its_ends(
+        cx: &mut TestAppContext,
+    ) {
+        let mut shown = message(2, Body::Text("Hello".into()));
+        shown.thread = vec![entry(1, true), entry(2, false), entry(3, true)];
+        let reader = cx.new(|cx| {
+            let mut reader = Reader::new();
+            reader.show(shown, cx);
+            reader
+        });
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let opened = opened.clone();
+            cx.subscribe(&reader, move |_, event: &ReaderEvent, _| {
+                opened.borrow_mut().push(*event)
+            })
+            .detach();
+        });
+        reader.update(cx, |reader, cx| {
+            reader.open_in_thread(true, cx);
+            reader.open_in_thread(false, cx);
+        });
+        let mut oldest = message(1, Body::Text("Hi".into()));
+        oldest.thread = vec![entry(1, false), entry(2, false)];
+        reader.update(cx, |reader, cx| {
+            reader.show(oldest, cx);
+            reader.open_in_thread(false, cx);
+        });
+        assert_eq!(
+            opened.take(),
+            [ReaderEvent::Open(MessageId(3)), ReaderEvent::Open(MessageId(1))]
+        );
     }
 
     #[gpui_kit::test]

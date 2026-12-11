@@ -367,17 +367,8 @@ fn seen(cx: &mut TestAppContext, inbox: &Entity<Inbox>, message: MessageId) -> b
 
 #[gpui_kit::test]
 async fn opening_a_thread_marks_only_the_message_shown_read_and_lists_the_others(cx: &mut TestAppContext) {
-    let now = SystemTime::now();
-    let mut question = envelope("Lunch?", now);
-    question.message_id = Some("lunch@example.org".into());
-    let mut answer = envelope("Re: Lunch?", now + Duration::from_secs(60));
-    answer.in_reply_to = Some("lunch@example.org".into());
-    let mut thread = Vec::new();
-    let Opened { window, inbox, .. } = &open_with(cx, |store| {
-        thread = seed_with(store, vec![(100, question), (101, answer)]);
-    })
-    .await;
-    let (question, answer) = (thread[0], thread[1]);
+    let (Opened { window, inbox, .. }, question, answer) = &open_thread(cx).await;
+    let (question, answer) = (*question, *answer);
     press(cx, *window, "enter");
     settle(cx, *window);
     let opened = (
@@ -392,6 +383,49 @@ async fn opening_a_thread_marks_only_the_message_shown_read_and_lists_the_others
     cx.run_until_parked();
     let earlier = (shown_uid(cx, inbox), seen(cx, inbox, question));
     assert_eq!((opened, earlier), ((Some(101), false, true), (Some(100), true)));
+}
+
+/// The demo account with a thread of a question and its answer, newer than the demo's own mail,
+/// with the answer shown; their stored ids.
+async fn open_thread(cx: &mut TestAppContext) -> (Opened, MessageId, MessageId) {
+    let now = SystemTime::now();
+    let mut question = envelope("Lunch?", now);
+    question.message_id = Some("lunch@example.org".into());
+    let mut answer = envelope("Re: Lunch?", now + Duration::from_secs(60));
+    answer.in_reply_to = Some("lunch@example.org".into());
+    let mut thread = Vec::new();
+    let opened = open_with(cx, |store| {
+        thread = seed_with(store, vec![(100, question), (101, answer)]);
+    })
+    .await;
+    (opened, thread[0], thread[1])
+}
+
+#[gpui_kit::test]
+async fn pressing_p_and_n_open_the_previous_and_next_message_of_the_thread(cx: &mut TestAppContext) {
+    let (Opened { window, inbox, .. }, question, _) = &open_thread(cx).await;
+    let newest = shown_uid(cx, inbox);
+    press(cx, *window, "p");
+    let previous = (shown_uid(cx, inbox), seen(cx, inbox, *question));
+    press(cx, *window, "p");
+    let oldest_still = shown_uid(cx, inbox);
+    press(cx, *window, "n");
+    assert_eq!(
+        (newest, previous, oldest_still, shown_uid(cx, inbox)),
+        (Some(101), (Some(100), true), Some(100), Some(101))
+    );
+}
+
+#[gpui_kit::test]
+async fn the_command_palette_opens_the_previous_message_of_the_thread(cx: &mut TestAppContext) {
+    let (Opened { window, inbox, .. }, _, _) = &open_thread(cx).await;
+    press(cx, *window, PALETTE_KEY);
+    cx.update_window(*window, |_, window, cx| window.input("Previous message", cx))
+        .unwrap();
+    cx.run_until_parked();
+    press(cx, *window, "enter");
+    settle(cx, *window);
+    assert_eq!(shown_uid(cx, inbox), Some(100));
 }
 
 #[gpui_kit::test]
@@ -458,14 +492,72 @@ async fn searching_lists_the_matching_messages_as_you_type(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+async fn a_search_selects_its_best_match_and_clearing_it_shows_that_thread_in_the_mailbox(
+    cx: &mut TestAppContext,
+) {
+    let Opened { window, inbox, .. } = &open_with(cx, |store| {
+        app::demo::seed(store, 200).unwrap();
+    })
+    .await;
+    let inbox_id = mailbox(cx, inbox, MailboxRole::Inbox);
+    for _ in 0..5 {
+        press(cx, *window, "j");
+    }
+    press(cx, *window, "/");
+    cx.update_window(*window, |_, window, cx| window.input("planning", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let several = (
+        cx.update(|cx| inbox.read(cx).row_count(cx)) > 1,
+        selected_row(cx, inbox),
+    );
+    cx.update_window(*window, |_, window, cx| window.input(" 54", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let one = (
+        cx.update(|cx| inbox.read(cx).row_count(cx)),
+        selected_row(cx, inbox),
+    );
+    press(cx, *window, "escape");
+    settle(cx, *window);
+    let listed = rows(cx, inbox, inbox_id);
+    let thread = listed
+        .iter()
+        .position(|row| row.subject.as_deref() == Some("Notes from the planning call (54)"))
+        .unwrap();
+    let on_screen = cx
+        .update_window(*window, |_, window, _| {
+            window.try_find(("message", listed[thread].message.0)).is_some()
+        })
+        .unwrap();
+    assert_eq!(
+        (several, one, selected_row(cx, inbox), thread > 20, on_screen),
+        ((true, Some(0)), (1, Some(0)), Some(thread), true, true)
+    );
+}
+
+#[gpui_kit::test]
+async fn a_problem_on_the_server_is_shown_as_a_notification(cx: &mut TestAppContext) {
+    let opened = open_inbox(cx).await;
+    let mail = cx.update(|cx| opened.inbox.read(cx).mail().clone());
+    let refused = "The server refused to move 1 message to Trash: protocol error: NO [OVERQUOTA]";
+    mail.update(cx, |_, cx| cx.emit(MailEvent::Problem(refused.into())));
+    let shown = cx
+        .update_window(opened.window, |_, window, cx| window.notifications(cx).len())
+        .unwrap();
+    assert_eq!(shown, 1);
+}
+
+const PALETTE_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-k"
+} else {
+    "ctrl-k"
+};
+
+#[gpui_kit::test]
 async fn the_command_palette_opens_with_its_key(cx: &mut TestAppContext) {
     let opened = open_inbox(cx).await;
-    let key = if cfg!(target_os = "macos") {
-        "cmd-k"
-    } else {
-        "ctrl-k"
-    };
-    press(cx, opened.window, key);
+    press(cx, opened.window, PALETTE_KEY);
     let open = cx
         .update_window(opened.window, |_, window, cx| window.has_active_dialog(cx))
         .unwrap();
