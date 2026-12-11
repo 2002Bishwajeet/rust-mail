@@ -2,7 +2,7 @@ use crate::imap::delete_messages;
 use crate::sync::stored_mailbox;
 use crate::{
     AccountId, DraftSave, Error, Flags, ImapSession, LocalStore, Mailbox, Result, SavedDraft, StoreMode,
-    SyncState, Uid, UidValidity, save_draft,
+    SyncState, Uid, UidValidity, delete_draft, save_draft,
 };
 
 /// Messages of one mailbox, by their UIDs under its UIDVALIDITY.
@@ -37,6 +37,8 @@ pub enum Action {
         /// while an earlier one still waits takes its place, and each version replaces the ones
         /// saved before it.
         draft: u64,
+        /// Each version needs its own Message-ID: a replayed save recognises the copy it
+        /// appended before the connection dropped by that header.
         message: Vec<u8>,
         /// Versions saved some other way that this one supersedes, such as the draft being
         /// edited.
@@ -65,6 +67,9 @@ pub struct Replay {
     /// [`sync_mailbox`](crate::sync_mailbox), they hold those messages without a UID, so a body
     /// not yet stored can't be fetched.
     pub moved_to: Vec<String>,
+    /// Cancelled drafts whose saved versions could not be deleted from Drafts, still recorded:
+    /// call [`cancel_draft`] with each to retry.
+    pub undeleted: Vec<u64>,
     /// The error that stopped the replay, leaving the action it hit and the later ones queued.
     pub stopped: Option<Error>,
 }
@@ -106,7 +111,13 @@ async fn replay_into(
         };
         match (action, saved) {
             (Action::AppendDraft { draft, .. }, Some(saved)) => {
-                store.draft_saved(account, id, draft, &saved.versions())?;
+                let orphans = store.draft_saved(account, id, draft, &saved.versions())?;
+                if let Err(error) = delete_all(imap, store, account, draft, orphans).await {
+                    done.undeleted.push(draft);
+                    if matches!(error, Error::Network(_) | Error::Auth(_)) {
+                        return Err(error);
+                    }
+                }
             }
             (Action::Move { to, .. }, _) => {
                 store.dequeue(id)?;
@@ -118,6 +129,35 @@ async fn replay_into(
         }
     }
     Ok(())
+}
+
+/// Cancels the saves of `draft` still queued, e.g. once it has been sent, and deletes the
+/// versions of it already in the Drafts mailbox. If a delete fails the versions stay recorded:
+/// call it again to retry.
+pub async fn cancel_draft(
+    imap: &mut impl ImapSession,
+    store: &mut impl LocalStore,
+    account: AccountId,
+    draft: u64,
+) -> Result<()> {
+    let versions = store.cancel_draft(account, draft)?;
+    delete_all(imap, store, account, draft, versions).await
+}
+
+async fn delete_all(
+    imap: &mut impl ImapSession,
+    store: &mut impl LocalStore,
+    account: AccountId,
+    draft: u64,
+    versions: Vec<SavedDraft>,
+) -> Result<()> {
+    if versions.is_empty() {
+        return Ok(());
+    }
+    for version in versions {
+        delete_draft(imap, version).await?;
+    }
+    store.forget_draft(account, draft)
 }
 
 async fn perform(imap: &mut impl ImapSession, action: &Action) -> Result<Option<DraftSave>> {

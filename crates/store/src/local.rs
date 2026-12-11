@@ -33,6 +33,14 @@ impl LocalStore for Store {
         Ok(Store::known_uids(self, mailbox)?)
     }
 
+    fn history_below(&self, mailbox: MailboxId) -> engine::Result<Option<Uid>> {
+        Ok(Store::history_below(self, mailbox)?)
+    }
+
+    fn set_history_below(&mut self, mailbox: MailboxId, below: Option<Uid>) -> engine::Result<()> {
+        Ok(Store::set_history_below(self, mailbox, below)?)
+    }
+
     fn add_messages(&mut self, mailbox: MailboxId, messages: &[MessageSummary]) -> engine::Result<()> {
         Store::add_messages(self, mailbox, messages)?;
         Ok(())
@@ -93,8 +101,16 @@ impl LocalStore for Store {
         id: u64,
         draft: u64,
         versions: &[SavedDraft],
-    ) -> engine::Result<()> {
+    ) -> engine::Result<Vec<SavedDraft>> {
         Ok(Store::draft_saved(self, account, id, draft, versions)?)
+    }
+
+    fn cancel_draft(&mut self, account: AccountId, draft: u64) -> engine::Result<Vec<SavedDraft>> {
+        Ok(Store::cancel_draft(self, account, draft)?)
+    }
+
+    fn forget_draft(&mut self, account: AccountId, draft: u64) -> engine::Result<()> {
+        Ok(Store::forget_draft(self, account, draft)?)
     }
 
     fn settle_moves(&mut self, mailbox: MailboxId) -> engine::Result<()> {
