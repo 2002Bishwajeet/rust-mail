@@ -148,8 +148,8 @@ pub struct Inbox {
     setup: Option<Entity<AccountSetup>>,
     zone: TimeZone,
     parsing: Option<(MailKey, Task<()>)>,
-    /// The message of the selected thread the user opened from the reader's list of it, shown in
-    /// place of the thread's newest.
+    /// The message of the selected thread the reader shows. It stays there when newer mail joins
+    /// the thread, until the user opens another.
     opened: Option<MessageId>,
     _subscriptions: Vec<Subscription>,
 }
@@ -331,8 +331,8 @@ impl Inbox {
         let opened = self
             .opened
             .and_then(|opened| messages.iter().find(|message| message.id == opened));
-        self.opened = opened.map(|message| message.id);
         let shown = opened.cloned().map_or(row, thread_list::found);
+        self.opened = Some(shown.message);
         let Some(uid) = shown.uid else {
             self.reader.update(cx, |reader, cx| {
                 reader.clear(

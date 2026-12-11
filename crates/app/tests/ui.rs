@@ -852,3 +852,42 @@ async fn switching_to_simplified_text_from_a_link_keeps_the_keys_working(cx: &mu
         (Some(true), Some(true), Some(1))
     );
 }
+
+#[gpui_kit::test]
+async fn a_reply_that_arrives_leaves_the_message_being_read_on_screen(cx: &mut TestAppContext) {
+    let (opened, _, _) = &open_thread(cx).await;
+    let Opened {
+        directory,
+        window,
+        inbox,
+    } = opened;
+    press(cx, *window, "enter");
+    let inbox_id = mailbox(cx, inbox, MailboxRole::Inbox);
+    let mut reply = envelope("Re: Lunch?", SystemTime::now() + Duration::from_secs(120));
+    reply.in_reply_to = Some("lunch@example.org".into());
+    let reply = MessageSummary {
+        uid: Uid::new(102).unwrap(),
+        flags: Flags::default(),
+        envelope: reply,
+        modseq: None,
+    };
+    let profile = Profile::scratch(directory.path());
+    let mut store = Store::open(&profile.database, &profile.key).unwrap();
+    let reply = store.add_messages(inbox_id, &[reply]).unwrap()[0];
+    let mail = cx.update(|cx| inbox.read(cx).mail().clone());
+    mail.update(cx, |_, cx| cx.emit(MailEvent::Changed));
+    settle(cx, *window);
+    let listed = cx
+        .update_window(*window, |_, window, _| {
+            window.try_find(("thread-message", reply.0)).is_some()
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            shown_uid(cx, inbox),
+            rows(cx, inbox, inbox_id)[0].uid.map(Uid::get),
+            listed
+        ),
+        (Some(101), Some(102), true)
+    );
+}
