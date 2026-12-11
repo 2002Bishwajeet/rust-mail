@@ -9,10 +9,7 @@ const TRUNCATED: &str = "*Message truncated.*";
 /// Markdown for the simplified reader: text, headings, lists and links. Images are left out
 /// (remote ones stay blocked), and layout tables become a run of blocks instead of a grid.
 pub fn to_markdown(html: &str) -> String {
-    let mut end = html.len().min(MAX_INPUT_BYTES);
-    while !html.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = html.floor_char_boundary(MAX_INPUT_BYTES);
     let cut = end < html.len();
     let markdown = HtmlToMarkdown::builder()
         .options(Options {

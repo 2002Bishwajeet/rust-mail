@@ -82,11 +82,7 @@ fn flatten_deep_nesting(html: &str) -> String {
         let tag_len = tag_len(&rest[start..]);
         let tag = &rest[start..start + tag_len];
         rest = &rest[start + tag_len..];
-        let name = tag
-            .trim_start_matches(['<', '/'])
-            .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
-            .next()
-            .unwrap_or_default();
+        let name = tag_name(tag.trim_start_matches(['<', '/']));
         if tag.starts_with("</") {
             if kept.pop().unwrap_or(true) {
                 out.push_str(tag);
@@ -115,10 +111,7 @@ fn may_nest_too_deep(html: &str) -> bool {
         .skip(1)
         .filter(|tag| tag.starts_with(|c: char| c.is_ascii_alphabetic()))
         .filter(|tag| {
-            let name = tag
-                .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
-                .next()
-                .unwrap_or_default();
+            let name = tag_name(tag);
             !VOID_ELEMENTS
                 .iter()
                 .chain(IMPLICITLY_CLOSED)
@@ -127,6 +120,12 @@ fn may_nest_too_deep(html: &str) -> bool {
         .take(MAX_DEPTH + 1)
         .count();
     count > MAX_DEPTH
+}
+
+fn tag_name(tag: &str) -> &str {
+    tag.split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .next()
+        .unwrap_or_default()
 }
 
 /// Bytes of the tag at the start of `html`, up to its `>` outside double-quoted attributes.
@@ -144,11 +143,7 @@ fn tag_len(html: &str) -> usize {
 
 /// Plain text of an HTML body, for previews, search and the fallback reader.
 pub fn html_to_text(html: &str) -> String {
-    let mut end = html.len().min(MAX_TEXT_INPUT_BYTES);
-    while !html.is_char_boundary(end) {
-        end -= 1;
-    }
-    let html = &html[..end];
+    let html = &html[..html.floor_char_boundary(MAX_TEXT_INPUT_BYTES)];
     let sanitised;
     let html = if may_nest_too_deep(html) {
         sanitised = sanitize_html(html, &[]).html;
