@@ -271,8 +271,12 @@ fn prefixed(prefix: &str, existing: &[&str], subject: Option<&str>) -> String {
     }
 }
 
+/// `text` quoted for a reply, without its signature (RFC 3676 §4.3).
 fn quote(text: &str) -> String {
-    text.trim_end()
+    let unsigned: Vec<&str> = text.lines().take_while(|line| *line != "-- ").collect();
+    unsigned
+        .join("\n")
+        .trim_end()
         .lines()
         .map(|line| match line {
             "" => ">".to_owned(),
@@ -344,6 +348,7 @@ mod tests {
                 message_id: Some("m2@example.com".into()),
                 in_reply_to: Some("m1@example.com".into()),
                 references: vec!["m1@example.com".into()],
+                ..Envelope::default()
             },
             text: Some("Lunch?\n\n> earlier\n".into()),
             ..ParsedMessage::default()
@@ -380,6 +385,14 @@ mod tests {
             draft.quoted,
             "\n\nOn Sat, 20 Nov 2021 22:22:01 +0000, Ann <ann@example.com> wrote:\n> Lunch?\n>\n>> earlier"
         );
+    }
+
+    #[test]
+    fn reply_leaves_the_original_signature_out_of_the_quote() {
+        let mut original = original();
+        original.text = Some("Lunch?\r\n-- \r\nAnn\r\nSent from my phone\r\n".into());
+        let draft = Draft::reply(&original, &mine(), false);
+        assert!(draft.quoted.ends_with("wrote:\n> Lunch?"), "{}", draft.quoted);
     }
 
     #[test]

@@ -50,7 +50,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
 
-use crate::convert::Fetched;
+use crate::convert::{Fetched, SUMMARY_FIELDS};
 use crate::updates::Updates;
 
 const READ_BUFFER: usize = 16 * 1024;
@@ -162,13 +162,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         set: SequenceSet,
         wanted: impl Fn(Uid) -> bool,
     ) -> Result<Vec<MessageSummary>> {
-        let references = AString::try_from("REFERENCES").map_err(invalid)?;
+        let fields = SUMMARY_FIELDS
+            .into_iter()
+            .map(|name| AString::try_from(name).map_err(invalid))
+            .collect::<Result<Vec<_>>>()?;
+        let fields = Vec1::try_from(fields).map_err(invalid)?;
         let mut items = vec![
             MessageDataItemName::Uid,
             MessageDataItemName::Flags,
             MessageDataItemName::Envelope,
             MessageDataItemName::BodyExt {
-                section: Some(ImapSection::HeaderFields(None, Vec1::from(references))),
+                section: Some(ImapSection::HeaderFields(None, fields)),
                 partial: None,
                 peek: true,
             },

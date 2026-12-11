@@ -106,6 +106,22 @@ pub fn unread_dot_size() -> Rems {
     rems(0.5)
 }
 
+/// The narrowest the text being typed into a recipient field draws before it wraps under the
+/// chips.
+pub fn recipient_input_width() -> Rems {
+    rems(10.)
+}
+
+/// The width of the To, Cc, Bcc and Subject labels in the compose pane.
+pub fn compose_label_width() -> Rems {
+    rems(4.)
+}
+
+/// The tallest the quoted message below a draft's text grows before it scrolls.
+pub fn quote_height() -> Rems {
+    rems(14.)
+}
+
 /// A role in the type scale. Sizes are in rems of the theme's 16 px base font, so they follow
 /// interface zoom with the rest of GPUI Kit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

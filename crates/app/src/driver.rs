@@ -12,6 +12,7 @@
 //! type from:ada       type text into whatever has focus
 //! click add-account   click the element with that id
 //! hover archive       move the pointer over the element with that id
+//! drop compose a.png  drop that file, relative to the working directory, on the element with that id
 //! wait 500            advance the clock 500 ms, so animations and timers run
 //! wait-idle 60000     wait, in real time, until sync, downloads and rendering are done
 //! appearance dark     switch the theme to light or dark
@@ -21,7 +22,8 @@
 //!
 //! `GPUI_KIT_DRIVER_SIZE=1280x800` sets the window size (the default) at scale factor 1. The
 //! profile is `$RUST_MAIL_HOME`, or a temporary directory, with passwords kept in memory, the
-//! local mail fixture's (`scripts/fixture/`) already among them, and TLS that trusts the fixture.
+//! local mail fixture's (`scripts/fixture/`) already among them, TLS that trusts the fixture, and
+//! the fixture's accounts submitting mail to its SMTP server.
 
 use std::io::BufRead as _;
 use std::path::PathBuf;
@@ -33,8 +35,8 @@ use gpui_kit::base::Root;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, InputEvent as _, KeyUpEvent, Keystroke,
-    Pixels, SharedString, Size, px, size,
+    AnyWindowHandle, AppContext as _, Entity, ExternalPaths, FileDropEvent, HeadlessAppContext,
+    InputEvent as _, KeyUpEvent, Keystroke, Pixels, SharedString, Size, px, size,
 };
 use tempfile::TempDir;
 
@@ -62,6 +64,7 @@ enum Command {
     Type(String),
     Click(String),
     Hover(String),
+    Drop { target: String, path: PathBuf },
     Wait(Duration),
     WaitIdle(Duration),
     Appearance(ThemeMode),
@@ -109,6 +112,13 @@ fn parse(line: &str) -> Result<Option<Command>, String> {
         "click" => return Err("click: missing element id".into()),
         "hover" if !argument.is_empty() => Command::Hover(argument.into()),
         "hover" => return Err("hover: missing element id".into()),
+        "drop" => match argument.split_once(' ') {
+            Some((target, path)) if !path.trim().is_empty() => Command::Drop {
+                target: target.into(),
+                path: path.trim().into(),
+            },
+            _ => return Err("drop: expected an element id and a file".into()),
+        },
         "open" => match argument {
             "inbox" => Command::Open(View::Inbox),
             "gallery" => Command::Open(View::Gallery),
@@ -154,6 +164,18 @@ pub fn profile() -> Result<(Profile, Option<TempDir>), String> {
     std::fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
     let mut profile = Profile::scratch(&directory);
     profile.tls = fixture::tls_config();
+    profile.smtp_server = |account| {
+        let server = crate::profile::submission_server(account);
+        if account.host == fixture::HOST && account.port == fixture::IMAPS_PORT {
+            mail_smtp::SmtpServer {
+                port: fixture::SMTPS_PORT,
+                ..server
+            }
+        } else {
+            server
+        }
+    };
+    profile.smtp = mail_smtp::Smtp::accepting_any_certificate;
     for account in [fixture::ALICE, fixture::BOB] {
         profile
             .passwords
@@ -352,6 +374,24 @@ impl Driver {
                 })?;
                 Ok(format!(",\"hover\":{id:?}"))
             }
+            Command::Drop { target, path } => {
+                let file = std::fs::canonicalize(&path)
+                    .map_err(|error| format!("drop: {}: {error}", path.display()))?;
+                self.on_window(|window, cx| {
+                    let id = SharedString::from(target.clone());
+                    let position = window
+                        .try_find(id.clone())
+                        .ok_or_else(|| format!("drop: no element {id:?}"))?
+                        .bounds()
+                        .center();
+                    let paths = ExternalPaths(vec![file].into());
+                    window.dispatch_event(FileDropEvent::Entered { position, paths }.to_platform_input(), cx);
+                    window.render_frame(cx);
+                    window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+                    Ok(())
+                })?;
+                Ok(format!(",\"drop\":{:?}", path.display().to_string()))
+            }
             Command::Wait(duration) => {
                 self.cx.advance_clock(duration);
                 self.cx.run_until_parked();
@@ -444,6 +484,18 @@ mod tests {
     fn blank_lines_and_comments_are_skipped() {
         assert_eq!(parse("  # scroll down"), Ok(None));
         assert_eq!(parse(""), Ok(None));
+    }
+
+    #[test]
+    fn drop_takes_an_element_and_a_file() {
+        assert_eq!(
+            parse("drop compose notes from Tuesday.txt"),
+            Ok(Some(Command::Drop {
+                target: "compose".into(),
+                path: "notes from Tuesday.txt".into()
+            }))
+        );
+        assert!(parse("drop compose").is_err());
     }
 
     #[test]

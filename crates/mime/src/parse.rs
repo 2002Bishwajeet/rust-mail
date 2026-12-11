@@ -1,6 +1,6 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use engine::{Address, Envelope};
+use engine::{Address, Envelope, header_fields, sent_in_bulk};
 use mail_parser::{AddressList, Message, MessageParser, MessagePart, PartKind};
 
 use crate::html_to_text;
@@ -93,6 +93,7 @@ pub fn parse(raw: &[u8]) -> ParsedMessage {
                 .references()
                 .map(|ids| ids.iter().map(str::to_owned).collect())
                 .unwrap_or_default(),
+            bulk: sent_in_bulk(&header_fields(raw)),
         },
         reply_to: addresses(message.reply_to()),
         text,
@@ -300,9 +301,21 @@ mod tests {
             message_id: Some("m2@example.com".into()),
             in_reply_to: Some("m1@example.com".into()),
             references: vec!["m0@example.com".into(), "m1@example.com".into()],
+            bulk: false,
         };
         assert_eq!(msg.envelope, expected);
         assert_eq!(msg.reply_to[0].email, "list@example.com");
+    }
+
+    #[test]
+    fn a_list_message_is_sent_in_bulk() {
+        let msg = parse(&crlf(&[
+            "From: list@example.com",
+            "List-Id: <users.example.com>",
+            "",
+            "hi",
+        ]));
+        assert!(msg.envelope.bulk);
     }
 
     #[test]

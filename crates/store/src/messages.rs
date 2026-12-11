@@ -721,6 +721,7 @@ pub(crate) fn stored_message(row: &Row) -> rusqlite::Result<StoredMessage> {
             message_id: row.get(13)?,
             in_reply_to: row.get(14)?,
             references: refs.split_whitespace().map(String::from).collect(),
+            bulk: false,
         },
     })
 }
@@ -755,10 +756,10 @@ pub(crate) fn flag_bits(flags: &Flags) -> u8 {
     .fold(0, |bits, (_, bit)| bits | bit)
 }
 
-const FIELD: char = '\u{1f}';
-const RECORD: char = '\u{1e}';
+pub(crate) const FIELD: char = '\u{1f}';
+pub(crate) const RECORD: char = '\u{1e}';
 
-fn encode_addresses(list: &[Address]) -> String {
+pub(crate) fn encode_addresses(list: &[Address]) -> String {
     let records: Vec<String> = list
         .iter()
         .map(|a| format!("{}{FIELD}{}", a.name.as_deref().unwrap_or(""), a.email))
@@ -829,7 +830,7 @@ fn role_name(role: MailboxRole) -> &'static str {
         .map_or("", |(_, name)| name)
 }
 
-fn parse_role(name: &str) -> Option<MailboxRole> {
+pub(crate) fn parse_role(name: &str) -> Option<MailboxRole> {
     ROLES.iter().find(|(_, n)| *n == name).map(|(r, _)| *r)
 }
 

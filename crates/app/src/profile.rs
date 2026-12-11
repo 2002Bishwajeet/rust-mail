@@ -1,10 +1,12 @@
 //! Where a profile keeps its mail: the encrypted database and its key, the account passwords,
-//! and the certificates TLS trusts.
+//! the certificates TLS trusts, and where accounts submit mail.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use engine::{Account, TlsMode};
 use keyring_core::CredentialStore;
+use mail_smtp::{Smtp, SmtpServer};
 use mail_store::{Key, KeySource as _, KeyringKey, Store};
 use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, RootCertStore};
@@ -14,12 +16,17 @@ pub const HOME_VARIABLE: &str = "RUST_MAIL_HOME";
 const DATABASE: &str = "mail.db";
 const PROFILE: &str = "default";
 const PASSWORD_SERVICE: &str = "rust-mail";
+const SUBMISSIONS_PORT: u16 = 465;
 
 pub struct Profile {
     pub database: PathBuf,
     pub key: Key,
     pub passwords: Passwords,
     pub tls: Arc<ClientConfig>,
+    /// Where an account submits mail.
+    pub smtp_server: fn(&Account) -> SmtpServer,
+    /// Logs in to an SMTP server with an account's password.
+    pub smtp: fn(&SmtpServer, &str) -> engine::Result<Smtp>,
 }
 
 impl Profile {
@@ -47,6 +54,8 @@ impl Profile {
             key,
             passwords: Passwords(passwords),
             tls: web_tls(),
+            smtp_server: submission_server,
+            smtp: Smtp::new,
         })
     }
 
@@ -60,7 +69,25 @@ impl Profile {
             key: Key::from_bytes([0x5a; 32]),
             passwords: Passwords(passwords),
             tls: web_tls(),
+            smtp_server: submission_server,
+            smtp: Smtp::new,
         }
+    }
+}
+
+/// Accounts keep only their IMAP server, so mail goes to the SMTP server named like it, as
+/// providers name them: `imap.example.org` submits to `smtp.example.org`, over implicit TLS on
+/// port 465 (RFC 8314), with the same login.
+pub fn submission_server(account: &Account) -> SmtpServer {
+    let host = match account.host.strip_prefix("imap.") {
+        Some(domain) => format!("smtp.{domain}"),
+        None => account.host.clone(),
+    };
+    SmtpServer {
+        host,
+        port: SUBMISSIONS_PORT,
+        tls: TlsMode::Implicit,
+        username: account.username.clone(),
     }
 }
 
@@ -110,6 +137,31 @@ fn web_tls() -> Arc<ClientConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mail_is_submitted_to_the_smtp_server_named_like_the_imap_one() {
+        let account = |host: &str| Account {
+            id: engine::AccountId(1),
+            host: host.into(),
+            port: 993,
+            tls: TlsMode::Implicit,
+            username: "ada".into(),
+            identities: engine::Identities::new(engine::Identity {
+                name: None,
+                email: "ada@example.org".into(),
+                reply_to: None,
+                signature: String::new(),
+            }),
+        };
+        let servers = ["imap.example.org", "mail.example.org"].map(|host| submission_server(&account(host)));
+        assert_eq!(
+            servers.map(|server| (server.host, server.port, server.username)),
+            [
+                ("smtp.example.org".to_owned(), 465, "ada".to_owned()),
+                ("mail.example.org".to_owned(), 465, "ada".to_owned())
+            ]
+        );
+    }
 
     #[test]
     fn passwords_are_kept_per_login_whatever_the_account_id() {
