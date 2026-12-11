@@ -143,6 +143,25 @@ pub fn local_draft(
 }
 
 /// A file size as people read it.
+/// The line under `files` attachments of `total` bytes, and whether it warns that they are too
+/// large for many servers.
+fn attachments_note(files: usize, total: u64) -> (String, bool) {
+    let files = match files {
+        1 => "1 file".to_owned(),
+        count => format!("{count} files"),
+    };
+    if total > LARGE_ATTACHMENTS {
+        let note = format!(
+            "{files}, {} in total. Many mail servers refuse messages over {}.",
+            format_size(total),
+            format_size(LARGE_ATTACHMENTS)
+        );
+        (note, true)
+    } else {
+        (format!("{files}, {}", format_size(total)), false)
+    }
+}
+
 // Adapted from Aviary's `src/ui/attachments.rs` (`format_size`, Apache-2.0), see
 // THIRD_PARTY_NOTICES.md.
 pub(crate) fn format_size(size: u64) -> String {
@@ -629,11 +648,7 @@ impl Compose {
         }
         let theme = cx.theme();
         let space = theme.spacing_tokens();
-        let total = self.draft.attachments_size();
-        let files = match self.draft.attachments.len() {
-            1 => "1 file".to_owned(),
-            count => format!("{count} files"),
-        };
+        let (note, too_large) = attachments_note(self.draft.attachments.len(), self.draft.attachments_size());
         let chips = self.draft.attachments.iter().enumerate().map(|(index, file)| {
             Attachment::new()
                 .id(SharedString::from(format!("compose-attachment-{index}")))
@@ -657,20 +672,12 @@ impl Compose {
                         .id("compose-attachments-size")
                         .test_support()
                         .text_role(TextRole::Meta)
-                        .text_color(if total > LARGE_ATTACHMENTS {
+                        .text_color(if too_large {
                             theme.warning
                         } else {
                             theme.muted_foreground
                         })
-                        .child(if total > LARGE_ATTACHMENTS {
-                            format!(
-                                "{files}, {} in total. Many mail servers refuse messages over {}.",
-                                format_size(total),
-                                format_size(LARGE_ATTACHMENTS)
-                            )
-                        } else {
-                            format!("{files}, {}", format_size(total))
-                        }),
+                        .child(note),
                 ),
         )
     }
@@ -937,6 +944,20 @@ mod tests {
         assert_eq!(
             [1, 999, 1_500, 20_000_001].map(format_size),
             ["1 byte", "999 bytes", "2 KB", "20.0 MB"]
+        );
+    }
+
+    #[test]
+    fn attachments_over_20_mb_in_total_warn() {
+        assert_eq!(
+            [attachments_note(1, 20_000_000), attachments_note(3, 20_000_001)],
+            [
+                ("1 file, 20.0 MB".to_owned(), false),
+                (
+                    "3 files, 20.0 MB in total. Many mail servers refuse messages over 20.0 MB.".to_owned(),
+                    true
+                ),
+            ]
         );
     }
 }

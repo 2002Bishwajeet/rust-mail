@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime};
 
 use engine::{
     Account, AccountId, Action, Address, Delivery, Error, Identities, Identity, ImapSession, InboxChange,
-    InboxChanges, LocalDraft, MailboxRole, MessageId, Messages, Outbox, Pacing, StoreMode, SyncEvent,
-    TlsMode, Transport, UidValidity, fetch_body, watch_inbox,
+    InboxChanges, LocalDraft, MailboxRole, MessageId, Messages, Outbox, Outgoing, Pacing, StoreMode,
+    SyncEvent, TlsMode, Transport, UidValidity, fetch_body, watch_inbox,
 };
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Task};
 use imap::Session;
@@ -898,11 +898,17 @@ async fn send_drafts(
 
 #[derive(Default)]
 struct Sender {
-    /// Drafts still waiting after rounds that reached the server, by how many; their recipients
-    /// are counted already.
-    tries: HashMap<u64, u32>,
+    /// Drafts handed over that went out or wait to, whose recipients are counted already.
+    waiting: HashMap<u64, Waiting>,
     /// Sent mail whose copy in Sent is still due.
     sent_copies: Vec<Outbox>,
+}
+
+/// A draft built once, so every try sends the same message with the same Message-ID.
+struct Waiting {
+    message: Outgoing,
+    /// Rounds that reached the server without it being sent.
+    tries: u32,
 }
 
 impl Sender {
@@ -916,9 +922,10 @@ impl Sender {
         if drafts.is_empty() && self.sent_copies.is_empty() {
             return Vec::new();
         }
+        let handed_over: HashSet<u64> = drafts.iter().map(|draft| draft.id).collect();
         let outcomes = match login.connect().await {
             Err(error @ Error::Auth(_)) => failed_all(store, drafts, &error),
-            Err(_) => drafts.iter().map(|draft| (draft.id, Sending::Waiting)).collect(),
+            Err(_) => self.wait(store, submission, drafts),
             Ok(mut imap) => match (submission.connect)(&submission.server, &login.password) {
                 Ok(mut smtp) => {
                     self.deliver(store, submission, &mut imap, &mut smtp, drafts)
@@ -927,9 +934,35 @@ impl Sender {
                 Err(error) => failed_all(store, drafts, &error),
             },
         };
-        self.tries
-            .retain(|draft, _| outcomes.contains(&(*draft, Sending::Waiting)));
+        self.waiting.retain(|draft, _| {
+            handed_over.contains(draft)
+                && !outcomes
+                    .iter()
+                    .any(|(id, outcome)| id == draft && *outcome != Sending::Waiting)
+        });
         outcomes
+    }
+
+    /// Keeps `drafts` waiting while the server can't be reached, counting their recipients.
+    fn wait(
+        &mut self,
+        store: &mut Store,
+        submission: &Submission,
+        drafts: Vec<LocalDraft>,
+    ) -> Vec<(u64, Sending)> {
+        drafts
+            .into_iter()
+            .map(|draft| {
+                let outcome = match self.message(submission, &draft) {
+                    Ok(message) => {
+                        self.counted(store, &draft, message);
+                        Sending::Waiting
+                    }
+                    Err(problem) => not_sent(store, draft.clone(), &problem),
+                };
+                (draft.id, outcome)
+            })
+            .collect()
     }
 
     /// Sends `drafts` in order until one has to wait, once the Sent copies still due are made.
@@ -949,32 +982,24 @@ impl Sender {
         let server = &submission.server;
         let mut outcomes = Vec::new();
         for draft in drafts {
-            let built = match mime_draft(&submission.account.identities, &draft) {
-                Ok(built) => built,
+            let message = match self.message(submission, &draft) {
+                Ok(message) => message,
                 Err(problem) => {
                     outcomes.push((draft.id, not_sent(store, draft, &problem)));
                     continue;
                 }
             };
-            let message = outgoing(&built, &draft.bcc);
-            let message_id = engine::message_id(&message.message).unwrap_or_default();
             let mut outbox = Outbox::new(server_saves_sent(&server.host));
-            let outcome = match outbox.send(imap, smtp, message).await {
+            let outcome = match outbox.send(imap, smtp, message.clone()).await {
                 Ok(Delivery::Sent) => Sending::Sent,
                 Ok(Delivery::Queued | Delivery::Held(_)) => Sending::Waiting,
                 Err(error) => not_sent(store, draft.clone(), &error.to_string()),
             };
-            if !matches!(outcome, Sending::Failed(_)) && !self.tries.contains_key(&draft.id) {
-                let recipients = draft.recipients();
-                if let Err(error) = store.record_sent(&message_id, &recipients, SystemTime::now()) {
-                    log::warn!("the recipients of draft {} weren't counted: {error}", draft.id);
-                }
-            }
             let outcome = match outcome {
                 Sending::Waiting => {
-                    let tries = self.tries.entry(draft.id).or_default();
-                    *tries += 1;
-                    if *tries < SEND_TRIES {
+                    let waiting = self.counted(store, &draft, message);
+                    waiting.tries += 1;
+                    if waiting.tries < SEND_TRIES {
                         Sending::Waiting
                     } else {
                         let problem = format!(
@@ -984,16 +1009,18 @@ impl Sender {
                         not_sent(store, draft.clone(), &problem)
                     }
                 }
-                outcome => outcome,
+                Sending::Sent => {
+                    self.counted(store, &draft, message);
+                    if let Err(error) = store.remove_draft(draft.id) {
+                        log::warn!("sent draft {} stays in the store: {error}", draft.id);
+                    }
+                    if !outbox.is_empty() {
+                        self.sent_copies.push(outbox);
+                    }
+                    Sending::Sent
+                }
+                failed => failed,
             };
-            if outcome == Sending::Sent {
-                if let Err(error) = store.remove_draft(draft.id) {
-                    log::warn!("sent draft {} stays in the store: {error}", draft.id);
-                }
-                if !outbox.is_empty() {
-                    self.sent_copies.push(outbox);
-                }
-            }
             let stop = outcome == Sending::Waiting;
             outcomes.push((draft.id, outcome));
             if stop {
@@ -1001,6 +1028,27 @@ impl Sender {
             }
         }
         outcomes
+    }
+
+    /// The message `draft` goes out as: the one built for it before, or built now.
+    fn message(&self, submission: &Submission, draft: &LocalDraft) -> Result<Outgoing, String> {
+        match self.waiting.get(&draft.id) {
+            Some(waiting) => Ok(waiting.message.clone()),
+            None => {
+                mime_draft(&submission.account.identities, draft).map(|built| outgoing(&built, &draft.bcc))
+            }
+        }
+    }
+
+    /// The entry of `draft`, sent or waiting as `message`, counting its recipients the first time.
+    fn counted(&mut self, store: &mut Store, draft: &LocalDraft, message: Outgoing) -> &mut Waiting {
+        self.waiting.entry(draft.id).or_insert_with(|| {
+            let message_id = engine::message_id(&message.message).unwrap_or_default();
+            if let Err(error) = store.record_sent(&message_id, &draft.recipients(), SystemTime::now()) {
+                log::warn!("the recipients of draft {} weren't counted: {error}", draft.id);
+            }
+            Waiting { message, tries: 0 }
+        })
     }
 }
 
@@ -1174,6 +1222,7 @@ async fn fetch_on(
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
     use std::rc::Rc;
 
     use gpui_kit::TestAppContext;
@@ -1604,11 +1653,19 @@ mod tests {
         assert!(built.is_err_and(|problem| problem.starts_with("slides.odp can't be read")));
     }
 
-    struct FakeSmtp(engine::Result<()>);
+    /// Answers each message with the next of its answers, then takes them all, keeping the
+    /// Message-IDs it was given.
+    #[derive(Default)]
+    struct FakeSmtp {
+        answers: VecDeque<engine::Result<()>>,
+        given: Vec<String>,
+    }
 
     impl Transport for FakeSmtp {
-        async fn send(&mut self, _: &engine::Outgoing) -> engine::Result<()> {
-            self.0.clone()
+        async fn send(&mut self, message: &engine::Outgoing) -> engine::Result<()> {
+            self.given
+                .push(engine::message_id(&message.message).unwrap_or_default());
+            self.answers.pop_front().unwrap_or(Ok(()))
         }
     }
 
@@ -1619,9 +1676,8 @@ mod tests {
         }
     }
 
-    /// What became of a draft to tess@ and Bcc bea@ in each of `rounds` rounds against an SMTP
-    /// server answering `answer`, and the store afterwards.
-    fn delivered(answer: engine::Result<()>, rounds: usize) -> (tempfile::TempDir, Store, Vec<Sending>) {
+    /// A store with a draft to tess@ and Bcc bea@ handed over to be sent, and how to submit it.
+    fn handed_over() -> (tempfile::TempDir, crate::Profile, Store, Submission) {
         let directory = tempfile::tempdir().unwrap();
         let profile = crate::Profile::scratch(directory.path());
         let mut store = Store::open(&profile.database, &profile.key).unwrap();
@@ -1644,9 +1700,20 @@ mod tests {
             account,
             connect: Smtp::new,
         };
+        (directory, profile, store, submission)
+    }
+
+    /// What became of the [`handed_over`] draft in a round for each of `answers` from the SMTP
+    /// server, the store afterwards, and the Message-IDs the server was given.
+    fn delivered(answers: Vec<engine::Result<()>>) -> (tempfile::TempDir, Store, Vec<Sending>, Vec<String>) {
+        let (directory, _profile, mut store, submission) = handed_over();
         let server = engine::testing::FakeServer::new("demo1@example.org", "secret");
         server.add_mailbox("Sent", Some(MailboxRole::Sent));
-        let mut smtp = FakeSmtp(answer);
+        let rounds = answers.len();
+        let mut smtp = FakeSmtp {
+            answers: answers.into(),
+            ..FakeSmtp::default()
+        };
         let mut sender = Sender::default();
         let outcomes = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -1664,7 +1731,7 @@ mod tests {
                 }
                 outcomes
             });
-        (directory, store, outcomes)
+        (directory, store, outcomes, smtp.given)
     }
 
     /// Whether the draft is still in the store and handed over, and who is suggested.
@@ -1680,7 +1747,7 @@ mod tests {
 
     #[test]
     fn sent_mail_leaves_the_drafts_and_its_recipients_bcc_included_are_suggested() {
-        let (_directory, store, outcomes) = delivered(Ok(()), 1);
+        let (_directory, store, outcomes, _) = delivered(vec![Ok(())]);
         assert_eq!(
             (outcomes, afterwards(&store)),
             (
@@ -1693,7 +1760,7 @@ mod tests {
     #[test]
     fn refused_mail_goes_back_to_the_drafts_and_suggests_nobody() {
         let refused = Err(Error::Rejected("550 no such user".into()));
-        let (_directory, store, outcomes) = delivered(refused, 1);
+        let (_directory, store, outcomes, _) = delivered(vec![refused]);
         assert_eq!(
             (outcomes, afterwards(&store)),
             (
@@ -1709,7 +1776,7 @@ mod tests {
     #[test]
     fn mail_the_smtp_server_keeps_not_taking_waits_counted_then_goes_back_to_the_drafts() {
         let deferred = Err(Error::Deferred("452 too many recipients".into()));
-        let (_directory, store, outcomes) = delivered(deferred, SEND_TRIES as usize);
+        let (_directory, store, outcomes, _) = delivered(vec![deferred; SEND_TRIES as usize]);
         let mut expected = vec![Sending::Waiting; SEND_TRIES as usize - 1];
         expected.push(Sending::Failed(
             "Couldn't send \u{201c}Notes\u{201d}: smtp.example.org:465 didn't take it after 5 tries. \
@@ -1722,6 +1789,53 @@ mod tests {
                 expected,
                 (
                     Some(false),
+                    vec!["tess@example.net".into(), "bea@example.net".into()]
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn mail_sent_after_waiting_goes_out_as_the_message_whose_recipients_were_counted() {
+        let deferred = Err(Error::Deferred("451 try again later".into()));
+        let (_directory, mut store, outcomes, given) = delivered(vec![deferred, Ok(())]);
+        let counted_again = store.record_sent(&given[1], &[person("late@example.net")], SystemTime::now());
+        assert_eq!(
+            (
+                outcomes,
+                given[0] == given[1],
+                counted_again.is_ok(),
+                store.suggest("late", 1).unwrap()
+            ),
+            (vec![Sending::Waiting, Sending::Sent], true, true, Vec::new())
+        );
+    }
+
+    #[test]
+    fn mail_sent_while_the_server_is_out_of_reach_waits_with_its_recipients_suggested() {
+        let (_directory, profile, mut store, submission) = handed_over();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let login = Login {
+            host: "127.0.0.1".into(),
+            port,
+            username: "demo1@example.org".into(),
+            password: "secret".into(),
+            tls: profile.tls.clone(),
+        };
+        let mut sender = Sender::default();
+        let outcomes = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(sender.round(&mut store, &login, &submission));
+        assert_eq!(
+            (outcomes, afterwards(&store)),
+            (
+                vec![(41, Sending::Waiting)],
+                (
+                    Some(true),
                     vec!["tess@example.net".into(), "bea@example.net".into()]
                 )
             )
